@@ -81,7 +81,7 @@ impl ChunkOutcome {
         let expected = match &self.before {
             Some(before) => {
                 before.validate()?;
-                if before.object_id() != after.object_id() {
+                if before.bucket != after.bucket || before.key != after.key {
                     return Err(invalid("a chunk outcome changes the object it names"));
                 }
                 before.generation.checked_add(1).ok_or_else(|| invalid("generation overflow"))?
