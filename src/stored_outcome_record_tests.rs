@@ -743,3 +743,44 @@ fn stored_outcomes_write_failure_and_poison_refuse_future_operations() {
     assert!(log.read_metadata(&record.position).is_err());
     assert!(log.append_page(&outcome).is_err());
 }
+
+#[test]
+fn stored_outcomes_keep_identical_aligned_bytes_without_writing_padding() {
+    for length in [0, 1, 30, 4095, 4096, 4097, 4160, 65536] {
+        let dir = Directory::new();
+        let log = DurableOutcomeLog::open(dir.path(), 64 * 1024 * 1024).unwrap();
+        let mut expected = std::fs::read(dir.path()).unwrap();
+        expected[SECTOR_BYTES - 1] = READY;
+        let mut positions = Vec::new();
+        let mut originals = Vec::new();
+        for sequence in 1..=3 {
+            let value = state(vec![sequence as u8; length], sequence);
+            let outcome = decision(None, &value);
+            let record = log.append_page(&outcome).unwrap();
+            let body = record.batch.encode_to_vec();
+            let header = padded((ENVELOPE + body.len()) as u64).unwrap() as usize;
+            let start = expected.len() as u64;
+            let span = header as u64 + padded(length as u64).unwrap();
+            assert_eq!(record.position.offset, start);
+            assert_eq!(record.position.length, span);
+            let mut frame = envelope(&body, header, span, start, log.store_id());
+            frame[COMMIT_OFFSET as usize] = READY;
+            expected.extend_from_slice(&frame);
+            expected.extend_from_slice(&value.data);
+            expected.resize((start + span) as usize, 0);
+            assert_eq!(std::fs::read(dir.path()).unwrap(), expected);
+            originals.push(outcome.to_payload().unwrap());
+            positions.push(record.position);
+        }
+        let end = log.length();
+        drop(log);
+        let log = DurableOutcomeLog::open(dir.path(), 64 * 1024 * 1024).unwrap();
+        assert_eq!(log.length(), end);
+        assert_eq!(std::fs::read(dir.path()).unwrap(), expected);
+        for (position, original) in positions.iter().zip(&originals) {
+            let values = log.read_outcomes(position).unwrap();
+            assert_eq!(values.len(), 1);
+            assert_eq!(&values[0].to_payload().unwrap(), original);
+        }
+    }
+}

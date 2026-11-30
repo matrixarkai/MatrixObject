@@ -336,6 +336,54 @@ fn envelope(body: &[u8], header: usize, span: u64, start: u64, id: &[u8]) -> Vec
     bytes[ENVELOPE..ENVELOPE + body.len()].copy_from_slice(body);
     bytes
 }
+// Every frame retains its own aligned sectors. Only newly extended bytes are
+// omitted from the writes; the filesystem supplies their existing zero padding.
+#[cfg(unix)]
+fn write_frame(
+    file: &File,
+    header: &[u8],
+    meaningful_header: usize,
+    data: &[u8],
+    start: u64,
+    end: u64,
+) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.write_all_at(&header[..meaningful_header], start)?;
+    file.write_all_at(data, start + header.len() as u64)?;
+    // An aligned payload already extends the file to the complete frame end.
+    // Otherwise extend before publishing READY, including metadata-only frames.
+    if data.is_empty() || data.len() % SECTOR_BYTES != 0 {
+        file.set_len(end)?;
+    }
+    file.write_all_at(&[READY], start + COMMIT_OFFSET)?;
+    if start == SECTOR_BYTES as u64 {
+        file.write_all_at(&[READY], SECTOR_BYTES as u64 - 1)?;
+    }
+    Ok(())
+}
+#[cfg(not(unix))]
+fn write_frame(
+    file: &File,
+    header: &[u8],
+    _meaningful_header: usize,
+    data: &[u8],
+    start: u64,
+    _end: u64,
+) -> io::Result<()> {
+    let mut file = file;
+    file.seek(SeekFrom::Start(start))?;
+    file.write_all(header)?;
+    file.write_all(data)?;
+    let zeros = [0; SECTOR_BYTES];
+    file.write_all(&zeros[..padded(data.len() as u64)? as usize - data.len()])?;
+    file.seek(SeekFrom::Start(start + COMMIT_OFFSET))?;
+    file.write_all(&[READY])?;
+    if start == SECTOR_BYTES as u64 {
+        file.seek(SeekFrom::Start(SECTOR_BYTES as u64 - 1))?;
+        file.write_all(&[READY])?;
+    }
+    Ok(())
+}
 // Bound repeated top-level messages before protobuf allocation. Canonical
 // encoding and nested semantic limits are checked after decoding.
 fn preflight(mut bytes: &[u8]) -> io::Result<()> {
@@ -637,21 +685,15 @@ impl DurableOutcomeLog {
             return Err(io::Error::other(CapacityExhausted));
         }
         let header = envelope(&encoded, header, span, start, self.store_id());
-        let result = (|| {
-            let mut file = &self.store.file;
-            file.seek(SeekFrom::Start(start))?;
-            file.write_all(&header)?;
-            file.write_all(&data)?;
-            let zeros = [0; SECTOR_BYTES];
-            file.write_all(&zeros[..padded(data.len() as u64)? as usize - data.len()])?;
-            file.seek(SeekFrom::Start(start + COMMIT_OFFSET))?;
-            file.write_all(&[READY])?;
-            if start == SECTOR_BYTES as u64 {
-                file.seek(SeekFrom::Start(SECTOR_BYTES as u64 - 1))?;
-                file.write_all(&[READY])?;
-            }
-            sync(&self.store.file)
-        })();
+        let result = write_frame(
+            &self.store.file,
+            &header,
+            ENVELOPE + encoded.len(),
+            &data,
+            start,
+            end,
+        )
+        .and_then(|()| sync(&self.store.file));
         if let Err(error) = result {
             self.store.failed.store(true, Ordering::Release);
             return Err(error);
