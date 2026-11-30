@@ -197,6 +197,23 @@ begin, allocation, and final publish durations gives only 29.36 ms. The two
 slowest overall samples therefore each spent at least 65.88 ms in the write
 phase. This isolates the tail to the replica write path at this sample size.
 
+A diagnostic run traced successful replica `fsync` and `fdatasync` calls with
+`strace -f -y -T -e trace=fsync,fdatasync` from process startup through the
+4,096-object window. This trace includes fixture construction and adds
+overhead, so these durations are for syscall attribution rather than
+end-to-end latency comparison.
+
+| Sync target | Calls | p99 (ms) | Max (ms) | Calls at or above 20 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Ownership registry | 26,115 | 9.21 | 51.73 | 24 |
+| Temporary anchor | 26,115 | 9.55 | 60.92 | 22 |
+| Ownership directory | 26,118 | 9.34 | 63.74 | 30 |
+| Chunk file | 13,056 | 9.88 | 43.20 | 22 |
+| Chunk directory | 13,062 | 8.55 | 54.09 | 10 |
+
+Each target had stalls over 40 ms. Ownership reservation and completion
+account for six of the eight sync calls on the fresh replica path.
+
 To test a mixed rollout, point `MATRIXOBJECT_NATIVE_LEGACY_TEST_BIN` at a
 protocol-5 library test binary built before combined append and seal support.
 The fixture runs one data replica from that binary and checks that all three
