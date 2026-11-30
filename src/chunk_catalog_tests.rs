@@ -146,6 +146,9 @@ fn a_delete_leaves_a_tombstone_and_a_create_takes_the_next_generation() {
 fn an_outcome_names_one_object_and_two_valid_manifests() {
     // another object
     assert!(refused(ChunkOutcome::decide(Some(small("a", 1, 1)), small("b", 2, 1))).contains("changes the object"));
+    let mut other_bucket = small("a", 2, 1);
+    other_bucket.bucket = "other-bucket".into();
+    assert!(refused(ChunkOutcome::decide(Some(small("a", 1, 1)), other_bucket)).contains("changes the object"));
     // a manifest that does not validate, on either side
     let mut broken = small("a", 2, 1);
     broken.length += 1;

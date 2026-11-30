@@ -338,7 +338,9 @@ impl ChunkManifest {
         let mut offset = 0u64;
         // (group, volume, chunk, first page, end page): the pages of one chunk may belong to
         // several extents of one object, but to no two of them at once
-        let mut runs: Vec<(&str, u64, u64, u64, u64)> = Vec::with_capacity(self.extents.len());
+        let check_overlap = self.extents.len() > 1;
+        let mut runs: Vec<(&str, u64, u64, u64, u64)> =
+            Vec::with_capacity(if check_overlap { self.extents.len() } else { 0 });
         for (position, extent) in self.extents.iter().enumerate() {
             ChunkId::new(extent.volume_id, extent.chunk_id)?;
             let shape_ok = match self.kind {
@@ -354,7 +356,9 @@ impl ChunkManifest {
             } else {
                 (0, 1)
             };
-            runs.push((extent.group.as_str(), extent.volume_id, extent.chunk_id, first, end));
+            if check_overlap {
+                runs.push((extent.group.as_str(), extent.volume_id, extent.chunk_id, first, end));
+            }
             offset = offset.checked_add(extent.length).ok_or_else(|| invalid("object length overflow"))?;
         }
         if offset != self.length {
