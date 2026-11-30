@@ -390,18 +390,18 @@ impl RemoteMetaClient {
         key: &str,
         outcome: crate::chunk_catalog::ChunkOutcome,
     ) -> Result<crate::chunk_manifest::ChunkManifest, ChunkWriteFailure> {
-        match self.publish_chunk_manifest(outcome.clone()) {
+        match self.publish_chunk_manifest_retaining(outcome) {
             Ok(manifest) => Ok(manifest),
-            Err(error @ (ObjectError::PreconditionFailed(_) | ObjectError::InvalidArgument(_))) => {
+            Err((error @ (ObjectError::PreconditionFailed(_) | ObjectError::InvalidArgument(_)), _)) => {
                 Err(ChunkWriteFailure::BeforePublication(error))
             }
-            Err(error) => {
-                let after = outcome.after().ok().cloned();
-                if after.is_some() && self.read_chunk_manifest(bucket, key).ok() == after {
-                    Ok(after.unwrap())
-                } else {
-                    Err(ChunkWriteFailure::PublicationUnconfirmed { error, outcome: Box::new(outcome) })
+            Err((error, outcome)) => {
+                if let Ok(current) = self.read_chunk_manifest(bucket, key) {
+                    if outcome.after().ok() == Some(&current) {
+                        return Ok(current);
+                    }
                 }
+                Err(ChunkWriteFailure::PublicationUnconfirmed { error, outcome })
             }
         }
     }
