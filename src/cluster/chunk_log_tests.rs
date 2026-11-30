@@ -140,6 +140,30 @@ fn a_large_append_is_split_into_records_at_the_right_offsets() {
 }
 
 #[test]
+fn ordinary_appends_cross_record_boundaries_and_survive_replica_restarts() {
+    let (_dir, mut nodes) = cluster();
+    let eps = endpoints(&nodes);
+    let mut w = writer(&eps, 1);
+    let mut expected = Vec::new();
+    let record_bytes = super::chunk_log::LOG_RECORD_BYTES;
+    for (seed, length) in [4096, record_bytes, record_bytes + 1, 31, 0]
+        .into_iter().enumerate()
+    {
+        let data = bytes(seed as u8, length);
+        expected.extend_from_slice(&data);
+        let end = expected.len() as u64;
+        assert_eq!(w.append(&data).unwrap(), end);
+        assert_eq!(w.durable_length(), end);
+        assert!(nodes.iter().all(|node| node.tail().durable_length == end));
+    }
+    drop(w);
+    for node in &mut nodes { node.restart(); }
+    let mut restored = reader(&eps);
+    assert_eq!(restored.length().unwrap(), expected.len() as u64);
+    assert_eq!(restored.read(0, expected.len()).unwrap(), expected);
+}
+
+#[test]
 fn one_node_down_prevents_success_and_pending_bytes_catch_up_after_restart() {
     let (_dir, mut nodes) = cluster();
     let eps = endpoints(&nodes);
