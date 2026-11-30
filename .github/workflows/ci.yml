@@ -2505,6 +2505,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install protocol build tools
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler autoconf automake libtool
+      - name: chunk publications retain ownership and preserve reply recovery
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          cargo test --locked --features metadata-consensus --lib cluster::meta_client::chunk_publication_retention_tests::publication_keeps_owned_manifests_after_a_lost_reply -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/chunk-publication-retention.log
+          [ "$(grep -Fxc 'running 1 test' /tmp/chunk-publication-retention.log || true)" = 1 ]
+          [ "$(grep -Fxc 'test cluster::meta_client::chunk_publication_retention_tests::publication_keeps_owned_manifests_after_a_lost_reply ... ok' /tmp/chunk-publication-retention.log || true)" = 1 ]
+          grep -q '^test result: ok. 1 passed; 0 failed; 0 ignored;' /tmp/chunk-publication-retention.log
+          cargo test --locked --features metadata-consensus --lib cluster::meta_client::chunk_publication_retention_tests::publication_recovery_preserves_confirmation_and_refusal_semantics -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/chunk-publication-retention.log
+          [ "$(grep -Fxc 'running 1 test' /tmp/chunk-publication-retention.log || true)" = 1 ]
+          [ "$(grep -Fxc 'test cluster::meta_client::chunk_publication_retention_tests::publication_recovery_preserves_confirmation_and_refusal_semantics ... ok' /tmp/chunk-publication-retention.log || true)" = 1 ]
+          grep -q '^test result: ok. 1 passed; 0 failed; 0 ignored;' /tmp/chunk-publication-retention.log
       - name: bounded metadata history catches up and survives total restart
         run: |
           set -euo pipefail

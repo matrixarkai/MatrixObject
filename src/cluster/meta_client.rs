@@ -358,10 +358,23 @@ impl RemoteMetaClient {
     /// is also the answer to a replay of an outcome that already applied. A generation that moved is
     /// refused, and the caller reads again and decides again.
     pub fn publish_chunk_manifest(&mut self, outcome: crate::chunk_catalog::ChunkOutcome) -> Result<crate::chunk_manifest::ChunkManifest, ObjectError> {
-        match self.call(MetaRequest::PublishChunkManifest(outcome))? {
+        self.publish_chunk_manifest_retaining(outcome).map_err(|(error, _)| error)
+    }
+
+    /// Keep the decided publication available after an uncertain reply without copying its manifests.
+    pub(super) fn publish_chunk_manifest_retaining(
+        &mut self,
+        outcome: crate::chunk_catalog::ChunkOutcome,
+    ) -> Result<crate::chunk_manifest::ChunkManifest, (ObjectError, Box<crate::chunk_catalog::ChunkOutcome>)> {
+        let request = MetaRequest::PublishChunkManifest(outcome);
+        let result = self.try_call_admission(&request).0.into_result().and_then(|reply| match reply {
             MetaReply::ChunkManifest(manifest) => Ok(manifest),
             other => Err(unexpected_reply("a chunk manifest", &other)),
-        }
+        });
+        result.map_err(|error| {
+            let MetaRequest::PublishChunkManifest(outcome) = request else { unreachable!() };
+            (error, Box::new(outcome))
+        })
     }
     /// The chunk manifest of `bucket/key` from the committed state (a read barrier, not a stale copy).
     /// An object that was never published is `NotFound`; a deleted one answers with its tombstone.
@@ -1737,3 +1750,7 @@ mod digest_memo_tests {
 #[cfg(test)]
 #[path = "metadata_voter_probe_tests.rs"]
 mod metadata_voter_probe_tests;
+
+#[cfg(all(test, feature = "replica-server"))]
+#[path = "chunk_publication_retention_tests.rs"]
+mod chunk_publication_retention_tests;
