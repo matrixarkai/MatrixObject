@@ -170,6 +170,25 @@ preceding 256-sample run. Metadata-voter write counts varied by window.
 The `write_append` timing now includes creation and sealing on this path,
 and there is no standalone `write_initialize` RPC.
 
+Set `MATRIXOBJECT_NATIVE_PAIRED_PUBLICATION=1` to alternate one-flush and
+separate publication within each catalog window. Each mode gets 128 samples.
+The I/O counters are sampled around each publication, so asynchronous
+metadata-voter work can be charged to the next publication or fall between
+samples. The data replicas acknowledge their writes before publication returns.
+
+The paired WSL ext4 run reported the following end-to-end latencies in
+milliseconds. Each latency cell lists one-flush / separate publication.
+
+| Starting objects | p50 | p95 | p99 | Data write amplification | Total write amplification |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 48.97 / 57.05 | 63.07 / 72.09 | 71.45 / 104.21 | 18.14× / 24.16× | 28.09× / 33.99× |
+| 1,024 | 46.26 / 54.96 | 55.64 / 65.70 | 61.41 / 92.14 | 18.14× / 24.16× | 27.89× / 34.10× |
+| 4,096 | 35.75 / 41.08 | 49.27 / 53.68 | 95.24 / 59.75 | 18.16× / 24.16× | 27.94× / 33.89× |
+
+One-flush publication reduced data writes and p50/p95 at every size. Its p99
+was higher at 4,096 objects. Each p99 is the second-highest sample in its
+window, so repeated runs are needed to characterize that tail.
+
 To test a mixed rollout, point `MATRIXOBJECT_NATIVE_LEGACY_TEST_BIN` at a
 protocol-5 library test binary built before combined append and seal support.
 The fixture runs one data replica from that binary and checks that all three
