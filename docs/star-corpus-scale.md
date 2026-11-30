@@ -189,6 +189,13 @@ One-flush publication reduced data writes and p50/p95 at every size. Its p99
 was higher at 4,096 objects. Each p99 is the second-highest sample in its
 window, so repeated runs are needed to characterize that tail.
 
+A repeat with the same interleaving did not reproduce the p99 regression.
+At 4,096 objects, one-flush publication measured 37.27/52.48/74.21 ms
+at p50/p95/p99, compared with 44.69/59.96/100.16 ms for separate requests.
+One-flush p99 was 46.66 ms at both smaller catalog sizes. The two runs
+agree on lower median and p95 versus separate publication, and they disagree
+on which path has the lower p99 at the largest size.
+
 At 4,096 objects, the write phase had a p95/p99 of 34.19/81.08 ms with one
 flush and 37.05/42.18 ms with separate requests. The combined creation RPC
 itself reached 80.53 ms at p99, while route and connection setup and capability
