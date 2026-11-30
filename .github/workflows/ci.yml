@@ -2505,6 +2505,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install protocol build tools
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler autoconf automake libtool
+      - name: bounded metadata history catches up and survives total restart
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          cargo test --locked --features metadata-consensus --lib cluster::meta_consensus::resident_history_tests::bounded_history_catches_up_a_lagging_follower_and_replays_after_total_restart -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/metadata-resident-history.log
+          [ "$(grep -Fxc 'running 1 test' /tmp/metadata-resident-history.log || true)" = 1 ]
+          [ "$(grep -Fxc 'test cluster::meta_consensus::resident_history_tests::bounded_history_catches_up_a_lagging_follower_and_replays_after_total_restart ... ok' /tmp/metadata-resident-history.log || true)" = 1 ]
+          grep -q '^test result: ok. 1 passed; 0 failed; 0 ignored;' /tmp/metadata-resident-history.log
       - name: process quorum preserves outcomes across leader loss and total restart
         run: |
           set -o pipefail

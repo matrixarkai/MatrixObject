@@ -38,6 +38,20 @@ mod feature_admission;
 
 const PACKET_LIMIT: usize = 8 * 1024 * 1024;
 const PROPOSALS_PER_BATCH: usize = 8;
+
+fn metadata_peer_tuning(
+    wal_zero_fill_bytes: Option<u64>,
+) -> io::Result<matrixraft::peer_runtime::PeerTuning> {
+    Ok(matrixraft::peer_runtime::PeerTuning {
+        // Retain cold committed history in the journal independently of checkpoint cadence.
+        max_log_cache_bytes: Some(PACKET_LIMIT as u64),
+        // Keep application batches at the proposal byte limit rather than the cache fallback.
+        max_apply_bytes: Some((PACKET_LIMIT / 2) as u64),
+        wal_zero_fill_bytes: super::validate_wal_zero_fill_bytes(wal_zero_fill_bytes).map_err(invalid)?,
+        ..Default::default()
+    })
+}
+
 // Keep the metadata and chunk Raft clocks aligned across a distributed cluster.
 const TICK: Duration = Duration::from_millis(300);
 const NETWORK_TIMEOUT: Duration = Duration::from_millis(100);
@@ -259,11 +273,7 @@ impl MetaConsensus {
             voters,
             wal_path: wal,
         };
-        let tuning = matrixraft::peer_runtime::PeerTuning {
-            wal_zero_fill_bytes: super::validate_wal_zero_fill_bytes(options.wal_zero_fill_bytes)
-                .map_err(invalid)?,
-            ..Default::default()
-        };
+        let tuning = metadata_peer_tuning(options.wal_zero_fill_bytes)?;
         let mut peer = if options.bootstrap_voters.is_some() {
             DurablePeer::open_with_membership_and_tuning(
                 peer_options,
@@ -4407,3 +4417,7 @@ mod native_object_batch_tests {
         assert_eq!(followers[0].export_snapshot().to_bytes().unwrap(),followers[1].export_snapshot().to_bytes().unwrap());assert_eq!(followers[1].export_snapshot().to_bytes().unwrap(),followers[2].export_snapshot().to_bytes().unwrap());
     }
 }
+
+#[cfg(test)]
+#[path = "metadata_resident_history_tests.rs"]
+mod resident_history_tests;
