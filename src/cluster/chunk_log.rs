@@ -509,15 +509,22 @@ impl ChunkLogWriter {
     /// The common one-record append shares one encoded frame across the three sockets.
     /// Reuse the existing nonblocking replica fan-out instead of creating three threads
     /// and cloning the record into three independently encoded requests.
-    fn drive_single_identified(&mut self) -> Option<Result<u64, ChunkLogError>> {
-        if !self.identified || self.pending_records.len()!=1 || self.members.len()!=LOG_REPLICAS
+    fn drive_single_record(&mut self) -> Option<Result<u64, ChunkLogError>> {
+        if self.members.len()!=LOG_REPLICAS
             || self.members.iter().any(|m|m.busy||!m.known||m.given_up||m.client.is_none()
-                ||m.applied!=self.window_start||m.durable<self.window_start||m.confirmed<self.window_start) {
+                ||m.applied!=self.window_start||m.durable<self.window_start
+                ||(self.identified&&m.confirmed<self.window_start)) {
             return None;
         }
-        let record=self.pending_records.front().unwrap();
-        if record.offset!=self.window_start || record.offset.checked_add(u64::from(record.length))!=Some(self.next) || record.length as usize!=self.window.len() {return None;}
-        let mut op=LogOpRequest::append_identified(self.volume,self.chunk,self.generation,self.epoch,record.offset,Vec::new(),record.tag);
+        let mut op=if self.identified {
+            if self.pending_records.len()!=1 {return None;}
+            let record=self.pending_records.front().unwrap();
+            if record.offset!=self.window_start || record.offset.checked_add(u64::from(record.length))!=Some(self.next) || record.length as usize!=self.window.len() {return None;}
+            LogOpRequest::append_identified(self.volume,self.chunk,self.generation,self.epoch,record.offset,Vec::new(),record.tag)
+        } else {
+            if self.window.is_empty() || self.window.len()>LOG_RECORD_BYTES.min(MAX_OP_DATA) {return None;}
+            LogOpRequest::append(self.volume,self.chunk,self.generation,self.epoch,self.window_start,Vec::new())
+        };
         op.data=std::mem::take(&mut self.window);
         if prost::Message::encoded_len(&op)>self.options.max_payload_bytes {
             self.window=op.data;return None;
@@ -525,7 +532,7 @@ impl ChunkLogWriter {
         let request=super::message::ReplicaRequest::LogOp(op);
         let frame=std::sync::Arc::new(super::message::encode_request(&request));
         let super::message::ReplicaRequest::LogOp(op)=request else {unreachable!()};
-        // Retain the original attempt and payload before any request can reach storage.
+        // Retain the payload and any append identity before requests can reach storage.
         self.window=op.data;
         let mut results:[Option<Result<super::message::ReplicaReply,ObjectError>>;LOG_REPLICAS]=std::array::from_fn(|_|None);
         {
@@ -560,9 +567,11 @@ impl ChunkLogWriter {
             match result {
                 Some(Ok(super::message::ReplicaReply::LogOp(reply)))=>{
                     done.applied=reply.length;done.durable=reply.durable_length;
-                    if reply.epoch>self.epoch {done.fatal=Some(LogCallError::StaleEpoch{current:reply.epoch});}
-                    else if reply.epoch!=self.epoch {done.refused=true;}
-                    else if done.durable>=self.next {done.confirmed=self.next;}
+                    if self.identified {
+                        if reply.epoch>self.epoch {done.fatal=Some(LogCallError::StaleEpoch{current:reply.epoch});}
+                        else if reply.epoch!=self.epoch {done.refused=true;}
+                        else if done.durable>=self.next {done.confirmed=self.next;}
+                    }
                 }
                 Some(Ok(_))=>done.refused=true,
                 Some(Err(error))=>match LogCallError::from_object(error,!usable) {
@@ -580,7 +589,7 @@ impl ChunkLogWriter {
 
     fn drive(&mut self) -> Result<u64, ChunkLogError> {
         self.collect_finished()?;
-        if let Some(result)=self.drive_single_identified() {return result;}
+        if let Some(result)=self.drive_single_record() {return result;}
         let end = self.next;
         self.start_lacking(end)?;
         loop {
