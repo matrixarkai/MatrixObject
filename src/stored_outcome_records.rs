@@ -496,15 +496,21 @@ impl DurableOutcomeLog {
         let mut data_length = 0u64;
         let mut patches = Vec::new();
         for mutation in mutations {
-            let original = match mutation {
-                DecidedMutation::Page(page) => page.to_payload(),
-                DecidedMutation::LogPage(log) => log.to_payload(),
-                DecidedMutation::NamespaceFence(fence) => fence.to_payload(),
-                DecidedMutation::CheckpointFragment(fragment) => fragment.to_payload(),
-            }
-            .map_err(object)?;
+            let (original_length, original_sha256) = match mutation {
+                DecidedMutation::Page(page) => page.payload_identity().map_err(object)?,
+                other => {
+                    let original = match other {
+                        DecidedMutation::LogPage(log) => log.to_payload(),
+                        DecidedMutation::NamespaceFence(fence) => fence.to_payload(),
+                        DecidedMutation::CheckpointFragment(fragment) => fragment.to_payload(),
+                        DecidedMutation::Page(_) => unreachable!(),
+                    }
+                    .map_err(object)?;
+                    (original.len(), digest::digest(&digest::SHA256, &original))
+                }
+            };
             logical = logical
-                .checked_add(original.len())
+                .checked_add(original_length)
                 .ok_or_else(|| argument("outcome batch length overflow"))?;
             if logical > MAX_BATCH_BYTES {
                 return Err(argument("stored outcome batch exceeds byte limit"));
@@ -513,8 +519,8 @@ impl DurableOutcomeLog {
                 page: None,
                 patch_lengths: Vec::new(),
                 data_offset: data_length,
-                original_sha256: digest::digest(&digest::SHA256, &original).as_ref().to_vec(),
-                original_length: original.len() as u32,
+                original_sha256: original_sha256.as_ref().to_vec(),
+                original_length: original_length as u32,
                 namespace_fence: None,
                 checkpoint_fragment: None,
                 log_page: None,

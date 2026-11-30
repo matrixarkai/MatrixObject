@@ -153,6 +153,13 @@ jobs:
       # when a filter matches nothing, so a step checking only the exit status
       # passes while testing nothing -- and `--exact` needs the full `tests::`
       # path or it matches nothing at all.
+      - name: Check canonical page outcome digest encoding
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --all-features --lib outcome::payload_digest::tests:: -- --test-threads=1 | tee /tmp/page-outcome-digest.log
+          grep -q '^test result: ok. 4 passed; 0 failed;' /tmp/page-outcome-digest.log
+
       - name: Separate outcome application from Raft worker observations
         shell: bash
         run: |

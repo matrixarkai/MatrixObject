@@ -8,6 +8,9 @@ use crate::{
 };
 use prost::Message;
 use std::sync::Arc;
+#[cfg(any(feature = "replica-server", feature = "meta-server"))]
+#[path = "outcome_payload_digest.rs"]
+mod payload_digest;
 
 pub const MAX_OUTCOME_BYTES: usize = 8 * 1024 * 1024;
 pub const OUTCOME_MAGIC: &[u8; 4] = b"MOPO";
@@ -219,6 +222,24 @@ impl PageOutcome {
             .map_err(|_| invalid("page outcome encoding failed"))?;
         Ok(bytes)
     }
+    #[cfg(any(feature = "replica-server", feature = "meta-server"))]
+    pub(crate) fn payload_identity(&self) -> Result<(usize, ring::digest::Digest), ObjectError> {
+        // Incremental encoding pays off for large contiguous payloads. Keep the
+        // contiguous encoder for small or fragmented decisions.
+        if !matches!(self.patches.as_slice(), [patch] if patch.data.len() >= 64 * 1024)
+            || !self.discarded_ranges.is_empty()
+        {
+            let bytes = self.to_payload()?;
+            return Ok((
+                bytes.len(),
+                ring::digest::digest(&ring::digest::SHA256, &bytes),
+            ));
+        }
+        let length = OUTCOME_MAGIC.len() + self.checked_encoded_len()?;
+        let checksum = payload_digest::canonical_digest(self, OUTCOME_MAGIC, length)?;
+        Ok((length, checksum))
+    }
+
     pub fn from_payload(bytes: &[u8]) -> Result<Self, ObjectError> {
         if bytes.len() > MAX_OUTCOME_BYTES || !bytes.starts_with(OUTCOME_MAGIC) {
             return Err(invalid("invalid page outcome envelope"));
