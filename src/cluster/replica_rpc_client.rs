@@ -115,7 +115,7 @@ pub(super) struct PendingReplicaReply<'a> {
     code: crate::cluster::wire::RequestCode,
     deadline: Instant,
     absolute_deadline: Option<Instant>,
-    request: Option<super::shared_log_append_request::PendingRequestFrame>,
+    request: Option<super::shared_log_append_request::PendingRequestFrame<'a>>,
     request_written: usize,
     header: [u8; HEADER_BYTES],
     header_read: usize,
@@ -235,13 +235,6 @@ impl PendingReplicaReply<'_> {
             }
             if let Some((status, payload)) = &self.payload {
                 if self.payload_read == payload.len() {
-                    self.client.writer.set_nonblocking(false).map_err(|error| {
-                        transport_error(
-                            &self.client.endpoint,
-                            "restoring response socket",
-                            &error.to_string(),
-                        )
-                    })?;
                     return self
                         .client
                         .decode_reply(self.code, *status, payload)
@@ -2071,23 +2064,23 @@ impl RemoteReplicaClient {
             operation_deadline,
         )
     }
-    pub(super) fn begin_shared_log_before(
-        &mut self,
-        frame: super::shared_log_append_request::SharedLogAppendRequest,
+    pub(super) fn begin_shared_log_before<'a>(
+        &'a mut self,
+        frame: super::shared_log_append_request::SharedLogAppendRequest<'a>,
         operation_deadline: Option<Instant>,
-    ) -> Result<PendingReplicaReply<'_>, ObjectError> {
+    ) -> Result<PendingReplicaReply<'a>, ObjectError> {
         self.begin_request_frame(
             crate::cluster::wire::RequestCode::LogOp,
             super::shared_log_append_request::PendingRequestFrame::Shared(frame),
             operation_deadline,
         )
     }
-    fn begin_request_frame(
-        &mut self,
+    fn begin_request_frame<'a>(
+        &'a mut self,
         code: crate::cluster::wire::RequestCode,
-        frame: super::shared_log_append_request::PendingRequestFrame,
+        frame: super::shared_log_append_request::PendingRequestFrame<'a>,
         operation_deadline: Option<Instant>,
-    ) -> Result<PendingReplicaReply<'_>, ObjectError> {
+    ) -> Result<PendingReplicaReply<'a>, ObjectError> {
         if self.catalog.is_some() || !self.connection_usable {
             return Err(transport_error(
                 &self.endpoint,
@@ -2129,6 +2122,10 @@ impl RemoteReplicaClient {
     }
 
     fn send_request(&mut self, request: &ReplicaRequest) -> Result<(), ObjectError> {
+        // Consecutive fan-out requests can share the nonblocking socket mode.
+        self.writer.set_nonblocking(false).map_err(|err| {
+            transport_error(&self.endpoint, "entering blocking request mode", &err.to_string())
+        })?;
         let frame = encode_request(request);
         write_before(
             &mut self.writer,
@@ -2676,6 +2673,38 @@ mod pending_tests {
         assert!(!client.connection_usable);
         let mut byte = [0];
         assert_eq!(server.read(&mut byte).unwrap(), 0);
+    }
+
+    #[test]
+    fn blocking_exchange_can_follow_reused_fanout_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = RemoteReplicaClient::connect(
+            &listener.local_addr().unwrap().to_string(),
+            &ReplicaClientOptions::default(),
+        ).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        server.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let worker = std::thread::spawn(move || {
+            let ping = encode_request(&ReplicaRequest::Ping);
+            let mut input = vec![0; ping.len()];
+            for _ in 0..3 {
+                server.read_exact(&mut input).unwrap();
+                assert_eq!(input, ping);
+                std::thread::sleep(Duration::from_millis(10));
+                server.write_all(&crate::cluster::message::encode_reply(
+                    &ReplicaReply::Pong { page_count: 7 },
+                )).unwrap();
+            }
+        });
+        for _ in 0..2 {
+            let reply = client.begin_standalone(&ReplicaRequest::Ping).unwrap().finish().unwrap();
+            assert!(matches!(reply, ReplicaReply::Pong { page_count: 7 }));
+        }
+        assert!(matches!(
+            client.call_one(&ReplicaRequest::Ping).unwrap(),
+            ReplicaReply::Pong { page_count: 7 }
+        ));
+        worker.join().unwrap();
     }
 
     #[test]

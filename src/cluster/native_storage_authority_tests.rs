@@ -119,6 +119,33 @@ fn committed_registry_truncation_and_missing_files_fail_closed() {
     }
 }
 #[test]
+fn noncanonical_committed_entry_is_rejected_with_matching_checksums() {
+    let d = Directory::new();
+    let mut authority = NativeStorageAuthority::open(&d.0).unwrap();
+    let header_len = authority.anchor.length as usize;
+    authority.begin(owner(), false).unwrap();
+    let mut anchor = authority.anchor.clone();
+    let directory = authority.directory.clone();
+    drop(authority);
+
+    let path = directory.join("owners");
+    let mut registry = std::fs::read(&path).unwrap();
+    let size_offset = header_len + 4;
+    let size = u32::from_be_bytes(registry[header_len..size_offset].try_into().unwrap());
+    registry.truncate(size_offset + size as usize);
+    registry.extend_from_slice(&[0x78, 1]); // unknown protobuf field 15
+    registry[header_len..size_offset].copy_from_slice(&(size + 2).to_be_bytes());
+    let checksum = digest(&registry[size_offset..]);
+    registry.extend_from_slice(&checksum);
+    anchor.length = registry.len() as u64;
+    anchor.digest = checksum.to_vec();
+    std::fs::write(path, registry).unwrap();
+    NativeStorageAuthority::persist_anchor(&directory, &anchor).unwrap();
+
+    assert!(NativeStorageAuthority::open(&d.0).is_err());
+}
+
+#[test]
 fn unanchored_suffix_is_removed_without_authorizing_a_member() {
     let d = Directory::new();
     let mut a = NativeStorageAuthority::open(&d.0).unwrap();
@@ -218,6 +245,77 @@ fn native_wire_identity_and_owned_payload_decoders_are_canonical() {
 fn probe_storage(s: &mut super::super::log_chunk_store::LogChunkStore) -> [u8; 16] {
     probe(s)
 }
+#[test]
+fn create_sealed_retries_pending_ownership_but_refuses_lost_ready_files() {
+    use super::super::log_op::{LogOpRequest, FLAG_CREATE_SEALED};
+    use crate::log_chunk::LogChunk;
+
+    for interrupted in [false, true] {
+        let d = Directory::new();
+        let path = d.0.join("0000000000000003-000000000000000b.log");
+        if interrupted {
+            let mut authority = NativeStorageAuthority::open(&d.0).unwrap();
+            authority.begin(owner(), false).unwrap();
+            let mut chunk = LogChunk::open(&path, 1, 1024).unwrap();
+            chunk.initialize_publication(9, [7; 16]).unwrap();
+            chunk.append_published(9, 0, b"data", [3; 16], 4).unwrap();
+            chunk.commit().unwrap();
+        }
+        let mut s = store(&d.0);
+        let probe = s.apply(&LogOpRequest::create_sealed_storage_probe()).unwrap();
+        let root = probe.storage_incarnation().unwrap();
+        let mut request = LogOpRequest::append_published(3, 11, 1, 9, 0, b"data".to_vec(), [3; 16], 4, [7; 16])
+            .for_storage(root, [7; 16]);
+        request.flags = FLAG_CREATE_SEALED;
+        let request = LogOpRequest::from_payload_owned(request.encode_to_vec()).unwrap();
+        let reply = s.apply_deferred(&request).unwrap();
+        assert!(reply.sealed);
+        assert_eq!(reply.durable_length, 4);
+        assert!(s.take_pending_syncs().unwrap().is_empty());
+        drop(s);
+
+        let mut s = store(&d.0);
+        assert!(s.apply(&request).unwrap().sealed);
+        drop(s);
+        std::fs::remove_file(&path).unwrap();
+        let mut s = store(&d.0);
+        assert!(s.apply(&request).is_err());
+        assert!(!path.exists());
+    }
+}
+
+#[test]
+fn combined_append_seal_probe_preserves_the_legacy_reply_encoding() {
+    use super::super::log_op::{LogOpRequest, FLAG_APPEND_SEAL};
+    let d = Directory::new();
+    let mut s = store(&d.0);
+    let ordinary = s.apply(&LogOpRequest::storage_probe()).unwrap();
+    let probe = LogOpRequest::append_seal_storage_probe();
+    assert_eq!(LogOpRequest::from_payload(&probe.encode_to_vec()).unwrap(), probe);
+    assert_eq!(s.apply(&probe).unwrap().encode_to_vec(), ordinary.encode_to_vec());
+    let mut unsupported = probe;
+    unsupported.flags |= 4;
+    assert!(s.apply(&unsupported).is_err());
+
+    let root = ordinary.storage_incarnation().unwrap();
+    s.apply(&initialize(root)).unwrap();
+    let mut append = LogOpRequest::append_published(3, 11, 1, 9, 0, b"data".to_vec(), [3; 16], 4, [7; 16])
+        .for_storage(root, [7; 16]);
+    append.flags = FLAG_APPEND_SEAL;
+    let append = LogOpRequest::from_payload_owned(append.encode_to_vec()).unwrap();
+    let reply = s.apply_deferred(&append).unwrap();
+    assert!(reply.sealed);
+    assert_eq!(reply.durable_length, 4);
+    assert_eq!(reply.published_length, 4);
+    assert!(s.take_pending_syncs().unwrap().is_empty());
+    drop(s);
+    let mut s = store(&d.0);
+    assert!(s.apply(&append).unwrap().sealed);
+    let mut changed = append;
+    changed.data[0] ^= 1;
+    assert!(s.apply(&changed).is_err());
+}
+
 #[test]
 fn native_wire_prevents_legacy_access_and_preserves_identity_after_restart() {
     use super::super::log_op::LogOpRequest;

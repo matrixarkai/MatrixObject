@@ -42,6 +42,7 @@ impl ChunkLogReader {
         length: usize,
         check_route: impl FnMut() -> Result<(), ChunkLogError>,
     ) -> Result<Vec<u8>, ChunkLogError> {
+        let mut bytes = Vec::new();
         self.read_publication_bound(
             epoch,
             initializations,
@@ -49,8 +50,10 @@ impl ChunkLogReader {
             None,
             offset,
             length,
+            &mut bytes,
             check_route,
-        )
+        )?;
+        Ok(bytes)
     }
     /// Read through an actual metadata read pin's physical binding. The caller maps the
     /// binding's configured member order to endpoints and checks pin validity throughout.
@@ -62,21 +65,9 @@ impl ChunkLogReader {
         length: usize,
         check_route: impl FnMut() -> Result<(), ChunkLogError>,
     ) -> Result<Vec<u8>, ChunkLogError> {
-        if self.volume != binding.volume_id
-            || self.chunk != binding.chunk_id
-            || self.generation != binding.generation
-        {
-            return Err(refused("physical pin does not bind this chunk"));
-        }
-        self.read_publication_bound(
-            binding.writer_epoch,
-            &binding.initializations,
-            Some(&binding.storage_incarnations),
-            None,
-            offset,
-            length,
-            check_route,
-        )
+        let mut bytes = Vec::new();
+        self.read_physical_into(binding, None, offset, length, &mut bytes, check_route)?;
+        Ok(bytes)
     }
     pub fn physical_published_length(
         &mut self,
@@ -102,14 +93,31 @@ impl ChunkLogReader {
         length: usize,
         check_route: impl FnMut() -> Result<(), ChunkLogError>,
     ) -> Result<Vec<u8>, ChunkLogError> {
+        let mut bytes = Vec::new();
+        self.read_physical_into(binding, Some(footer), offset, length, &mut bytes, check_route)?;
+        Ok(bytes)
+    }
+
+    // Bytes are provisional until the final pin check succeeds. Callers own
+    // the result buffer and discard it on any read error.
+    pub(in crate::cluster) fn read_physical_into(
+        &mut self,
+        binding: &crate::initialized_log_manifest::PhysicalMemberBinding,
+        footer: Option<&SealedFooter>,
+        offset: u64,
+        length: usize,
+        bytes: &mut Vec<u8>,
+        check_route: impl FnMut() -> Result<(), ChunkLogError>,
+    ) -> Result<(), ChunkLogError> {
         self.check_physical_coordinates(binding)?;
         self.read_publication_bound(
             binding.writer_epoch,
             &binding.initializations,
             Some(&binding.storage_incarnations),
-            Some(footer),
+            footer,
             offset,
             length,
+            bytes,
             check_route,
         )
     }
@@ -133,8 +141,9 @@ impl ChunkLogReader {
         footer: Option<&SealedFooter>,
         offset: u64,
         length: usize,
+        bytes: &mut Vec<u8>,
         mut check_route: impl FnMut() -> Result<(), ChunkLogError>,
-    ) -> Result<Vec<u8>, ChunkLogError> {
+    ) -> Result<(), ChunkLogError> {
         let (source, published, capacity) = self.stabilize_publication_inner(
             epoch,
             initializations,
@@ -148,14 +157,19 @@ impl ChunkLogReader {
         if end > published {
             return Err(refused("read exceeds complete prefix"));
         }
-        let mut bytes = Vec::with_capacity(length);
-        while bytes.len() < length {
-            let count = (length - bytes.len()).min(capacity) as u32;
+        let reuse_reply = bytes.capacity() == 0 && length <= capacity;
+        if !reuse_reply {
+            bytes.reserve(length);
+        }
+        let start = bytes.len();
+        while bytes.len() - start < length {
+            let read = bytes.len() - start;
+            let count = (length - read).min(capacity) as u32;
             let request = LogOpRequest::read_initialized_publication(
                 self.volume,
                 self.chunk,
                 self.generation,
-                offset + bytes.len() as u64,
+                offset + read as u64,
                 count,
                 initializations[source],
             );
@@ -173,10 +187,14 @@ impl ChunkLogReader {
             if reply.data.len() != count as usize {
                 return Err(refused("short complete-prefix read"));
             }
-            bytes.extend_from_slice(&reply.data);
+            if reuse_reply {
+                *bytes = reply.data;
+            } else {
+                bytes.extend_from_slice(&reply.data);
+            }
         }
         check_route()?;
-        Ok(bytes)
+        Ok(())
     }
 
     fn check_publication_reply(

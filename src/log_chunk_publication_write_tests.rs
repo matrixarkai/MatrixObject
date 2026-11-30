@@ -86,6 +86,64 @@ fn initialization_has_an_exact_control_record_and_cold_empty_prefix() {
     );
 }
 #[test]
+fn initial_record_payload_and_seal_share_a_flush_and_recover() {
+    let d = Dir::new();
+    let mut c = open(&d.path());
+    assert!(c.initialize_and_seal_publication(1, [7; 16], b"", [2; 16]).is_err());
+    assert_eq!(std::fs::metadata(d.path()).unwrap().len(), 0);
+    c.initialize_and_seal_publication(1, [7; 16], b"abc", [2; 16]).unwrap();
+    assert_eq!(c.durable_published_length().unwrap(), 3);
+    drop(c);
+
+    let mut c = open(&d.path());
+    let before = std::fs::read(d.path()).unwrap();
+    c.initialize_and_seal_publication(1, [7; 16], b"abc", [2; 16]).unwrap();
+    assert!(c.initialize_and_seal_publication(1, [7; 16], b"abc", [3; 16]).is_err());
+    assert!(c.initialize_and_seal_publication(1, [8; 16], b"abc", [2; 16]).is_err());
+    assert_eq!(std::fs::read(d.path()).unwrap(), before);
+    assert_eq!(c.read_vec(0, 3).unwrap(), b"abc");
+}
+
+#[test]
+fn final_append_and_seal_accepts_only_exact_retries_after_reopen() {
+    let (d, mut c) = initialized();
+    c.append_published(1, 0, b"abc", [1; 16], 0).unwrap();
+    assert!(c.append_and_seal_publication(1, 4, b"def", [2; 16]).is_err());
+    c.append_and_seal_publication(1, 3, b"def", [2; 16]).unwrap();
+    assert_eq!(c.durable_published_length().unwrap(), 6);
+    drop(c);
+
+    let mut c = open(&d.path());
+    let before = std::fs::read(d.path()).unwrap();
+    c.append_and_seal_publication(1, 3, b"def", [2; 16]).unwrap();
+    assert!(c.append_and_seal_publication(1, 3, b"deg", [2; 16]).is_err());
+    assert!(c.append_and_seal_publication(1, 3, b"def", [3; 16]).is_err());
+    assert_eq!(std::fs::read(d.path()).unwrap(), before);
+    assert_eq!(c.read_vec(0, 6).unwrap(), b"abcdef");
+}
+
+#[test]
+fn sealed_retry_checks_payload_beyond_the_first_buffer() {
+    let (d, mut c) = initialized();
+    let data = vec![42; 8193];
+    c.append_and_seal_publication(1, 0, &data, [2; 16]).unwrap();
+    let mut changed = data.clone();
+    changed[8192] ^= 1;
+    assert!(matches!(
+        c.append_and_seal_publication(1, 0, &changed, [2; 16]),
+        Err(LogError::Overlap)
+    ));
+    let mut stored = std::fs::read(d.path()).unwrap();
+    let payload = 2 * PUBLISHED_LOG_HEADER_LEN;
+    stored[payload + 8192] ^= 1;
+    std::fs::write(d.path(), stored).unwrap();
+    assert!(matches!(
+        c.append_and_seal_publication(1, 0, &data, [2; 16]),
+        Err(LogError::Corrupt(_))
+    ));
+}
+
+#[test]
 fn exact_initialization_retry_preserves_existing_data_and_refuses_changed_context() {
     let (d, mut c) = initialized();
     c.append_published(1, 0, b"abc", [1; 16], 3).unwrap();
@@ -100,6 +158,23 @@ fn exact_initialization_retry_preserves_existing_data_and_refuses_changed_contex
     assert_eq!(std::fs::read(d.path()).unwrap(), before);
     assert_eq!(c.published_length(), 3);
 }
+#[test]
+fn initialization_retry_syncs_dirty_data_and_revalidates_after_reopen() {
+    let (d, mut c) = initialized();
+    assert!(c.initialization_synced);
+    c.append_published(1, 0, b"abc", [1; 16], 3).unwrap();
+    assert!(c.needs_sync());
+    c.initialize_publication(1, [7; 16]).unwrap();
+    assert!(!c.needs_sync());
+
+    drop(c);
+    let mut c = open(&d.path());
+    assert!(!c.initialization_synced);
+    c.initialize_publication(1, [7; 16]).unwrap();
+    assert!(c.initialization_synced);
+    assert_eq!(c.read_vec(0, 3).unwrap(), b"abc");
+}
+
 #[test]
 fn initialization_refuses_legacy_and_uninitialized_new_format_history() {
     for new_format in [false, true] {

@@ -100,7 +100,9 @@ fn native_object_process_node() {
             peers,
             directory,
             request_timeout: Duration::from_secs(3),
-            checkpoint_after_bytes: 1024,
+            checkpoint_after_bytes: std::env::var("MATRIXOBJECT_NATIVE_PROCESS_CHECKPOINT_BYTES")
+                .map(|value| value.parse().unwrap())
+                .unwrap_or(1024),
             bootstrap_voters: None,
             peer_tls: None,
             wal_zero_fill_bytes: None,
@@ -128,7 +130,12 @@ impl ServerProcess {
             .append(true)
             .open(&log)
             .unwrap();
-        let mut child = Command::new(std::env::current_exe().unwrap())
+        let executable = if role == "data" && id == 3 {
+            std::env::var_os("MATRIXOBJECT_NATIVE_LEGACY_TEST_BIN").map(PathBuf::from)
+        } else {
+            None
+        };
+        let mut child = Command::new(executable.unwrap_or_else(|| std::env::current_exe().unwrap()))
             .args([
                 "--exact",
                 HELPER,
@@ -205,10 +212,10 @@ pub(crate) struct Cluster {
 }
 impl Cluster {
     pub(crate) fn new() -> Self {
-        Self::with_append_gate(None)
+        Self::with_operation_gate(None)
     }
-    fn with_append_gate(
-        gate: Option<std::sync::Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>>,
+    fn with_operation_gate(
+        gate: Option<(u32, std::sync::Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>)>,
     ) -> Self {
         let root = std::env::temp_dir().join(format!(
             "native-object-processes-{}-{}",
@@ -232,7 +239,7 @@ impl Cluster {
                 "",
             ));
         }
-        let data = if let Some(gate) = gate {
+        let data = if let Some((operation, gate)) = gate {
             result.proxies = result
                 .data
                 .iter()
@@ -242,7 +249,7 @@ impl Cluster {
                         0,
                         false,
                         Some(std::sync::Arc::clone(&gate)),
-                        crate::cluster::log_op::OP_APPEND,
+                        operation,
                     )
                 })
                 .collect();
@@ -331,6 +338,109 @@ impl Drop for Cluster {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn cluster_write_bytes(cluster: &Cluster) -> (u64, u64) {
+    let sum = |nodes: &[ServerProcess]| {
+        nodes.iter().map(|node| {
+            std::fs::read_to_string(format!("/proc/{}/io", node.child.id()))
+                .unwrap()
+                .lines()
+                .find_map(|line| line.strip_prefix("write_bytes:"))
+                .expect("Linux process I/O accounting is incomplete")
+                .trim()
+                .parse::<u64>()
+                .unwrap()
+        }).sum()
+    };
+    (sum(&cluster.data), sum(&cluster.meta))
+}
+
+#[test]
+#[ignore = "release-mode publication benchmark with six journal-backed processes"]
+fn measure_native_publication_at_growing_catalogs() {
+    const SAMPLES: usize = 256;
+    let paired = std::env::var_os("MATRIXOBJECT_NATIVE_PAIRED_PUBLICATION").is_some();
+    let cluster = Cluster::new();
+    let mut client = cluster.client();
+    let body = [71; 4096];
+    let mut count = 0usize;
+    for corpus in [128usize, 1024, 4096] {
+        let mut modes: [[Vec<u128>; 10]; 2] =
+            std::array::from_fn(|_| std::array::from_fn(|_| Vec::with_capacity(SAMPLES)));
+        #[cfg(target_os = "linux")]
+        let mut writes = [(0, 0); 2];
+        while count < corpus + SAMPLES {
+            #[cfg(target_os = "linux")]
+            let before = (count >= corpus).then(|| cluster_write_bytes(&cluster));
+            let mode = usize::from(paired && count >= corpus && (count - corpus) % 2 == 1);
+            let key = format!("sealed-object-{count:08}");
+            let attempt = (count as u128 + 1).to_le_bytes();
+            let mut nonce = [0; 32];
+            nonce[..16].copy_from_slice(&attempt);
+            let start = Instant::now();
+            let mut stage = client.begin("bucket", &key, "writer", nonce, body.len() as u64, None, 120_000).unwrap();
+            let begun = Instant::now();
+            let owned = client.allocate(&mut stage, "native-group", body.len() as u64).unwrap();
+            let allocated = Instant::now();
+            let [connect, initialize, capability, append] = client
+                .measure_sealed_chunk_write(&stage, &owned, &body, attempt, mode == 0)
+                .unwrap();
+            let written = Instant::now();
+            let published = client.publish(&stage, false).unwrap();
+            let finished = Instant::now();
+            #[cfg(target_os = "linux")]
+            if let Some(before) = before {
+                let after = cluster_write_bytes(&cluster);
+                writes[mode].0 += after.0 - before.0;
+                writes[mode].1 += after.1 - before.1;
+            }
+            assert_eq!(published.manifest.length, body.len() as u64);
+            assert_eq!(published.manifest.extents.len(), 1);
+            if count >= corpus {
+                let timings = [
+                    begun - start, allocated - begun, written - allocated,
+                    finished - written, finished - start, connect, initialize, capability, append,
+                ];
+                for (samples, elapsed) in modes[mode].iter_mut().zip(timings) {
+                    samples.push(elapsed.as_nanos());
+                }
+            }
+            count += 1;
+            if count % 256 == 0 {
+                eprintln!("NATIVE_PUBLICATION_PROGRESS objects={count}");
+            }
+        }
+        for index in corpus..corpus + SAMPLES {
+            let key = format!("sealed-object-{index:08}");
+            let start = Instant::now();
+            let pin = client.pin("bucket", &key, 120_000).unwrap();
+            let read = client.read_range(&pin, 0, body.len()).unwrap();
+            client.close_pin(&pin).unwrap();
+            let mode = usize::from(paired && (index - corpus) % 2 == 1);
+            modes[mode][9].push(start.elapsed().as_nanos());
+            assert_eq!(read, body);
+        }
+        for (mode, samples) in modes.into_iter().enumerate().take(if paired { 2 } else { 1 }) {
+            let mode_name = if mode == 0 { "one_flush" } else { "separate" };
+            let expected = if paired { SAMPLES / 2 } else { SAMPLES };
+            #[cfg(target_os = "linux")]
+            eprintln!("NATIVE_PUBLICATION_IO corpus={corpus} mode={mode_name} data_write_bytes={} metadata_write_bytes={} logical_bytes={}",
+                writes[mode].0, writes[mode].1, expected * body.len());
+            for (phase, mut samples) in [
+                "begin", "allocate", "write", "seal_and_publish", "total",
+                "write_route_and_connect", "write_initialize", "write_capability", "write_append",
+                "pin_read_close",
+            ].into_iter().zip(samples) {
+                assert_eq!(samples.len(), expected);
+                samples.sort_unstable();
+                let percentile = |p: usize| samples[(expected * p).div_ceil(100) - 1];
+                eprintln!("NATIVE_PUBLICATION_CORPUS corpus={corpus} mode={mode_name} phase={phase} samples={expected} p50_ns={} p95_ns={} p99_ns={} max_ns={}",
+                    percentile(50), percentile(95), percentile(99), samples[expected - 1]);
+            }
+        }
+    }
+}
+
 #[test]
 fn native_object_stages_pins_and_data_only_appends_survive_six_process_restarts() {
     let mut cluster = Cluster::new();
@@ -411,6 +521,10 @@ fn native_object_stages_pins_and_data_only_appends_survive_six_process_restarts(
     );
     assert_eq!(writer.pending_identity(), Some(identity));
     cluster.data[2].restart();
+    assert!(matches!(
+        writer.append(&[81; 4096], identity),
+        Err(NativeObjectError::Unknown(ref error)) if error.to_string().contains("pending append bytes changed")
+    ));
     assert_eq!(
         writer.append(&body, identity).unwrap(),
         expected.len() as u64 + body.len() as u64
@@ -625,6 +739,8 @@ fn native_stage_prefixes_are_sealed_before_more_chunks_are_written() {
     assert_eq!(client.metadata_position().unwrap(), before);
     let pin = client.pin("bucket", "bounded-stage", 120_000).unwrap();
     assert_eq!(client.length(&pin).unwrap(), expected.len() as u64);
+    let crossing = chunk_bytes - 2;
+    assert_eq!(client.read_range(&pin, crossing as u64, 4).unwrap(), expected[crossing..crossing + 4]);
     assert_eq!(
         client.read_range(&pin, 0, expected.len()).unwrap(),
         expected
@@ -636,7 +752,9 @@ fn native_stage_prefixes_are_sealed_before_more_chunks_are_written() {
 #[test]
 fn native_staged_write_reaches_every_member_before_waiting_for_any_acknowledgment() {
     let gate = std::sync::Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
-    let cluster = Cluster::with_append_gate(Some(std::sync::Arc::clone(&gate)));
+    let cluster = Cluster::with_operation_gate(Some((
+        crate::cluster::log_op::OP_APPEND, std::sync::Arc::clone(&gate),
+    )));
     let mut client = cluster.client();
     let body = vec![53; 8192];
     let mut stage = client
@@ -698,6 +816,52 @@ fn native_staged_write_reaches_every_member_before_waiting_for_any_acknowledgmen
     );
     client.close_pin(&pin).unwrap();
     println!("NATIVE_STAGE_FANOUT_EVIDENCE metadata=3 data=3 required_acks=3 prefix_metadata_commits=0 sealed_retry=passed foreign_attempt=refused exact_bytes=8196");
+}
+
+#[test]
+fn native_allocation_and_publication_fan_out_before_waiting_for_replies() {
+    use crate::cluster::log_op::{OP_INITIALIZE, OP_SEAL, OP_STORAGE, OP_TAIL};
+    use std::sync::{Arc, Condvar, Mutex};
+    for operation in [OP_STORAGE, OP_INITIALIZE, OP_TAIL, OP_SEAL] {
+        let gate = Arc::new((Mutex::new(0), Condvar::new()));
+        let cluster = Cluster::with_operation_gate(Some((operation, Arc::clone(&gate))));
+        let mut client = cluster.client();
+        let body = [19; 4096];
+        let mut stage = client.begin("bucket", "parallel-publication", "writer",
+            [1; 32], body.len() as u64, None, 120_000).unwrap();
+        let owned = client.allocate(&mut stage, "native-group", body.len() as u64).unwrap();
+        if operation == OP_STORAGE {
+            assert_eq!(*gate.0.lock().unwrap(), 3);
+            continue;
+        }
+        client.write_chunk(&stage, &owned, &body, [2; 16]).unwrap();
+        let published = client.publish(&stage, false).unwrap();
+        assert_eq!(published.manifest.length, body.len() as u64);
+        assert_eq!(*gate.0.lock().unwrap(), 3);
+    }
+}
+
+#[test]
+#[ignore = "requires a protocol-5 test binary predating combined append and seal"]
+fn native_sealed_publication_falls_back_with_one_legacy_replica() {
+    use crate::cluster::log_op::OP_SEAL;
+    use std::sync::{Arc, Condvar, Mutex};
+
+    assert!(std::env::var_os("MATRIXOBJECT_NATIVE_LEGACY_TEST_BIN").is_some());
+    let gate = Arc::new((Mutex::new(0), Condvar::new()));
+    let cluster = Cluster::with_operation_gate(Some((OP_SEAL, Arc::clone(&gate))));
+    let mut client = cluster.client();
+    let body = [61; 4096];
+    let mut stage = client
+        .begin("bucket", "mixed-replicas", "writer", [1; 32], body.len() as u64, None, 120_000)
+        .unwrap();
+    let owned = client.allocate(&mut stage, "native-group", body.len() as u64).unwrap();
+    client.write_sealed_chunk(&stage, &owned, &body, [2; 16]).unwrap();
+    assert_eq!(*gate.0.lock().unwrap(), 3, "all replicas must take the separate seal path");
+    client.publish(&stage, false).unwrap();
+    let pin = client.pin("bucket", "mixed-replicas", 120_000).unwrap();
+    assert_eq!(client.read_range(&pin, 0, body.len()).unwrap(), body);
+    client.close_pin(&pin).unwrap();
 }
 
 #[test]

@@ -1,5 +1,190 @@
 # Star foreground operations at growing corpus sizes
 
+## Native log corpus benchmark
+
+```sh
+MATRIXOBJECT_CORPUS_SEED_DIR=/dev/shm cargo test --locked --release --all-features --lib \
+  measure_native_log_at_growing_corpora -- --ignored --nocapture --test-threads=1
+```
+
+The benchmark compares one local replica at 1,024, 8,192 and 32,768 sealed
+4 KiB chunks. Each size runs 512 reads over the corpus and 512 synchronized
+appends to a separate tail. It reports p50, p95 and p99 store-call latency and
+append-file growth. The optional Linux seed directory speeds up setup. The
+fixture is copied and synchronized on the test's temporary filesystem before
+timing. Use a disk-backed `TMPDIR` to measure durable appends.
+
+```sh
+MATRIXOBJECT_CORPUS_SEED_DIR=/dev/shm cargo test --locked --release --all-features --lib \
+  measure_native_all_member_append_at_growing_corpora -- --ignored --nocapture --test-threads=1
+```
+
+The all-member benchmark uses three journal-backed replicas over loopback TCP
+and the native data-plane append transport, up to 131,072 sealed chunks per
+replica. An initial tail probe per replica measures lazy storage recovery outside
+the steady-state samples. At each corpus size it times 256
+fresh 4 KiB appends and an exact retry of each append. Success requires all
+three confirmations. It reports latency separately for fresh appends and
+retries, and verifies the combined growth of the three tail files. Metadata
+lease acquisition and object publication are outside the measured interval.
+After the append samples, it also times 32 fresh durable initializations per
+replica, issuing one initialization RPC at a time.
+On Linux, the benchmark samples process `write_bytes` around the append and
+initialization phases. The append value includes the interleaved retries and
+all three replicas. This is kernel storage write accounting and excludes data
+written internally by the device. For a meaningful result, run the filtered
+benchmark alone with a disk-backed `TMPDIR`.
+The benchmark also sends the same logical byte count in 64 independently
+acknowledged 16 KiB records to measure the effect of payload size on write
+amplification. This phase follows the 4 KiB records on the same tail.
+
+One WSL ext4 run, with 256 fresh 4 KiB appends and 256 exact retries at
+each size, reported the following latencies in milliseconds:
+
+| Sealed chunks per replica | Fresh p50 | Fresh p95 | Fresh p99 | Retry p99 | First tail probe range |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,024 | 4.43 | 5.54 | 6.28 | 0.41 | 0.85–1.10 |
+| 8,192 | 4.19 | 5.44 | 6.47 | 0.35 | 5.00–6.54 |
+| 32,768 | 2.69 | 5.07 | 5.56 | 0.37 | 17.93–20.05 |
+| 131,072 | 3.60 | 5.55 | 8.73 | 0.88 | 99.59–129.81 |
+
+Across all four sizes, kernel write accounting measured 6.00× amplification
+for 4 KiB records and 3.75× for 16 KiB records, summed across the three
+replicas. The first probe cost grows with the storage ownership registry.
+Steady-state p95 stayed within 0.49 ms across the sweep, while the highest
+fresh and retry p99 values occurred at 131,072 chunks.
+
+```sh
+cargo test --locked --release --all-features --lib \
+  measure_native_same_tail_group_amplification -- --ignored --nocapture --test-threads=1
+```
+
+This Linux benchmark uses one native log store and its deferred sync path.
+It compares one sync per 4 KiB append with one sync per group of four distinct
+4 KiB appends, while checking the same final durable prefix in both cases.
+On WSL ext4, grouping four appends reduced the sync count from 256 to 64
+and kernel write accounting from 2,097,152 to 1,327,104 bytes for 1 MiB of
+payload (2.00× to 1.27× per replica). This measures a group already admitted
+to the store and does not include time waiting for a group to form.
+
+## Native publication corpus benchmark
+
+```sh
+cargo test --locked --release --all-features --lib \
+  measure_native_fresh_chunk_write_amplification -- --ignored --nocapture --test-threads=1
+```
+
+This Linux benchmark initializes, appends to, and seals 256 fresh chunks of
+each payload size on one local replica. WSL ext4 kernel write accounting reported:
+
+| Payload per chunk | Initialization bytes | Append bytes | Seal bytes | Total / logical |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 KiB | 5,292,032 | 2,097,152 | 1,048,576 | 8.05× |
+| 16 KiB | 5,296,128 | 5,242,880 | 1,048,576 | 2.76× |
+| 64 KiB | 5,296,128 | 17,825,792 | 1,048,576 | 1.44× |
+
+Initialization represents 63% of the measured data-replica writes at 4 KiB.
+Its absolute cost is about 20 KiB per chunk at every tested payload size. The
+4 KiB ratio corresponds to roughly 24.14× for three replicas, before
+metadata-voter writes.
+The benchmark also runs 256 fresh 4 KiB chunks with the append deferred until
+the seal flush. The shared flush reduced total writes from 8.05× to 7.05× per
+replica, saving 4 KiB per chunk. Native staged writes can use the same flush
+when all replicas advertise support and the caller knows the chunk will seal.
+Using data-only syncs for the two ownership files produced the same byte
+counts on WSL ext4. The benchmark retains full file syncs on that path.
+
+```sh
+MATRIXOBJECT_NATIVE_PROCESS_CHECKPOINT_BYTES=67108864 cargo test --locked --release \
+  --all-features --lib measure_native_publication_at_growing_catalogs -- \
+  --ignored --nocapture --test-threads=1
+```
+
+This loopback workload runs three data replicas and three metadata voters in
+separate processes. It measures single-chunk 4 KiB sealed publications at 128,
+1,024, and 4,096 existing objects, with 256 samples per size. The metadata
+checkpoint threshold matches the metaserver default. The read phase includes
+pin acquisition, range read, and pin release and follows the publication
+samples. On Linux, process `write_bytes` deltas report storage writes charged
+to the data replicas and metadata voters during the publication interval.
+Follower work may finish after the sampled interval, and the counters exclude
+device-internal writes.
+
+One WSL loopback run on ext4 with parallel allocation probes reported the
+following latencies in milliseconds. Each row contains 32 measured publications.
+
+| Existing objects | Allocate p50 | Allocate p95 | Write p50 | Write p95 | Total p50 | Total p95 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 3.59 | 5.30 | 26.68 | 34.42 | 39.50 | 46.74 |
+| 1,024 | 3.72 | 4.12 | 21.04 | 29.21 | 34.89 | 44.75 |
+| 4,096 | 4.22 | 5.46 | 29.86 | 34.26 | 45.39 | 51.58 |
+
+Each sample window recorded 3,170,304 data-replica write bytes and 1,277,952
+metadata-voter write bytes for 131,072 logical bytes (33.94× total). The write
+phase had the highest median latency at every size. A single run with 32
+samples per size is insufficient to establish flat tail latency.
+
+A subsequent run used `write_sealed_chunk`, which shares the final append
+and seal flush when all three replicas support it. Each window recorded
+2,777,088 data-replica bytes and 1,277,952 metadata-voter bytes per 131,072
+logical bytes. This reduced total amplification from 33.94× to 30.94× at
+every size. Total p95 was 86.35, 65.27, and 48.81 ms, respectively. The runs
+show substantial timing variation across equivalent catalog sizes.
+
+The 256-sample run below used the same combined path. Publication latencies
+are in milliseconds. Each window published 1 MiB of logical payload.
+
+| Starting objects | Total p50 | Total p95 | Total p99 | Max | Total write amplification |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 42.22 | 59.29 | 81.90 | 159.33 | 30.94× |
+| 1,024 | 40.86 | 52.24 | 95.66 | 115.52 | 30.92× |
+| 4,096 | 41.56 | 56.30 | 83.22 | 232.14 | 30.93× |
+
+The sample medians were within 1.37 ms and p99 did not rise monotonically
+with the catalog size. The 232 ms maximum at 4,096 objects motivates repeated
+runs and finer timing within the write phase before drawing tail conclusions.
+
+The next 256-sample run timed the staged-write phases separately. Latencies
+are in milliseconds, with each cell reporting p50 / p99.
+
+| Starting objects | Route and connect | Initialize | Capability probe | Append and seal |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 | 0.62 / 1.21 | 30.32 / 42.87 | 0.21 / 0.57 | 4.20 / 7.72 |
+| 1,024 | 0.54 / 1.18 | 24.82 / 42.39 | 0.22 / 0.58 | 2.89 / 8.25 |
+| 4,096 | 0.70 / 1.18 | 29.00 / 46.39 | 0.24 / 0.55 | 3.28 / 7.58 |
+
+Replica initialization dominated the staged-write median and p99 at every
+size. These timings include the client waiting for all three replicas.
+
+With one-flush creation negotiated for single-record sealed writes, the same
+benchmark reported the following. Latencies are in milliseconds.
+
+| Starting objects | Total p50 | Total p95 | Total p99 | Data write amplification | Total write amplification |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 45.32 | 54.39 | 59.41 | 18.15× | 30.41× |
+| 1,024 | 43.57 | 49.81 | 57.56 | 18.15× | 29.37× |
+| 4,096 | 48.55 | 62.28 | 67.37 | 18.16× | 27.94× |
+
+The data replicas wrote 12 KiB less per 4 KiB publication than in the
+preceding 256-sample run. Metadata-voter write counts varied by window.
+The `write_append` timing now includes creation and sealing on this path,
+and there is no standalone `write_initialize` RPC.
+
+To test a mixed rollout, point `MATRIXOBJECT_NATIVE_LEGACY_TEST_BIN` at a
+protocol-5 library test binary built before combined append and seal support.
+The fixture runs one data replica from that binary and checks that all three
+replicas take the separate seal path and that the published bytes read back.
+
+```sh
+MATRIXOBJECT_NATIVE_LEGACY_TEST_BIN=/path/to/legacy-test-binary \
+  cargo test --locked --release --all-features --lib \
+  native_sealed_publication_falls_back_with_one_legacy_replica -- --ignored --test-threads=1
+```
+
+## Historical page API measurements
+
+The commands and results below describe retired page APIs at the cited revisions.
+
 The corpus workload measures fixed-size data requests against journal-backed
 Star replicas. Background page count and manifest extent count are different
 variables: the append traffic measurements in `the retired page-granular guides`

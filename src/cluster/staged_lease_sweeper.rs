@@ -2,18 +2,57 @@
 // Copyright 2026 MatrixArkAI
 //! Select a bounded set of expired ownership records, without mutating state.
 use crate::{staged_allocation::StagedAllocationRequest, MatrixMetaService, ObjectError};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(super) const INTERVAL: Duration = Duration::from_secs(1);
 pub(super) const BATCH: usize = 4;
 
+struct LeaseClock {
+    observed: Instant,
+    epoch_ms: u64,
+}
+
+impl LeaseClock {
+    fn sample(&mut self, observed: Instant, wall_ms: u64) -> u64 {
+        let elapsed = observed.saturating_duration_since(self.observed).as_millis();
+        let projected = self.epoch_ms.saturating_add(u64::try_from(elapsed).unwrap_or(u64::MAX));
+        if wall_ms > projected {
+            self.observed = observed;
+            self.epoch_ms = wall_ms;
+            wall_ms
+        } else {
+            projected
+        }
+    }
+}
+
+static LEASE_CLOCK: Mutex<Option<LeaseClock>> = Mutex::new(None);
+
 pub(super) fn now_ms() -> Result<u64, ObjectError> {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    // Serialize both samples so a caller never observes an older monotonic
+    // instant after another caller moves the reference pair forward.
+    let mut clock = LEASE_CLOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let observed = Instant::now();
+    let wall_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .map_err(|_| ObjectError::PreconditionFailed("metadata clock precedes epoch".into()))?
         .as_millis()
         .try_into()
-        .map_err(|_| ObjectError::PreconditionFailed("metadata clock exceeds lease range".into()))
+        .map_err(|_| ObjectError::PreconditionFailed("metadata clock exceeds lease range".into()))?;
+    Ok(clock.get_or_insert(LeaseClock { observed, epoch_ms: wall_ms }).sample(observed, wall_ms))
+}
+
+#[test]
+fn lease_clock_keeps_advancing_during_backward_wall_clock_steps() {
+    let start = Instant::now();
+    let mut clock = LeaseClock { observed: start, epoch_ms: 3_000 };
+    assert_eq!(clock.sample(start + Duration::from_micros(500), 3_000), 3_000);
+    assert_eq!(clock.sample(start + Duration::from_millis(1), 3_000), 3_001);
+    assert_eq!(clock.sample(start + Duration::from_millis(40), 2_025), 3_040);
+    assert_eq!(clock.sample(start + Duration::from_millis(100), 2_100), 3_100);
+    assert_eq!(clock.sample(start + Duration::from_millis(120), 4_000), 4_000);
+    assert_eq!(clock.sample(start + Duration::from_millis(160), 3_910), 4_040);
 }
 
 pub(super) fn commands(service: &MatrixMetaService, now: u64) -> Vec<StagedAllocationRequest> {

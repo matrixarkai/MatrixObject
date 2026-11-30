@@ -8,7 +8,10 @@ use std::path::PathBuf;
 struct Dir(PathBuf);
 impl Dir {
     fn new(name: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("logstorelimits-{}-{name}", std::process::id()));
+        Self::new_in(&std::env::temp_dir(), name)
+    }
+    fn new_in(parent: &std::path::Path, name: &str) -> Self {
+        let path = parent.join(format!("logstorelimits-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         Self(path)
@@ -33,6 +36,94 @@ fn read(store: &mut LogChunkStore, chunk: u64, offset: u64, length: usize) -> Re
 }
 fn refused_for_the_tail_budget(error: &ObjectError) -> bool {
     matches!(error, ObjectError::PreconditionFailed(message) if message == TAIL_BUDGET_MESSAGE)
+}
+
+#[test]
+#[ignore = "release-mode corpus benchmark on a dedicated local filesystem"]
+fn measure_native_log_at_growing_corpora() {
+    use std::time::Instant;
+
+    const RECORD_BYTES: usize = 4096;
+    const SAMPLES: usize = 512;
+    let data = vec![0x57; RECORD_BYTES];
+    let initialization = [1; 16];
+    // On Linux, an optional tmpfs seed avoids paying durable synchronization for
+    // setup. Copy and sync the closed fixture on the measurement filesystem.
+    let seed_parent = std::env::var_os("MATRIXOBJECT_CORPUS_SEED_DIR").map(PathBuf::from);
+
+    for background_chunks in [1024u64, 8192, 32768] {
+        let dir = Dir::new(&format!("corpus-{background_chunks}"));
+        let seed = seed_parent.as_ref().map(|parent| {
+            Dir::new_in(parent, &format!("seed-{background_chunks}"))
+        });
+        let mut store = LogChunkStore::open(&seed.as_ref().unwrap_or(&dir).0).unwrap();
+        store.set_publication_writes(true);
+        let storage = store.apply(&LogOpRequest::storage_probe()).unwrap()
+            .storage_incarnation().unwrap();
+        let initialize = |chunk| {
+            LogOpRequest::initialize_publication(1, chunk, 1, 1, initialization)
+                .for_storage(storage, initialization)
+        };
+        let append = |chunk, index: usize| {
+            let offset = (index * RECORD_BYTES) as u64;
+            LogOpRequest::append_published(
+                1, chunk, 1, 1, offset, data.clone(), (index as u128 + 1).to_le_bytes(),
+                offset + RECORD_BYTES as u64, initialization,
+            ).for_storage(storage, initialization)
+        };
+        for chunk in 1..=background_chunks {
+            store.apply(&initialize(chunk)).unwrap();
+            store.apply(&append(chunk, 0)).unwrap();
+            let seal = LogOpRequest::seal_publication(1, chunk, 1, 1, initialization, false)
+                .for_storage(storage, initialization);
+            store.apply(&seal).unwrap();
+        }
+        drop(store);
+        if let Some(seed) = seed {
+            assert!(std::process::Command::new("cp")
+                .arg("-a").arg(seed.0.join(".")).arg(&dir.0).status().unwrap().success());
+            assert!(std::process::Command::new("sync")
+                .arg("-f").arg(&dir.0).status().unwrap().success());
+        }
+        let mut store = LogChunkStore::open(&dir.0).unwrap();
+        store.set_publication_writes(true);
+        assert_eq!(store.apply(&LogOpRequest::storage_probe()).unwrap().storage_incarnation(), Some(storage));
+
+        let mut reads = Vec::with_capacity(SAMPLES);
+        for index in 0..SAMPLES {
+            let chunk = 1 + (index as u64 * 104729 % background_chunks);
+            let request = LogOpRequest::read_initialized_publication(
+                1, chunk, 1, 0, RECORD_BYTES as u32, initialization,
+            ).for_storage(storage, initialization);
+            let start = Instant::now();
+            let reply = store.apply(&request).unwrap();
+            reads.push(start.elapsed());
+            assert_eq!(reply.data, data);
+        }
+
+        let tail = background_chunks + 1;
+        store.apply(&initialize(tail)).unwrap();
+        let path = store.path(1, tail);
+        let before = path.metadata().unwrap().len();
+        let mut appends = Vec::with_capacity(SAMPLES);
+        for index in 0..SAMPLES {
+            let request = append(tail, index);
+            let start = Instant::now();
+            store.apply(&request).unwrap();
+            appends.push(start.elapsed());
+        }
+        let appended_bytes = path.metadata().unwrap().len() - before;
+        let written_per_record = RECORD_BYTES + crate::log_chunk::PUBLISHED_LOG_HEADER_LEN;
+        assert_eq!(appended_bytes, (SAMPLES * written_per_record) as u64);
+        for (operation, mut samples) in [("read", reads), ("append", appends)] {
+            samples.sort_unstable();
+            let percentile = |p: usize| samples[(SAMPLES * p).div_ceil(100) - 1].as_nanos();
+            eprintln!(
+                "NATIVE_LOG_CORPUS background_chunks={background_chunks} operation={operation} samples={SAMPLES} p50_ns={} p95_ns={} p99_ns={} append_file_bytes={appended_bytes} append_payload_bytes={}",
+                percentile(50), percentile(95), percentile(99), SAMPLES * RECORD_BYTES,
+            );
+        }
+    }
 }
 
 #[test]

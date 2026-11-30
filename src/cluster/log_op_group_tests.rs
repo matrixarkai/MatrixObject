@@ -88,6 +88,34 @@ fn a_deferred_group_syncs_each_dirty_chunk_once_however_many_records_it_holds() 
 }
 
 #[test]
+fn a_deferred_retry_only_reuses_completed_syncs() {
+    let dir = Dir::new("retry-sync");
+    let mut store = LogChunkStore::open(&dir.0).unwrap();
+    let first = LogOpRequest::append(1, 1, 1, 1, 0, bytes(1, 100));
+    let second = LogOpRequest::append(1, 1, 1, 1, 100, bytes(2, 100));
+    store.apply_deferred(&first).unwrap();
+    let first_sync = store.take_pending_syncs().unwrap();
+    store.apply_deferred(&first).unwrap();
+    assert!(store.has_dirty(), "an in-flight sync cannot satisfy a retry yet");
+    store.apply_deferred(&second).unwrap();
+    sync_pending(&first_sync).unwrap();
+    store.note_synced(&first_sync);
+    assert_eq!(store.apply(&LogOpRequest::tail(1, 1, 1)).unwrap().durable_length, 100);
+    let second_sync = store.take_pending_syncs().unwrap();
+    assert_eq!(second_sync.len(), 1);
+    sync_pending(&second_sync).unwrap();
+    store.note_synced(&second_sync);
+    assert_eq!(store.apply_deferred(&first).unwrap().durable_length, 200);
+    assert_eq!(store.apply_deferred(&second).unwrap().durable_length, 200);
+    assert!(store.take_pending_syncs().unwrap().is_empty());
+
+    drop((first_sync, second_sync, store));
+    let mut reopened = LogChunkStore::open(&dir.0).unwrap();
+    reopened.apply_deferred(&first).unwrap();
+    assert!(reopened.has_dirty(), "replay alone does not establish a sync watermark");
+}
+
+#[test]
 fn a_read_never_returns_a_byte_that_no_sync_has_covered() {
     let dir = Dir::new("readcap");
     let mut n = node(&dir.0);

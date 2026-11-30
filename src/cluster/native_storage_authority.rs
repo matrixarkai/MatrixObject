@@ -4,13 +4,17 @@
 //! One entry per chunk transition; appends and reads only consult the resident index.
 use prost::Message;
 use ring::rand::{SecureRandom, SystemRandom};
-use std::collections::BTreeMap;
+use std::collections::hash_map::Entry as MapEntry;
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 const REGISTRY_MAGIC: &[u8] = b"MOSRSOWNER1";
 const ANCHOR_MAGIC: &[u8] = b"MOSRSANCHOR1";
 const MAX_RECORD: usize = 512;
+const MAX_ANCHOR: usize = 2048;
+const RECORD_OVERHEAD: usize = 4 + 32;
+const MAX_REPLAY_RESERVATION: u64 = 128 * 1024;
 const PENDING: u32 = 1;
 const READY: u32 = 2;
 const RETIRED: u32 = 3;
@@ -42,24 +46,38 @@ pub(super) struct StorageOwner {
     #[prost(uint32, tag = "6")]
     pub state: u32,
 }
-impl StorageOwner {
-    fn validate(&self) -> io::Result<()> {
-        crate::ChunkId::new(self.volume, self.chunk)
+#[derive(Clone, Copy)]
+struct OwnerState {
+    epoch: u64,
+    initialization: [u8; 16],
+    generation: u32,
+    state: u32,
+}
+impl OwnerState {
+    fn from_wire(owner: &StorageOwner) -> io::Result<Self> {
+        crate::ChunkId::new(owner.volume, owner.chunk)
             .map_err(|_| invalid("invalid owner coordinates"))?;
-        if self.generation == 0
-            || self.epoch == 0
-            || self.initialization.len() != 16
-            || self.initialization.iter().all(|b| *b == 0)
-            || !matches!(self.state, PENDING | READY | RETIRED)
+        let initialization = owner
+            .initialization
+            .as_slice()
+            .try_into()
+            .map_err(|_| invalid("invalid native storage owner"))?;
+        if owner.generation == 0
+            || owner.epoch == 0
+            || initialization == [0; 16]
+            || !matches!(owner.state, PENDING | READY | RETIRED)
         {
             return Err(invalid("invalid native storage owner"));
         }
-        Ok(())
+        Ok(Self {
+            epoch: owner.epoch,
+            initialization,
+            generation: owner.generation,
+            state: owner.state,
+        })
     }
     fn same_identity(&self, other: &Self) -> bool {
-        self.volume == other.volume
-            && self.chunk == other.chunk
-            && self.generation == other.generation
+        self.generation == other.generation
             && self.epoch == other.epoch
             && self.initialization == other.initialization
     }
@@ -92,7 +110,8 @@ pub(super) struct NativeStorageAuthority {
     directory: PathBuf,
     registry: File,
     anchor: Anchor,
-    owners: BTreeMap<(u64, u64), StorageOwner>,
+    entry_buffer: Entry,
+    owners: HashMap<(u64, u64), OwnerState>,
     poisoned: bool,
 }
 impl NativeStorageAuthority {
@@ -149,8 +168,13 @@ impl NativeStorageAuthority {
             return Err(invalid("invalid native storage anchor"));
         }
         registry.seek(SeekFrom::Start(0))?;
-        let mut header = vec![0; REGISTRY_MAGIC.len() + 16];
-        registry.read_exact(&mut header)?;
+        // Buffer only the anchored prefix. A crash can leave an uncommitted suffix.
+        let mut committed = BufReader::with_capacity(
+            64 * 1024,
+            Read::by_ref(&mut registry).take(anchor.length),
+        );
+        let mut header = [0; REGISTRY_MAGIC.len() + 16];
+        committed.read_exact(&mut header)?;
         if !header.starts_with(REGISTRY_MAGIC)
             || header[REGISTRY_MAGIC.len()..] != anchor.incarnation
         {
@@ -159,44 +183,79 @@ impl NativeStorageAuthority {
         let mut position = header.len() as u64;
         let mut previous = digest(&header);
         let mut sequence = 0;
-        let mut owners = BTreeMap::new();
+        if anchor.sequence > (anchor.length - position) / (RECORD_OVERHEAD as u64 + 1) {
+            return Err(invalid("storage anchor sequence exceeds its committed length"));
+        }
+        let mut owners = HashMap::new();
+        // Most owners have a reservation and a ready record. Bound the hint
+        // because recovery has yet to validate any of those records.
+        let expected_owners = (anchor.sequence / 2).min(MAX_REPLAY_RESERVATION) as usize;
+        owners
+            .try_reserve(expected_owners)
+            .map_err(|_| io::Error::other("could not reserve the storage replay index"))?;
+        let mut payload = [0; MAX_RECORD];
+        let mut canonical = [0; MAX_RECORD];
+        let mut entry = Entry {
+            owner: Some(StorageOwner::default()),
+            ..Default::default()
+        };
         while position < anchor.length {
             if anchor.length - position < 4 {
                 return Err(invalid("truncated committed storage entry"));
             }
             let mut size = [0; 4];
-            registry.read_exact(&mut size)?;
+            committed.read_exact(&mut size)?;
             let size = u32::from_be_bytes(size) as usize;
             if size == 0 || size > MAX_RECORD || anchor.length - position < 4 + size as u64 + 32 {
                 return Err(invalid("invalid committed storage entry size"));
             }
-            let mut payload = vec![0; size];
-            registry.read_exact(&mut payload)?;
+            let payload = &mut payload[..size];
+            committed.read_exact(payload)?;
             let mut checksum = [0; 32];
-            registry.read_exact(&mut checksum)?;
-            if digest(&payload) != checksum {
+            committed.read_exact(&mut checksum)?;
+            if digest(payload) != checksum {
                 return Err(invalid("storage entry checksum differs"));
             }
-            let entry = Entry::decode(payload.as_slice())
+            // Merge into an empty message while retaining both byte buffers.
+            entry.version = 0;
+            entry.sequence = 0;
+            entry.previous.clear();
+            let owner = entry.owner.as_mut().expect("replay buffer has an owner");
+            owner.initialization.clear();
+            *owner = StorageOwner {
+                initialization: std::mem::take(&mut owner.initialization),
+                ..Default::default()
+            };
+            entry.merge(&*payload)
                 .map_err(|_| invalid("invalid storage entry protobuf"))?;
-            if entry.encode_to_vec() != payload
-                || entry.version != 1
+            if entry.version != 1
                 || entry.sequence != sequence + 1
                 || entry.previous != previous
+                || entry.encoded_len() != size
+                || entry.encode(&mut &mut canonical[..size]).is_err()
+                || canonical[..size] != *payload
             {
                 return Err(invalid(
                     "storage entry history is not canonical and consecutive",
                 ));
             }
             let owner = entry
-                .owner
+                .owner.as_ref()
                 .ok_or_else(|| invalid("storage entry lacks owner"))?;
-            Self::check_transition(&owners, &owner)?;
-            owners.insert((owner.volume, owner.chunk), owner);
+            let key = (owner.volume, owner.chunk);
+            let owner = OwnerState::from_wire(owner)?;
+            let slot = owners.entry(key);
+            let previous_owner = match &slot {
+                MapEntry::Occupied(entry) => Some(entry.get()),
+                MapEntry::Vacant(_) => None,
+            };
+            Self::check_transition(previous_owner, &owner)?;
+            slot.insert_entry(owner);
             sequence += 1;
             previous = checksum;
             position += 4 + size as u64 + 32;
         }
+        drop(committed);
         if sequence != anchor.sequence || previous.as_slice() != anchor.digest {
             return Err(invalid("storage anchor does not bind committed history"));
         }
@@ -211,6 +270,15 @@ impl NativeStorageAuthority {
             directory,
             registry,
             anchor,
+            entry_buffer: Entry {
+                version: 1,
+                previous: vec![0; 32],
+                owner: Some(StorageOwner {
+                    initialization: vec![0; 16],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
             owners,
             poisoned: false,
         })
@@ -218,9 +286,9 @@ impl NativeStorageAuthority {
     fn read_anchor(directory: &Path) -> io::Result<Anchor> {
         let mut bytes = Vec::new();
         File::open(directory.join("anchor"))?
-            .take(2049)
+            .take((MAX_ANCHOR + 1) as u64)
             .read_to_end(&mut bytes)?;
-        if bytes.len() > 2048
+        if bytes.len() > MAX_ANCHOR
             || bytes.len() < ANCHOR_MAGIC.len() + 32
             || !bytes.starts_with(ANCHOR_MAGIC)
         {
@@ -239,28 +307,34 @@ impl NativeStorageAuthority {
         Ok(anchor)
     }
     fn persist_anchor(directory: &Path, anchor: &Anchor) -> io::Result<()> {
-        let mut bytes = ANCHOR_MAGIC.to_vec();
+        let payload_start = ANCHOR_MAGIC.len();
+        let payload_end = payload_start + anchor.encoded_len();
+        if payload_end > MAX_ANCHOR - 32 {
+            return Err(invalid("storage anchor too large"));
+        }
+        let mut bytes = [0; MAX_ANCHOR];
+        bytes[..payload_start].copy_from_slice(ANCHOR_MAGIC);
         anchor
-            .encode(&mut bytes)
+            .encode(&mut &mut bytes[payload_start..payload_end])
             .map_err(|_| invalid("storage anchor encoding failed"))?;
-        bytes.extend_from_slice(&digest(&bytes));
+        let checksum = digest(&bytes[..payload_end]);
+        bytes[payload_end..payload_end + 32].copy_from_slice(&checksum);
         let mut file = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .open(directory.join("anchor.pending"))?;
-        file.write_all(&bytes)?;
+        file.write_all(&bytes[..payload_end + 32])?;
         file.sync_all()?;
         drop(file);
         std::fs::rename(directory.join("anchor.pending"), directory.join("anchor"))?;
         sync_directory(directory)
     }
     fn check_transition(
-        owners: &BTreeMap<(u64, u64), StorageOwner>,
-        owner: &StorageOwner,
+        previous: Option<&OwnerState>,
+        owner: &OwnerState,
     ) -> io::Result<()> {
-        owner.validate()?;
-        match owners.get(&(owner.volume, owner.chunk)) {
+        match previous {
             None if owner.state == PENDING => Ok(()),
             Some(old)
                 if old.same_identity(owner)
@@ -279,41 +353,49 @@ impl NativeStorageAuthority {
             Ok(())
         }
     }
-    fn commit(&mut self, owner: StorageOwner) -> io::Result<()> {
+    fn commit(&mut self, key: (u64, u64), owner: OwnerState) -> io::Result<()> {
         self.healthy()?;
-        Self::check_transition(&self.owners, &owner)?;
+        Self::check_transition(self.owners.get(&key), &owner)?;
         let sequence = self
             .anchor
             .sequence
             .checked_add(1)
             .ok_or_else(|| invalid("storage sequence exhausted"))?;
-        let entry = Entry {
-            version: 1,
-            sequence,
-            previous: self.anchor.digest.clone(),
-            owner: Some(owner.clone()),
-        };
-        let payload = entry.encode_to_vec();
-        if payload.len() > MAX_RECORD {
+        let entry = &mut self.entry_buffer;
+        entry.sequence = sequence;
+        entry.previous.copy_from_slice(&self.anchor.digest);
+        let encoded_owner = entry.owner.as_mut().expect("entry buffer has an owner");
+        encoded_owner.volume = key.0;
+        encoded_owner.chunk = key.1;
+        encoded_owner.generation = owner.generation;
+        encoded_owner.epoch = owner.epoch;
+        encoded_owner.initialization.copy_from_slice(&owner.initialization);
+        encoded_owner.state = owner.state;
+        let size = entry.encoded_len();
+        if size > MAX_RECORD {
             return Err(invalid("storage entry too large"));
         }
-        let checksum = digest(&payload);
-        let mut next = self.anchor.clone();
-        next.sequence = sequence;
-        next.length = next
+        let mut record = [0; 4 + MAX_RECORD + 32];
+        let payload_end = 4 + size;
+        record[..4].copy_from_slice(&(size as u32).to_be_bytes());
+        entry.encode(&mut &mut record[4..payload_end])
+            .map_err(|_| invalid("storage entry encoding failed"))?;
+        let checksum = digest(&record[4..payload_end]);
+        record[payload_end..payload_end + 32].copy_from_slice(&checksum);
+        let length = self
+            .anchor
             .length
-            .checked_add(4 + payload.len() as u64 + 32)
+            .checked_add((payload_end + 32) as u64)
             .ok_or_else(|| invalid("storage registry exhausted"))?;
-        next.digest = checksum.to_vec();
         self.poisoned = true;
-        self.registry
-            .write_all(&(payload.len() as u32).to_be_bytes())?;
-        self.registry.write_all(&payload)?;
-        self.registry.write_all(&checksum)?;
+        self.registry.write_all(&record[..payload_end + 32])?;
         self.registry.sync_all()?;
-        Self::persist_anchor(&self.directory, &next)?;
-        self.anchor = next;
-        self.owners.insert((owner.volume, owner.chunk), owner);
+        // A failed anchor update leaves this handle poisoned until recovery.
+        self.anchor.sequence = sequence;
+        self.anchor.length = length;
+        self.anchor.digest.copy_from_slice(&checksum);
+        Self::persist_anchor(&self.directory, &self.anchor)?;
+        self.owners.insert(key, owner);
         self.poisoned = false;
         Ok(())
     }
@@ -335,11 +417,27 @@ impl NativeStorageAuthority {
         }
         Ok(())
     }
-    pub(super) fn begin(&mut self, mut owner: StorageOwner, file_exists: bool) -> io::Result<()> {
+    #[cfg(test)]
+    fn begin(&mut self, owner: StorageOwner, file_exists: bool) -> io::Result<()> {
+        let initialization = owner.initialization.as_slice().try_into()
+            .map_err(|_| invalid("invalid native storage owner"))?;
+        self.reserve((owner.volume, owner.chunk), owner.generation, owner.epoch, initialization, file_exists)
+    }
+    pub(super) fn reserve(
+        &mut self,
+        key: (u64, u64),
+        generation: u32,
+        epoch: u64,
+        initialization: [u8; 16],
+        file_exists: bool,
+    ) -> io::Result<()> {
         self.healthy()?;
-        owner.state = PENDING;
-        owner.validate()?;
-        if let Some(old) = self.owners.get(&(owner.volume, owner.chunk)) {
+        crate::ChunkId::new(key.0, key.1).map_err(|_| invalid("invalid owner coordinates"))?;
+        if generation == 0 || epoch == 0 || initialization == [0; 16] {
+            return Err(invalid("invalid native storage owner"));
+        }
+        let owner = OwnerState { generation, epoch, initialization, state: PENDING };
+        if let Some(old) = self.owners.get(&key) {
             if !old.same_identity(&owner)
                 || old.state == RETIRED
                 || (old.state == READY && !file_exists)
@@ -355,19 +453,19 @@ impl NativeStorageAuthority {
                 "unowned existing file cannot become native storage",
             ));
         }
-        self.commit(owner)
+        self.commit(key, owner)
     }
     pub(super) fn complete(&mut self, volume: u64, chunk: u64) -> io::Result<()> {
         let mut owner = self
             .owners
             .get(&(volume, chunk))
-            .cloned()
+            .copied()
             .ok_or_else(|| invalid("native storage creation was not reserved"))?;
         if owner.state == READY {
             return self.healthy();
         }
         owner.state = READY;
-        self.commit(owner)
+        self.commit((volume, chunk), owner)
     }
     pub(super) fn authorize(
         &self,
@@ -389,13 +487,13 @@ impl NativeStorageAuthority {
         let mut owner = self
             .owners
             .get(&(volume, chunk))
-            .cloned()
+            .copied()
             .ok_or_else(|| invalid("native retirement lacks its owner"))?;
         if owner.state == RETIRED {
             return self.healthy();
         }
         owner.state = RETIRED;
-        self.commit(owner)
+        self.commit((volume, chunk), owner)
     }
 }
 #[cfg(test)]

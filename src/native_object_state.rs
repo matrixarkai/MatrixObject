@@ -768,12 +768,19 @@ impl NativeObjectState {
             .stages
             .get(&id)
             .ok_or_else(|| refused("native stage is missing; outcome is unconfirmed"))?;
-        if stage.revision != expected_revision
-            || stage.start.holder != holder
-            || now < stage.start.created_ms
-            || now >= stage.start.expires_at_ms
-        {
-            return Err(refused("native stage owner, revision or deadline changed"));
+        if stage.start.holder != holder {
+            return Err(refused("native stage holder changed"));
+        }
+        if stage.revision != expected_revision {
+            return Err(ObjectError::PreconditionFailed(format!(
+                "native stage revision changed from {expected_revision} to {}", stage.revision
+            )));
+        }
+        if now < stage.start.created_ms || now >= stage.start.expires_at_ms {
+            return Err(ObjectError::PreconditionFailed(format!(
+                "native stage time {now} is outside [{}, {})",
+                stage.start.created_ms, stage.start.expires_at_ms,
+            )));
         }
         Ok(stage)
     }

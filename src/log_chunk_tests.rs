@@ -52,6 +52,36 @@ fn crc32c_matches_the_standard_check_value() {
 }
 
 #[test]
+fn replay_reuses_a_verified_record_only_after_a_seal() {
+    let dir = Dir::new("read-hint");
+    let path = dir.file("c");
+    let payload = bytes(2, 4096);
+    let mut chunk = LogChunk::open(&path, 1, MAX).unwrap();
+    chunk.append(1, 0, &payload).unwrap();
+    chunk.commit().unwrap();
+    drop(chunk);
+
+    let mut cache = RecordCache::new(payload.len());
+    let mut chunk = LogChunk::open_with_read_hint(&path, 1, MAX, LogChunkOpenMode::Existing, Some((7, &mut cache))).unwrap();
+    assert!(cache.is_empty());
+    chunk.seal(1, false).unwrap();
+    drop(chunk);
+
+    let chunk = LogChunk::open_with_read_hint(&path, 1, MAX, LogChunkOpenMode::Existing, Some((7, &mut cache))).unwrap();
+    assert_eq!(cache.bytes(), payload.len());
+    let mut result = Vec::new();
+    chunk.read_into(7, 25, &mut cache, &mut result).unwrap();
+    assert_eq!(result, payload[7..32]);
+
+    let mut damaged = fs::read(&path).unwrap();
+    damaged[LOG_HEADER_LEN + 7] ^= 1;
+    fs::write(&path, damaged).unwrap();
+    let mut cache = RecordCache::new(payload.len());
+    assert!(LogChunk::open_with_read_hint(&path, 1, MAX, LogChunkOpenMode::Existing, Some((7, &mut cache))).is_err());
+    assert!(cache.is_empty());
+}
+
+#[test]
 fn the_length_is_derived_on_replay_and_nothing_else_stores_it() {
     let dir = Dir::new("derive");
     let path = dir.file("c");

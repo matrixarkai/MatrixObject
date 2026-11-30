@@ -7,18 +7,18 @@ use prost::Message;
 use std::io::{self, IoSlice, Write};
 use std::sync::Arc;
 
-pub(super) struct SharedLogAppendRequest {
+pub(super) struct SharedLogAppendRequest<'a> {
     // Nine scalar fields, then the bytes tag and its length. A protobuf scalar
     // uses at most two tag bytes plus ten value bytes for this schema.
     prefix: [u8; super::wire::HEADER_BYTES + 9 * 12 + 6],
     prefix_len: usize,
-    data: Arc<Vec<u8>>,
+    data: &'a [u8],
     // Seven scalar fields follow the shared payload.
     suffix: [u8; 7 * 12],
     suffix_len: usize,
 }
-impl SharedLogAppendRequest {
-    pub(super) fn new(request: LogOpRequest, data: Arc<Vec<u8>>) -> Result<Self, ObjectError> {
+impl<'a> SharedLogAppendRequest<'a> {
+    pub(super) fn new(request: LogOpRequest, data: &'a [u8]) -> Result<Self, ObjectError> {
         if request.op != OP_APPEND || !request.data.is_empty() || data.len() > MAX_OP_DATA {
             return Err(ObjectError::InvalidArgument(
                 "invalid shared append frame".into(),
@@ -145,7 +145,7 @@ impl SharedLogAppendRequest {
         let mut slices = [IoSlice::new(&[]); 3];
         for bytes in [
             &self.prefix[..self.prefix_len],
-            self.data.as_slice(),
+            self.data,
             &self.suffix[..self.suffix_len],
         ] {
             if skip >= bytes.len() {
@@ -165,11 +165,11 @@ impl SharedLogAppendRequest {
     }
 }
 
-pub(super) enum PendingRequestFrame {
+pub(super) enum PendingRequestFrame<'a> {
     Contiguous(Arc<Vec<u8>>),
-    Shared(SharedLogAppendRequest),
+    Shared(SharedLogAppendRequest<'a>),
 }
-impl PendingRequestFrame {
+impl PendingRequestFrame<'_> {
     pub(super) fn len(&self) -> usize {
         match self {
             Self::Contiguous(frame) => frame.len(),
@@ -193,10 +193,10 @@ impl PendingRequestFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn flatten(frame: &SharedLogAppendRequest) -> Vec<u8> {
+    fn flatten(frame: &SharedLogAppendRequest<'_>) -> Vec<u8> {
         [
             &frame.prefix[..frame.prefix_len],
-            frame.data.as_slice(),
+            frame.data,
             &frame.suffix[..frame.suffix_len],
         ]
         .concat()
@@ -204,7 +204,7 @@ mod tests {
     #[test]
     fn split_append_frames_preserve_every_existing_wire_byte() {
         for size in [0, 1, 127, 128, 16383, 16384, MAX_OP_DATA] {
-            let data = Arc::new((0..size).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+            let data: Arc<[u8]> = (0..size).map(|i| (i % 251) as u8).collect();
             for version in 1..=5 {
                 for wide in [false, true] {
                     let value = if wide { u64::MAX } else { 0 };
@@ -228,8 +228,8 @@ mod tests {
                         storage_lo: 0,
                     };
                     let frame =
-                        SharedLogAppendRequest::new(request.clone(), Arc::clone(&data)).unwrap();
-                    request.data = data.as_ref().clone();
+                        SharedLogAppendRequest::new(request.clone(), &data).unwrap();
+                    request.data = data.to_vec();
                     let expected = super::super::message::encode_request(
                         &super::super::message::ReplicaRequest::LogOp(request),
                     );
@@ -239,7 +239,7 @@ mod tests {
                         "size{size} version{version} wide{wide}"
                     );
                     assert_eq!(frame.len(), expected.len());
-                    assert!(Arc::ptr_eq(&frame.data, &data));
+                    assert!(std::ptr::eq(frame.data, data.as_ref()));
                 }
             }
         }
@@ -279,8 +279,8 @@ mod tests {
         let request =
             LogOpRequest::append_published(3, 11, 7, 9, 13, Vec::new(), [3; 16], 4096, [4; 16])
                 .for_storage([5; 16], [4; 16]);
-        let data = Arc::new(vec![99; 4096]);
-        let frame = SharedLogAppendRequest::new(request, data).unwrap();
+        let data: Arc<[u8]> = Arc::from([99; 4096]);
+        let frame = SharedLogAppendRequest::new(request, &data).unwrap();
         for limit in [1, 2, 7, 31, 4096, 8192] {
             let mut writer = ShortWriter {
                 bytes: Vec::new(),
@@ -303,7 +303,7 @@ mod tests {
     }
     #[test]
     fn personalized_members_share_one_payload_and_reject_an_owned_second_copy() {
-        let data = Arc::new(vec![7; 4096]);
+        let data: Arc<[u8]> = Arc::from([7; 4096]);
         let frames: Vec<_> = (1..=3)
             .map(|member| {
                 SharedLogAppendRequest::new(
@@ -319,17 +319,17 @@ mod tests {
                         [member; 16],
                     )
                     .for_storage([member + 3; 16], [member; 16]),
-                    Arc::clone(&data),
+                    &data,
                 )
                 .unwrap()
             })
             .collect();
         for frame in &frames {
-            assert!(Arc::ptr_eq(&frame.data, &data));
+            assert!(std::ptr::eq(frame.data, data.as_ref()));
             assert!(frame.prefix_len + frame.suffix_len < 256);
         }
         assert_ne!(flatten(&frames[0]), flatten(&frames[1]));
         let request = LogOpRequest::append(3, 11, 1, 2, 0, vec![1]);
-        assert!(SharedLogAppendRequest::new(request, data).is_err());
+        assert!(SharedLogAppendRequest::new(request, &data).is_err());
     }
 }

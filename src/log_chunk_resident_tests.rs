@@ -31,6 +31,28 @@ fn read(chunk: &LogChunk, offset: u64, len: usize) -> Vec<u8> {
     out
 }
 #[test]
+fn record_cache_repoints_evicted_slots_and_preserves_byte_lru_order() {
+    use std::{path::Path, sync::Arc};
+    let path: Arc<Path> = Arc::from(Path::new("sealed"));
+    let mut cache = RecordCache::new(12);
+    for key in 1..=3 {
+        cache.insert(&path, key, Arc::new(vec![key as u8; 4]));
+    }
+    assert_eq!(&**cache.get(&path, 1).unwrap(), &[1; 4]);
+    cache.insert(&path, 4, Arc::new(vec![4; 8]));
+    assert!(cache.get(&path, 2).is_none());
+    assert!(cache.get(&path, 3).is_none());
+    assert_eq!(&**cache.get(&path, 1).unwrap(), &[1; 4]);
+    cache.insert(&path, 4, Arc::new(vec![5; 8]));
+    assert_eq!(cache.bytes(), 12);
+    assert_eq!(&**cache.get(&path, 4).unwrap(), &[5; 8]);
+    cache.insert(&path, 5, Arc::new(vec![5; 4]));
+    assert!(cache.get(&path, 1).is_none());
+    assert_eq!(&**cache.get(&path, 4).unwrap(), &[5; 8]);
+    assert_eq!(&**cache.get(&path, 5).unwrap(), &[5; 4]);
+}
+
+#[test]
 fn publication_retries_and_reads_cross_resident_block_boundaries() {
     let dir = Fixture::new();
     let path = dir.file();
@@ -70,12 +92,14 @@ fn publication_retries_and_reads_cross_resident_block_boundaries() {
 }
 #[test]
 fn resident_truncation_preserves_tail_bytes_and_sealed_checksums() {
-    for cut in [0usize, 65535, 65536, 65537] {
+    assert_eq!(std::mem::size_of::<Extent>(), 32);
+    for cut in [0usize, 65535, 65536, 65537, 196615] {
         let dir = Fixture::new();
         let path = dir.file();
         let mut chunk = LogChunk::open(&path, 1, 16 << 20).unwrap();
         let mut expected: Vec<u8> = (0..196615).map(|i| (i % 251) as u8).collect();
-        chunk.append(1, 0, &expected).unwrap();
+        chunk.append(1, 0, &expected[..65536]).unwrap();
+        chunk.append(1, 65536, &expected[65536..]).unwrap();
         chunk.commit().unwrap();
         chunk.truncate(2, cut as u64).unwrap();
         expected.truncate(cut);
@@ -162,5 +186,13 @@ fn small_append_to_a_recovered_large_tail_does_not_double_payload_capacity() {
             read(&chunk, prefix as u64 - 8, 4104),
             [vec![7; 8], next].concat()
         );
+        let capacity = chunk.resident_bytes();
+        let offset = prefix as u64 + 4096;
+        if publication {
+            chunk.append_published(1, offset, &[23; 4096], [4; 16], offset + 4096).unwrap();
+        } else {
+            chunk.append(1, offset, &[23; 4096]).unwrap();
+        }
+        assert_eq!(chunk.resident_bytes(), capacity, "the next block grew again");
     }
 }

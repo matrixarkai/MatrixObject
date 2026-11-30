@@ -272,10 +272,27 @@ impl NativeObjectClient {
             return Err(invalid("allocation exceeds configured native chunk capacity").into());
         }
         let group = self.group(group_id)?;
+        let mut clients = [
+            RemoteReplicaClient::connect(&group.api_endpoints[0], &self.replica)?,
+            RemoteReplicaClient::connect(&group.api_endpoints[1], &self.replica)?,
+            RemoteReplicaClient::connect(&group.api_endpoints[2], &self.replica)?,
+        ];
+        let request = super::message::ReplicaRequest::LogOp(LogOpRequest::storage_probe());
+        let frame = std::sync::Arc::new(super::message::encode_request(&request));
+        let mut replies = std::array::from_fn(|_| None);
+        {
+            let mut pending = std::array::from_fn(|_| None);
+            for (i, client) in clients.iter_mut().enumerate() {
+                match client.begin_encoded_before(request.code(), frame.clone(), None) {
+                    Ok(reply) => pending[i] = Some(reply),
+                    Err(error) => replies[i] = Some(Err(error)),
+                }
+            }
+            collect_member_replies(&mut pending, &mut replies);
+        }
         let mut replicas = Vec::with_capacity(3);
-        for (id, endpoint) in group.member_ids.iter().zip(&group.api_endpoints) {
-            let mut client = RemoteReplicaClient::connect(endpoint, &self.replica)?;
-            let probe = client.log_call(LogOpRequest::storage_probe())?;
+        for (i, (client, result)) in clients.into_iter().zip(replies).enumerate() {
+            let probe = member_log_reply(result.unwrap(), &client)?;
             let root = probe
                 .storage_incarnation()
                 .ok_or_else(|| invalid("storage probe omitted its incarnation"))?;
@@ -283,7 +300,7 @@ impl NativeObjectClient {
                 return Err(invalid("storage publication writes are unavailable").into());
             }
             replicas.push(InitializedReplica {
-                member_id: id.clone(),
+                member_id: group.member_ids[i].clone(),
                 storage_incarnation: root.to_vec(),
                 ..Default::default()
             });
@@ -343,18 +360,66 @@ impl NativeObjectClient {
         data: &[u8],
         attempt: [u8; 16],
     ) -> Result<(), NativeObjectError> {
+        self.write_chunk_inner(stage, owned, data, attempt, false, #[cfg(test)] None)
+    }
+
+    /// Write a staged chunk that will be published sealed, including a stage's final chunk.
+    pub fn write_sealed_chunk(
+        &mut self,
+        stage: &NativeStageHandle,
+        owned: &NativeOwnedChunk,
+        data: &[u8],
+        attempt: [u8; 16],
+    ) -> Result<(), NativeObjectError> {
+        self.write_chunk_inner(stage, owned, data, attempt, true, #[cfg(test)] None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn measure_sealed_chunk_write(
+        &mut self,
+        stage: &NativeStageHandle,
+        owned: &NativeOwnedChunk,
+        data: &[u8],
+        attempt: [u8; 16],
+        one_flush: bool,
+    ) -> Result<[Duration; 4], NativeObjectError> {
+        let mut timings = [Duration::ZERO; 4];
+        self.write_chunk_inner(stage, owned, data, attempt, one_flush, Some(&mut timings))?;
+        Ok(timings)
+    }
+
+    fn write_chunk_inner(
+        &mut self,
+        stage: &NativeStageHandle,
+        owned: &NativeOwnedChunk,
+        data: &[u8],
+        attempt: [u8; 16],
+        seal: bool,
+        #[cfg(test)] mut timings: Option<&mut [Duration; 4]>,
+    ) -> Result<(), NativeObjectError> {
+        #[cfg(test)]
+        let started = timings.as_ref().map(|_| Instant::now());
         let extent = owned
             .extent
             .as_ref()
             .ok_or_else(|| invalid("chunk range is missing"))?;
-        if extent.length != data.len() as u64 || !stage.chunks.iter().any(|c| c == owned) {
+        let binding = owned.initialization.as_ref()
+            .ok_or_else(|| invalid("chunk initialization is missing"))?;
+        if extent.length != data.len() as u64
+            || binding.replicas.len() != 3
+            || stage.chunks.get(binding.extent_index as usize) != Some(owned)
+        {
             return Err(invalid("payload does not name an owned stage range").into());
         }
+        let create_sealed = seal && data.len() <= super::log_op::MAX_OP_DATA;
+        let seal = seal || extent.object_offset.checked_add(extent.length)
+            .ok_or_else(|| invalid("stage range overflow"))? < stage.start.target_length;
         let group = self.group(&extent.group)?;
-        let binding = owned.initialization.as_ref().unwrap();
-        let mut clients = Vec::with_capacity(3);
+        let mut clients: [Option<RemoteReplicaClient>; 3] = std::array::from_fn(|_| None);
+        let mut requests: [Option<LogOpRequest>; 3] = std::array::from_fn(|_| None);
+        let mut identities = [([0; 16], [0; 16]); 3];
         let mut capacity = super::log_op::MAX_OP_DATA;
-        let mut sealed = Vec::with_capacity(3);
+        let mut sealed = [false; 3];
         let mut expected_footer: Option<SealedFooter> = None;
         for (i, endpoint) in group.api_endpoints.iter().enumerate() {
             let root: [u8; 16] = binding.replicas[i]
@@ -367,8 +432,9 @@ impl NativeObjectClient {
                 .as_slice()
                 .try_into()
                 .map_err(|_| invalid("invalid storage initialization"))?;
-            let mut client = RemoteReplicaClient::connect(endpoint, &self.replica)?;
-            let reply = client.log_call(
+            clients[i] = Some(RemoteReplicaClient::connect(endpoint, &self.replica)?);
+            identities[i] = (root, init);
+            requests[i] = Some(
                 LogOpRequest::initialize_publication(
                     extent.volume_id,
                     extent.chunk_id,
@@ -377,26 +443,7 @@ impl NativeObjectClient {
                     init,
                 )
                 .for_storage(root, init),
-            )?;
-            check_member(&reply, root, init, binding.writer_epoch)?;
-            if reply.sealed {
-                let expected = expected_footer.get_or_insert_with(|| SealedFooter {
-                    length: data.len() as u64,
-                    crc: crate::log_chunk::crc32c(data),
-                    sha256: crate::chunk_integrity::sha256(data).to_vec(),
-                });
-                if reply.length != expected.length
-                    || reply.durable_length != expected.length
-                    || reply.published_length != expected.length
-                    || reply.crc != expected.crc
-                    || (!reply.sha256.is_empty() && reply.sha256 != expected.sha256)
-                {
-                    return Err(ChunkLogError::AttemptMismatch { offset: 0 }.into());
-                }
-            }
-            capacity = capacity.min(capacity_of(&reply, &self.replica)?);
-            sealed.push(reply.sealed);
-            clients.push(Some(client));
+            );
         }
         let identity = AppendIdentity {
             object_incarnation: stage
@@ -434,7 +481,73 @@ impl NativeObjectClient {
             }),
             member_ids: std::array::from_fn(|i| binding.replicas[i].member_id.clone()),
         };
+        #[cfg(test)]
+        let create_probe = started.map(|_| Instant::now());
+        if create_sealed && supports_combined_seal(
+            &mut clients, &identities, LogOpRequest::create_sealed_storage_probe(),
+            Some((data.len(), &self.replica)),
+        ) {
+            #[cfg(test)]
+            let creating = started.map(|_| Instant::now());
+            let tag = identity.record_tag(extent.volume_id, extent.chunk_id, binding.chunk_generation,
+                0, extent.object_offset, data.len() as u32)?;
+            append_to_members(&physical_binding, &group, &self.replica, &mut clients, data, 0, tag,
+                extent.length, Some((super::log_op::FLAG_CREATE_SEALED, crate::log_chunk::crc32c(data))), None)?;
+            #[cfg(test)]
+            if let Some(timings) = timings.take() {
+                let [started, probing, creating] = [started, create_probe, creating].map(Option::unwrap);
+                *timings = [probing - started, Duration::ZERO, creating - probing, creating.elapsed()];
+            }
+            return Ok(());
+        }
+        for (slot, endpoint) in clients.iter_mut().zip(&group.api_endpoints) {
+            if slot.is_none() {
+                *slot = Some(RemoteReplicaClient::connect(endpoint, &self.replica)?);
+            }
+        }
+        let mut initializations = std::array::from_fn(|_| None);
+        #[cfg(test)]
+        let initializing = started.map(|_| Instant::now());
+        {
+            let mut pending = std::array::from_fn(|_| None);
+            for (i, (client, request)) in clients.iter_mut().zip(requests).enumerate() {
+                match begin_member_op(client.as_mut().unwrap(), request.unwrap()) {
+                    Ok(reply) => pending[i] = Some(reply),
+                    Err(error) => initializations[i] = Some(Err(error)),
+                }
+            }
+            collect_member_replies(&mut pending, &mut initializations);
+        }
+        for (i, result) in initializations.into_iter().enumerate() {
+            let (root, init) = identities[i];
+            let reply = member_log_reply(result.unwrap(), clients[i].as_ref().unwrap())?;
+            check_member(&reply, root, init, binding.writer_epoch)?;
+            if reply.sealed {
+                let expected = expected_footer.get_or_insert_with(|| SealedFooter {
+                    length: data.len() as u64,
+                    crc: crate::log_chunk::crc32c(data),
+                    sha256: crate::chunk_integrity::sha256(data).to_vec(),
+                });
+                if reply.length != expected.length
+                    || reply.durable_length != expected.length
+                    || reply.published_length != expected.length
+                    || reply.crc != expected.crc
+                    || (!reply.sha256.is_empty() && reply.sha256 != expected.sha256)
+                {
+                    return Err(ChunkLogError::AttemptMismatch { offset: 0 }.into());
+                }
+            }
+            capacity = capacity.min(capacity_of(&reply, &self.replica)?);
+            sealed[i] = reply.sealed;
+        }
         let shared_writes = sealed.iter().all(|member| !member);
+        #[cfg(test)]
+        let probing = started.map(|_| Instant::now());
+        let combined = seal && shared_writes && supports_combined_seal(
+            &mut clients, &identities, LogOpRequest::append_seal_storage_probe(), None,
+        );
+        #[cfg(test)]
+        let appending = started.map(|_| Instant::now());
         for (part, body) in data.chunks(capacity).enumerate() {
             let offset = (part * capacity) as u64;
             let end = offset + body.len() as u64;
@@ -447,16 +560,16 @@ impl NativeObjectClient {
                 body.len() as u32,
             )?;
             if shared_writes {
-                let fragment = std::sync::Arc::new(body.to_vec());
                 append_to_members(
                     &physical_binding,
                     &group,
                     &self.replica,
                     &mut clients,
-                    &fragment,
+                    body,
                     offset,
                     tag,
                     end,
+                    (combined && end == extent.length).then(|| (super::log_op::FLAG_APPEND_SEAL, crate::log_chunk::crc32c(data))),
                     None,
                 )?;
                 continue;
@@ -540,13 +653,14 @@ impl NativeObjectClient {
                 )?;
             }
         }
-        if extent
-            .object_offset
-            .checked_add(extent.length)
-            .ok_or_else(|| invalid("stage range overflow"))?
-            < stage.start.target_length
-        {
+        if seal && !combined {
             self.complete_chunk(owned, false)?;
+        }
+        #[cfg(test)]
+        if let Some(timings) = timings.take() {
+            let [started, initializing, probing, appending] =
+                [started, initializing, probing, appending].map(Option::unwrap);
+            *timings = [initializing - started, probing - initializing, appending - probing, appending.elapsed()];
         }
         Ok(())
     }
@@ -558,7 +672,7 @@ impl NativeObjectClient {
         let mut extent = owned.extent.as_ref().unwrap().clone();
         let binding = owned.initialization.as_ref().unwrap();
         let group = self.group(&extent.group)?;
-        let mut footer = None;
+        let mut members = Vec::with_capacity(3);
         for (i, endpoint) in group.api_endpoints.iter().enumerate() {
             let root = binding.replicas[i]
                 .storage_incarnation
@@ -570,30 +684,61 @@ impl NativeObjectClient {
                 .as_slice()
                 .try_into()
                 .unwrap();
-            let mut client = RemoteReplicaClient::connect(endpoint, &self.replica)?;
-            let probe = client.log_call(
-                LogOpRequest::publication_probe(
+            let client = RemoteReplicaClient::connect(endpoint, &self.replica)?;
+            members.push((client, root, init, None));
+        }
+        let mut probes = std::array::from_fn(|_| None);
+        {
+            let mut pending = std::array::from_fn(|_| None);
+            for (index, (client, root, init, _)) in members.iter_mut().enumerate() {
+                let request = LogOpRequest::publication_probe(
                     extent.volume_id,
                     extent.chunk_id,
                     binding.chunk_generation,
                 )
-                .for_storage(root, init),
-            )?;
-            check_member(&probe, root, init, binding.writer_epoch)?;
-            let reply = if !tail && !probe.sealed {
-                client.log_call(
-                    LogOpRequest::seal_publication(
+                .for_storage(*root, *init);
+                match begin_member_op(client, request) {
+                    Ok(reply) => pending[index] = Some(reply),
+                    Err(error) => probes[index] = Some(Err(error)),
+                }
+            }
+            collect_member_replies(&mut pending, &mut probes);
+        }
+        for ((client, root, init, slot), result) in members.iter_mut().zip(probes) {
+            let probe = member_log_reply(result.unwrap(), client)?;
+            check_member(&probe, *root, *init, binding.writer_epoch)?;
+            *slot = Some(probe);
+        }
+
+        let mut seals: [Option<Result<super::message::ReplicaReply, ObjectError>>; 3] =
+            std::array::from_fn(|_| None);
+        if !tail {
+            let mut pending = std::array::from_fn(|_| None);
+            for (index, (client, root, init, probe)) in members.iter_mut().enumerate() {
+                if probe.as_ref().unwrap().sealed {
+                    continue;
+                }
+                let request = LogOpRequest::seal_publication(
                         extent.volume_id,
                         extent.chunk_id,
                         binding.chunk_generation,
                         binding.writer_epoch,
-                        init,
+                        *init,
                         false,
                     )
-                    .for_storage(root, init),
-                )?
-            } else {
-                probe
+                    .for_storage(*root, *init);
+                match begin_member_op(client, request) {
+                    Ok(reply) => pending[index] = Some(reply),
+                    Err(error) => seals[index] = Some(Err(error)),
+                }
+            }
+            collect_member_replies(&mut pending, &mut seals);
+        }
+        let mut footer = None;
+        for (index, (client, root, init, probe)) in members.into_iter().enumerate() {
+            let reply = match seals[index].take() {
+                Some(result) => member_log_reply(result, &client)?,
+                None => probe.unwrap(),
             };
             check_member(&reply, root, init, binding.writer_epoch)?;
             if reply.published_length != extent.length
@@ -777,7 +922,7 @@ impl NativeObjectClient {
         if binding.member_ids.as_slice() != group.member_ids {
             return Err(invalid("tail route members changed").into());
         }
-        let mut clients = Vec::with_capacity(3);
+        let mut clients = std::array::from_fn(|_| None);
         let mut capacity = super::log_op::MAX_OP_DATA;
         for (i, endpoint) in group.api_endpoints.iter().enumerate() {
             let mut client = RemoteReplicaClient::connect(endpoint, &self.replica)?;
@@ -799,7 +944,7 @@ impl NativeObjectClient {
                 return Err(invalid("tail advanced before this creation writer opened").into());
             }
             capacity = capacity.min(capacity_of(&reply, &self.replica)?);
-            clients.push(Some(client));
+            clients[i] = Some(client);
         }
         Ok(NativeTailWriter {
             binding,
@@ -990,17 +1135,18 @@ impl NativeObjectClient {
             .checked_add(length as u64)
             .ok_or_else(|| invalid("object range overflow"))?;
         self.check_pin(&pinned.pin)?;
-        let mut bytes = Vec::with_capacity(length);
+        let mut bytes = Vec::new();
         let manifest = &pinned.manifest;
+        let mut index = manifest.extents.partition_point(|extent| extent.object_offset <= offset);
+        if length != 0 {
+            index = index.checked_sub(1).ok_or_else(|| invalid("object range has no extent"))?;
+        }
         while bytes.len() < length {
             let at = offset + bytes.len() as u64;
-            let index = manifest
-                .extents
-                .partition_point(|e| e.object_offset <= at)
-                .checked_sub(1)
+            let extent = manifest.extents.get(index)
+                .ok_or_else(|| invalid("read exceeds sealed object range"))?;
+            let physical = at.checked_sub(extent.object_offset)
                 .ok_or_else(|| invalid("object range has no extent"))?;
-            let extent = &manifest.extents[index];
-            let physical = at - extent.object_offset;
             let count = if extent.flags == CHUNK_FLAG_TAIL {
                 length - bytes.len()
             } else {
@@ -1011,29 +1157,25 @@ impl NativeObjectClient {
                     .ok_or_else(|| invalid("read exceeds sealed object range"))?;
                 (length - bytes.len()).min(remaining as usize)
             };
+            if bytes.is_empty() && count < length {
+                bytes.reserve(length);
+            }
             let (mut reader, binding) = self.reader(pinned, index)?;
             let mut error = None;
-            let value = if extent.flags == CHUNK_FLAG_TAIL {
-                reader.read_physical_pinned(&binding, physical, count, || {
-                    self.pin_callback(&pinned.pin, &mut error)
-                })
-            } else {
-                reader.read_physical_sealed(
-                    &binding,
-                    &SealedFooter {
-                        length: extent.length,
-                        crc: extent.footer_crc,
-                        sha256: extent.footer_sha256.clone(),
-                    },
-                    physical,
-                    count,
-                    || self.pin_callback(&pinned.pin, &mut error),
-                )
-            };
+            let footer = (extent.flags != CHUNK_FLAG_TAIL).then(|| SealedFooter {
+                length: extent.length,
+                crc: extent.footer_crc,
+                sha256: extent.footer_sha256.clone(),
+            });
+            let result = reader.read_physical_into(
+                &binding, footer.as_ref(), physical, count, &mut bytes,
+                || self.pin_callback(&pinned.pin, &mut error),
+            );
             if let Some(error) = error {
                 return Err(error);
             }
-            bytes.extend_from_slice(&value?);
+            result?;
+            index += 1;
         }
         self.check_pin(&pinned.pin)?;
         Ok(bytes)
@@ -1106,7 +1248,7 @@ fn capacity_of(reply: &LogOpReply, options: &ReplicaClientOptions) -> Result<usi
 struct PendingAppend {
     identity: AppendIdentity,
     progress: usize,
-    fragment: Option<std::sync::Arc<Vec<u8>>>,
+    fragment: Option<Vec<u8>>,
 }
 /// One existing initialized tail. A pending whole append owns at most one record buffer;
 /// only its final record advances the complete-prefix marker.
@@ -1114,7 +1256,7 @@ pub struct NativeTailWriter {
     binding: PhysicalMemberBinding,
     group: ChunkGroupConfig,
     options: ReplicaClientOptions,
-    clients: Vec<Option<RemoteReplicaClient>>,
+    clients: [Option<RemoteReplicaClient>; 3],
     capacity: usize,
     chunk_bytes: u64,
     deadline: Instant,
@@ -1203,12 +1345,8 @@ impl NativeTailWriter {
             }
             let count = (data.len() - pending.progress).min(self.capacity);
             let bytes = &data[pending.progress..pending.progress + count];
-            if let Some(fragment) = &pending.fragment {
-                if fragment.as_slice() != bytes {
-                    return Err(invalid("pending append bytes changed").into());
-                }
-            } else {
-                pending.fragment = Some(std::sync::Arc::new(bytes.to_vec()));
+            if pending.fragment.as_deref().is_some_and(|fragment| fragment != bytes) {
+                return Err(invalid("pending append bytes changed").into());
             }
             let offset = self.length + pending.progress as u64;
             let published = if pending.progress + count == data.len() {
@@ -1224,17 +1362,21 @@ impl NativeTailWriter {
                 self.object_offset + offset,
                 count as u32,
             )?;
-            append_to_members(
+            if let Err(error) = append_to_members(
                 &self.binding,
                 &self.group,
                 &self.options,
                 &mut self.clients,
-                pending.fragment.as_ref().unwrap(),
+                bytes,
                 offset,
                 tag,
                 published,
+                None,
                 Some(self.deadline),
-            )?;
+            ) {
+                pending.fragment.get_or_insert_with(|| bytes.to_vec());
+                return Err(error);
+            }
             pending.progress += count;
             pending.fragment = None;
         }
@@ -1249,17 +1391,18 @@ impl NativeTailWriter {
     }
 }
 
-// All requests are started before waiting for replies. The payload remains owned by
-// the original pending attempt; each member has only its own small frame metadata.
+// All requests are started before waiting for replies. Each frame borrows the
+// same payload and owns only its member-specific metadata.
 fn append_to_members(
     binding: &PhysicalMemberBinding,
     group: &ChunkGroupConfig,
     options: &ReplicaClientOptions,
     clients: &mut [Option<RemoteReplicaClient>],
-    data: &std::sync::Arc<Vec<u8>>,
+    data: &[u8],
     offset: u64,
     tag: [u8; 16],
     published: u64,
+    seal: Option<(u32, u32)>,
     deadline: Option<Instant>,
 ) -> Result<(), NativeObjectError> {
     let mut errors: [Option<NativeObjectError>; 3] = std::array::from_fn(|_| None);
@@ -1280,7 +1423,7 @@ fn append_to_members(
             if errors[member].is_some() {
                 continue;
             }
-            let request = LogOpRequest::append_published(
+            let mut request = LogOpRequest::append_published(
                 binding.volume_id,
                 binding.chunk_id,
                 binding.generation,
@@ -1295,9 +1438,12 @@ fn append_to_members(
                 binding.storage_incarnations[member],
                 binding.initializations[member],
             );
+            if let Some((flags, _)) = seal {
+                request.flags = flags;
+            }
             let frame = super::shared_log_append_request::SharedLogAppendRequest::new(
                 request,
-                std::sync::Arc::clone(data),
+                data,
             )?;
             match client
                 .as_mut()
@@ -1308,24 +1454,7 @@ fn append_to_members(
                 Err(error) => results[member] = Some(Err(error)),
             }
         }
-        while pending.iter().any(Option::is_some) {
-            let mut progress = false;
-            for (member, slot) in pending.iter_mut().enumerate() {
-                let result = slot.as_mut().and_then(|reply| {
-                    let before = reply.transferred_bytes();
-                    let result = reply.poll();
-                    progress |= result.is_some() || reply.transferred_bytes() != before;
-                    result
-                });
-                if let Some(result) = result {
-                    results[member] = Some(result);
-                    *slot = None;
-                }
-            }
-            if !progress {
-                super::replica_set::wait_for_pending(&pending);
-            }
-        }
+        collect_member_replies(&mut pending, &mut results);
     }
     let mut first = None;
     for member in 0..3 {
@@ -1335,6 +1464,13 @@ fn append_to_members(
                 .unwrap()
                 .needs_standalone_reconnect();
             errors[member] = match results[member].take().unwrap() {
+                Ok(super::message::ReplicaReply::LogOp(reply)) if seal.is_some_and(|(_, crc)| {
+                    !reply.sealed || reply.crc != crc || !reply.sha256.is_empty()
+                        || reply.length != published || reply.durable_length != published
+                        || reply.published_length != published
+                }) => {
+                    Some(ChunkLogError::AttemptMismatch { offset }.into())
+                }
                 Ok(super::message::ReplicaReply::LogOp(reply)) => check_append(
                     &reply,
                     binding.storage_incarnations[member],
@@ -1371,6 +1507,85 @@ fn append_to_members(
     }
 }
 
+fn supports_combined_seal(
+    clients: &mut [Option<RemoteReplicaClient>; 3],
+    identities: &[([u8; 16], [u8; 16]); 3],
+    probe: LogOpRequest,
+    capacity: Option<(usize, &ReplicaClientOptions)>,
+) -> bool {
+    use super::message::{encode_request, ReplicaReply, ReplicaRequest};
+
+    let request = ReplicaRequest::LogOp(probe);
+    let frame = std::sync::Arc::new(encode_request(&request));
+    let mut results = std::array::from_fn(|_| None);
+    {
+        let mut pending = std::array::from_fn(|_| None);
+        for (i, client) in clients.iter_mut().enumerate() {
+            match client.as_mut().unwrap().begin_encoded_before(request.code(), frame.clone(), None) {
+                Ok(reply) => pending[i] = Some(reply),
+                Err(error) => results[i] = Some(Err(error)),
+            }
+        }
+        collect_member_replies(&mut pending, &mut results);
+    }
+    let mut supported = true;
+    for (i, (client, result)) in clients.iter_mut().zip(results).enumerate() {
+        supported &= matches!(result, Some(Ok(ReplicaReply::LogOp(reply))
+            ) if reply.has_storage_write_protocol(identities[i].0)
+                && capacity.is_none_or(|(bytes, options)| capacity_of(&reply, options).is_ok_and(|limit| bytes <= limit)));
+        if client.as_ref().unwrap().needs_standalone_reconnect() {
+            *client = None;
+        }
+    }
+    supported
+}
+
+fn begin_member_op(
+    client: &mut RemoteReplicaClient,
+    request: LogOpRequest,
+) -> Result<super::client::PendingReplicaReply<'_>, ObjectError> {
+    let request = super::message::ReplicaRequest::LogOp(request);
+    let frame = std::sync::Arc::new(super::message::encode_request(&request));
+    client.begin_encoded_before(request.code(), frame, None)
+}
+
+fn member_log_reply(
+    result: Result<super::message::ReplicaReply, ObjectError>,
+    client: &RemoteReplicaClient,
+) -> Result<LogOpReply, NativeObjectError> {
+    match result {
+        Ok(super::message::ReplicaReply::LogOp(reply)) => Ok(reply),
+        Ok(_) => Err(invalid("unexpected native member reply").into()),
+        Err(error) => {
+            Err(LogCallError::from_object(error, client.needs_standalone_reconnect()).into())
+        }
+    }
+}
+
+fn collect_member_replies(
+    pending: &mut [Option<super::client::PendingReplicaReply<'_>>; 3],
+    results: &mut [Option<Result<super::message::ReplicaReply, ObjectError>>; 3],
+) {
+    while pending.iter().any(Option::is_some) {
+        let mut progress = false;
+        for (member, slot) in pending.iter_mut().enumerate() {
+            let result = slot.as_mut().and_then(|reply| {
+                let before = reply.transferred_bytes();
+                let result = reply.poll();
+                progress |= result.is_some() || reply.transferred_bytes() != before;
+                result
+            });
+            if let Some(result) = result {
+                results[member] = Some(result);
+                *slot = None;
+            }
+        }
+        if !progress {
+            super::replica_set::wait_for_pending(pending);
+        }
+    }
+}
+
 #[cfg(test)]
 mod shared_write_tests {
     use super::*;
@@ -1392,6 +1607,285 @@ mod shared_write_tests {
             let _ = std::fs::remove_dir_all(&self.root);
         }
     }
+
+    #[cfg(target_os = "linux")]
+    fn kernel_write_bytes() -> u64 {
+        std::fs::read_to_string("/proc/self/io")
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("write_bytes:"))
+            .expect("Linux process I/O accounting is incomplete")
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "release-mode kernel I/O measurement on a disk-backed filesystem"]
+    fn measure_native_same_tail_group_amplification() {
+        use super::super::log_chunk_store::{sync_pending, LogChunkStore};
+        const SAMPLES: usize = 256;
+        const BYTES: usize = 4096;
+        let root = std::env::temp_dir().join(format!("native-group-io-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let fixture = Nodes { root, stops: Vec::new(), workers: Vec::new(), endpoints: Vec::new() };
+        for size in [1, 4] {
+            let mut store = LogChunkStore::open(&fixture.root.join(size.to_string())).unwrap();
+            store.set_publication_writes(true);
+            let storage = store.apply(&LogOpRequest::storage_probe()).unwrap().storage_incarnation().unwrap();
+            let init = [1; 16];
+            store.apply(&LogOpRequest::initialize_publication(1, 1, 1, 1, init)
+                .for_storage(storage, init)).unwrap();
+            let commits = store.commits();
+            let before = kernel_write_bytes();
+            for batch in (0..SAMPLES).step_by(size) {
+                for index in batch..batch + size {
+                    let offset = (index * BYTES) as u64;
+                    let request = LogOpRequest::append_published(1, 1, 1, 1, offset,
+                        vec![0x57; BYTES], (index as u128 + 1).to_le_bytes(), offset + BYTES as u64, init)
+                        .for_storage(storage, init);
+                    store.apply_deferred(&request).unwrap();
+                }
+                let pending = store.take_pending_syncs().unwrap();
+                assert_eq!(pending.len(), 1);
+                sync_pending(&pending).unwrap();
+                store.note_synced(&pending);
+            }
+            let writes = kernel_write_bytes() - before;
+            let commits = store.commits() - commits;
+            assert_eq!(commits, (SAMPLES / size) as u64);
+            let tail = store.apply(&LogOpRequest::publication_tail(1, 1, 1).for_storage(storage, init)).unwrap();
+            assert_eq!(tail.durable_length, (SAMPLES * BYTES) as u64);
+            assert_eq!(tail.published_length, tail.durable_length);
+            eprintln!("NATIVE_SAME_TAIL_GROUP size={size} syncs={commits} kernel_write_bytes={writes} logical_bytes={}", SAMPLES * BYTES);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "release-mode kernel I/O measurement on a disk-backed filesystem"]
+    fn measure_native_fresh_chunk_write_amplification() {
+        use super::super::log_chunk_store::LogChunkStore;
+
+        const SAMPLES: u64 = 256;
+        let root = std::env::temp_dir().join(format!("native-fresh-io-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let fixture = Nodes { root, stops: Vec::new(), workers: Vec::new(), endpoints: Vec::new() };
+        let mut store = LogChunkStore::open(&fixture.root).unwrap();
+        store.set_publication_writes(true);
+        let storage = store.apply(&LogOpRequest::storage_probe()).unwrap().storage_incarnation().unwrap();
+        let mut first_chunk = 1;
+        for (bytes, shared_flush) in [(4096, false), (16384, false), (65536, false), (4096, true)] {
+            let mut writes = [0; 3];
+            for chunk in first_chunk..first_chunk + SAMPLES {
+                let init = (chunk as u128).to_le_bytes();
+                let requests = [
+                    LogOpRequest::initialize_publication(1, chunk, 1, 1, init),
+                    LogOpRequest::append_published(1, chunk, 1, 1, 0, vec![0x57; bytes], init, bytes as u64, init),
+                    LogOpRequest::seal_publication(1, chunk, 1, 1, init, false),
+                ];
+                let mut previous = kernel_write_bytes();
+                for (index, request) in requests.into_iter().enumerate() {
+                    let request = request.for_storage(storage, init);
+                    let reply = if shared_flush && index == 1 {
+                        store.apply_deferred(&request).unwrap()
+                    } else {
+                        store.apply(&request).unwrap()
+                    };
+                    let after = kernel_write_bytes();
+                    writes[index] += after - previous;
+                    previous = after;
+                    assert_eq!(reply.durable_length, if index == 0 { 0 } else { bytes as u64 });
+                    assert_eq!(reply.sealed, index == 2);
+                }
+                assert!(store.take_pending_syncs().unwrap().is_empty());
+            }
+            eprintln!("NATIVE_FRESH_CHUNK_IO samples={SAMPLES} payload_bytes={bytes} shared_flush={shared_flush} logical_bytes={} initialize_write_bytes={} append_write_bytes={} seal_write_bytes={}",
+                SAMPLES * bytes as u64, writes[0], writes[1], writes[2]);
+            first_chunk += SAMPLES;
+        }
+    }
+
+    #[test]
+    #[ignore = "release-mode benchmark with three journal-backed TCP replicas"]
+    fn measure_native_all_member_append_at_growing_corpora() {
+        use super::super::log_chunk_store::LogChunkStore;
+
+        const SAMPLES: usize = 256;
+        const BYTES: usize = 4096;
+        let data: Arc<[u8]> = Arc::from([0x57; BYTES]);
+        let options = ReplicaClientOptions {
+            read_timeout: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let seed_parent = std::env::var_os("MATRIXOBJECT_CORPUS_SEED_DIR");
+        for corpus in [1024u64, 8192, 32768, 131072] {
+            let name = format!("native-all-members-{}-{corpus}", std::process::id());
+            let root = std::env::temp_dir().join(&name);
+            std::fs::create_dir(&root).unwrap();
+            let mut nodes = Nodes { root, stops: Vec::new(), workers: Vec::new(), endpoints: Vec::new() };
+            let tail = corpus + 1;
+            let mut binding = PhysicalMemberBinding {
+                volume_id: 1,
+                chunk_id: tail,
+                generation: 1,
+                writer_epoch: 1,
+                storage_incarnations: [[0; 16]; 3],
+                initializations: [[1; 16], [2; 16], [3; 16]],
+                member_ids: ["a".into(), "b".into(), "c".into()],
+            };
+            let mut files = Vec::with_capacity(3);
+            for member in 0..3 {
+                let dir = nodes.root.join(format!("node-{member}"));
+                let log_dir = dir.join("logchunks");
+                std::fs::create_dir_all(&log_dir).unwrap();
+                let seed = seed_parent.as_ref().map(|parent| {
+                    let path = std::path::Path::new(parent).join(format!("{name}-{member}"));
+                    std::fs::create_dir(&path).unwrap();
+                    path
+                });
+                let mut store = LogChunkStore::open(seed.as_ref().unwrap_or(&log_dir)).unwrap();
+                store.set_publication_writes(true);
+                let storage = store.apply(&LogOpRequest::storage_probe()).unwrap().storage_incarnation().unwrap();
+                binding.storage_incarnations[member] = storage;
+                let init = binding.initializations[member];
+                for chunk in 1..=tail {
+                    store.apply(&LogOpRequest::initialize_publication(1, chunk, 1, 1, init)
+                        .for_storage(storage, init)).unwrap();
+                    if chunk == tail {
+                        break;
+                    }
+                    store.apply(&LogOpRequest::append_published(1, chunk, 1, 1, 0,
+                        data.to_vec(), [9; 16], BYTES as u64, init)
+                        .for_storage(storage, init)).unwrap();
+                    store.apply(&LogOpRequest::seal_publication(1, chunk, 1, 1, init, false)
+                        .for_storage(storage, init)).unwrap();
+                }
+                drop(store);
+                if let Some(seed) = seed {
+                    assert!(std::process::Command::new("cp").arg("-a").arg(seed.join("."))
+                        .arg(&log_dir).status().unwrap().success());
+                    std::fs::remove_dir_all(seed).unwrap();
+                }
+                let file = log_dir.join(format!("{:016x}-{tail:016x}.log", 1));
+                let initial = file.metadata().unwrap().len();
+                files.push((file, initial));
+                let server = super::super::ReplicaNodeServer::bind_with_journal(
+                    "127.0.0.1:0",
+                    super::super::ReplicaNodeOptions { publication_writes: true, ..Default::default() },
+                    &dir.join("journal"),
+                ).unwrap();
+                nodes.endpoints.push(server.local_addr().unwrap().to_string());
+                nodes.stops.push(server.shutdown_handle());
+                nodes.workers.push(std::thread::spawn(move || server.serve()));
+            }
+            if seed_parent.is_some() {
+                assert!(std::process::Command::new("sync").arg("-f").arg(&nodes.root)
+                    .status().unwrap().success());
+            }
+            let group = ChunkGroupConfig { api_endpoints: nodes.endpoints.clone(), ..Default::default() };
+            let mut clients: Vec<_> = group.api_endpoints.iter().map(|endpoint| {
+                Some(RemoteReplicaClient::connect(endpoint, &options).unwrap())
+            }).collect();
+            for (member, client) in clients.iter_mut().enumerate() {
+                let storage = binding.storage_incarnations[member];
+                let init = binding.initializations[member];
+                let start = Instant::now();
+                let reply = client.as_mut().unwrap().log_call(
+                    LogOpRequest::publication_tail(1, tail, 1).for_storage(storage, init),
+                ).unwrap();
+                let elapsed = start.elapsed().as_nanos();
+                check_member(&reply, storage, init, 1).unwrap();
+                assert_eq!(reply.durable_length, 0);
+                eprintln!("NATIVE_ALL_MEMBER_STARTUP corpus={corpus} member={member} tail_probe_ns={elapsed}");
+            }
+            let mut append_samples = Vec::with_capacity(SAMPLES);
+            let mut retry_samples = Vec::with_capacity(SAMPLES);
+            #[cfg(target_os = "linux")]
+            let before_writes = kernel_write_bytes();
+            for index in 0..SAMPLES {
+                let offset = (index * BYTES) as u64;
+                let tag = (index as u128 + 1).to_le_bytes();
+                for samples in [&mut append_samples, &mut retry_samples] {
+                    let start = Instant::now();
+                    append_to_members(&binding, &group, &options, &mut clients, &data,
+                        offset, tag, offset + BYTES as u64, None, None).unwrap();
+                    samples.push(start.elapsed().as_nanos());
+                }
+            }
+            #[cfg(target_os = "linux")]
+            let append_writes = kernel_write_bytes() - before_writes;
+            let file_growth: u64 = files.iter().map(|(file, initial)| {
+                let growth = file.metadata().unwrap().len() - initial;
+                assert_eq!(growth, (SAMPLES * (BYTES + crate::log_chunk::PUBLISHED_LOG_HEADER_LEN)) as u64);
+                growth
+            }).sum();
+            #[cfg(target_os = "linux")]
+            eprintln!("NATIVE_ALL_MEMBER_IO corpus={corpus} kernel_write_bytes={append_writes} file_growth={file_growth} logical_bytes={}", SAMPLES * BYTES);
+            for (operation, mut samples) in [("append", append_samples), ("retry", retry_samples)] {
+                samples.sort_unstable();
+                let percentile = |p: usize| samples[(SAMPLES * p).div_ceil(100) - 1];
+                eprintln!("NATIVE_ALL_MEMBER_CORPUS corpus={corpus} operation={operation} samples={SAMPLES} p50_ns={} p95_ns={} p99_ns={} file_growth={file_growth} logical_bytes={}",
+                    percentile(50), percentile(95), percentile(99), SAMPLES * BYTES);
+            }
+
+            // Keep the logical byte count fixed while amortizing each durability sync
+            // over one larger native append. Each request still has its own identity.
+            const LARGE_BYTES: usize = 4 * BYTES;
+            const LARGE_SAMPLES: usize = SAMPLES / 4;
+            let large_data: Arc<[u8]> = Arc::from([0x57; LARGE_BYTES]);
+            let mut large_samples = Vec::with_capacity(LARGE_SAMPLES);
+            #[cfg(target_os = "linux")]
+            let before_large = kernel_write_bytes();
+            for index in 0..LARGE_SAMPLES {
+                let offset = (SAMPLES * BYTES + index * LARGE_BYTES) as u64;
+                let tag = (SAMPLES as u128 + index as u128 + 1).to_le_bytes();
+                let start = Instant::now();
+                append_to_members(&binding, &group, &options, &mut clients, &large_data,
+                    offset, tag, offset + LARGE_BYTES as u64, None, None).unwrap();
+                large_samples.push(start.elapsed().as_nanos());
+            }
+            #[cfg(target_os = "linux")]
+            let large_writes = kernel_write_bytes() - before_large;
+            let large_growth: u64 = files.iter().map(|(file, initial)| {
+                let previous = initial + (SAMPLES * (BYTES + crate::log_chunk::PUBLISHED_LOG_HEADER_LEN)) as u64;
+                let growth = file.metadata().unwrap().len() - previous;
+                assert_eq!(growth, (LARGE_SAMPLES * (LARGE_BYTES + crate::log_chunk::PUBLISHED_LOG_HEADER_LEN)) as u64);
+                growth
+            }).sum();
+            large_samples.sort_unstable();
+            let large_p99 = large_samples[(LARGE_SAMPLES * 99).div_ceil(100) - 1];
+            eprintln!("NATIVE_LARGE_APPEND corpus={corpus} samples={LARGE_SAMPLES} p99_ns={large_p99} file_growth={large_growth} logical_bytes={}", LARGE_SAMPLES * LARGE_BYTES);
+            #[cfg(target_os = "linux")]
+            eprintln!("NATIVE_LARGE_APPEND_IO corpus={corpus} kernel_write_bytes={large_writes}");
+
+            // Sample creation after the tail workload so new entries do not alter its corpus.
+            let mut creations = Vec::with_capacity(96);
+            #[cfg(target_os = "linux")]
+            let before_creations = kernel_write_bytes();
+            for chunk in tail + 1..=tail + 32 {
+                for (member, client) in clients.iter_mut().enumerate() {
+                    let storage = binding.storage_incarnations[member];
+                    let init = binding.initializations[member];
+                    let request = LogOpRequest::initialize_publication(1, chunk, 1, 1, init)
+                        .for_storage(storage, init);
+                    let start = Instant::now();
+                    let reply = client.as_mut().unwrap().log_call(request).unwrap();
+                    creations.push(start.elapsed().as_nanos());
+                    check_member(&reply, storage, init, 1).unwrap();
+                    assert_eq!(reply.durable_length, 0);
+                }
+            }
+            #[cfg(target_os = "linux")]
+            eprintln!("NATIVE_MEMBER_CREATION_IO corpus={corpus} samples={} kernel_write_bytes={}", creations.len(), kernel_write_bytes() - before_creations);
+            creations.sort_unstable();
+            let percentile = |p: usize| creations[(creations.len() * p).div_ceil(100) - 1];
+            eprintln!("NATIVE_MEMBER_CREATION corpus={corpus} samples={} p50_ns={} p95_ns={} p99_ns={}",
+                creations.len(), percentile(50), percentile(95), percentile(99));
+        }
+    }
+
     #[test]
     fn native_append_reaches_every_member_before_waiting_for_any_acknowledgment() {
         let root = std::env::temp_dir().join(format!("native-shared-write-{}", std::process::id()));
@@ -1471,7 +1965,7 @@ mod shared_write_tests {
                 read_timeout: Duration::from_secs(5),
                 ..Default::default()
             },
-            clients: (0..3).map(|_| None).collect(),
+            clients: std::array::from_fn(|_| None),
             capacity: 8192,
             chunk_bytes: 64 << 20,
             deadline: Instant::now() + Duration::from_secs(10),
