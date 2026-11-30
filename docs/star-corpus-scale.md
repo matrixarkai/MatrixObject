@@ -214,6 +214,12 @@ end-to-end latency comparison.
 Each target had stalls over 40 ms. Ownership reservation and completion
 account for six of the eight sync calls on the fresh replica path.
 
+An experiment prepared `anchor.pending` before syncing the registry and kept
+both file syncs before the rename. Four alternating local fresh-chunk runs
+recorded identical write counts. Elapsed times were 21.92 and 20.45 seconds
+with the existing ordering, and 22.47 and 20.35 seconds with early preparation.
+The existing ordering was retained.
+
 To test a mixed rollout, point `MATRIXOBJECT_NATIVE_LEGACY_TEST_BIN` at a
 protocol-5 library test binary built before combined append and seal support.
 The fixture runs one data replica from that binary and checks that all three
