@@ -189,6 +189,14 @@ One-flush publication reduced data writes and p50/p95 at every size. Its p99
 was higher at 4,096 objects. Each p99 is the second-highest sample in its
 window, so repeated runs are needed to characterize that tail.
 
+At 4,096 objects, the write phase had a p95/p99 of 34.19/81.08 ms with one
+flush and 37.05/42.18 ms with separate requests. The combined creation RPC
+itself reached 80.53 ms at p99, while route and connection setup and capability
+negotiation each stayed below 1 ms at p99. Even adding the maximum observed
+begin, allocation, and final publish durations gives only 29.53 ms. The two
+slowest overall samples therefore each spent at least 65.71 ms in the write
+phase. This isolates the tail to the replica write path at this sample size.
+
 To test a mixed rollout, point `MATRIXOBJECT_NATIVE_LEGACY_TEST_BIN` at a
 protocol-5 library test binary built before combined append and seal support.
 The fixture runs one data replica from that binary and checks that all three
