@@ -168,10 +168,16 @@ impl<'a> SharedLogAppendRequest<'a> {
 pub(super) enum PendingRequestFrame<'a> {
     Contiguous(Arc<Vec<u8>>),
     Shared(SharedLogAppendRequest<'a>),
-    LogControl { frame: [u8; 256], length: usize },
+    LogControl(LogControlFrame),
 }
-impl PendingRequestFrame<'_> {
-    pub(super) fn log_control(request: &LogOpRequest) -> Result<Self, ObjectError> {
+
+pub(super) struct LogControlFrame {
+    frame: [u8; 256],
+    length: usize,
+}
+
+impl LogControlFrame {
+    pub(super) fn new(request: &LogOpRequest) -> Result<Self, ObjectError> {
         use super::wire::{HEADER_BYTES, PROTOCOL_STAMP, RequestCode};
         let mut frame = [0; 256];
         let payload_len = request.encoded_len();
@@ -184,14 +190,20 @@ impl PendingRequestFrame<'_> {
         frame[2..HEADER_BYTES].copy_from_slice(&(payload_len as u32).to_be_bytes());
         request.encode(&mut &mut frame[HEADER_BYTES..length])
             .map_err(|error| ObjectError::InvalidArgument(error.to_string()))?;
-        Ok(Self::LogControl { frame, length })
+        Ok(Self { frame, length })
     }
 
+    pub(super) fn as_bytes(&self) -> &[u8] {
+        &self.frame[..self.length]
+    }
+}
+
+impl PendingRequestFrame<'_> {
     pub(super) fn len(&self) -> usize {
         match self {
             Self::Contiguous(frame) => frame.len(),
             Self::Shared(frame) => frame.len(),
-            Self::LogControl { length, .. } => *length,
+            Self::LogControl(frame) => frame.length,
         }
     }
     pub(super) fn write_from(
@@ -205,7 +217,7 @@ impl PendingRequestFrame<'_> {
                 writer.write(&frame[position..frame.len().min(position + budget)])
             }
             Self::Shared(frame) => frame.write_from(writer, position, budget),
-            Self::LogControl { frame, length } => writer.write(&frame[position..(*length).min(position + budget)]),
+            Self::LogControl(frame) => writer.write(&frame.as_bytes()[position..frame.length.min(position + budget)]),
         }
     }
 }
@@ -221,7 +233,7 @@ mod tests {
             LogOpRequest::initialize_publication(3, 11, 1, 7, [4; 16])
                 .for_storage([5; 16], [4; 16]),
         ] {
-            let frame = PendingRequestFrame::log_control(&request).unwrap();
+            let frame = PendingRequestFrame::LogControl(LogControlFrame::new(&request).unwrap());
             let expected = encode_request(&ReplicaRequest::LogOp(request));
             let mut bytes = Vec::new();
             while bytes.len() < frame.len() {

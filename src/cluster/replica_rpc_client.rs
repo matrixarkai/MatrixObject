@@ -2116,9 +2116,10 @@ impl RemoteReplicaClient {
         &mut self,
         request: &super::log_op::LogOpRequest,
     ) -> Result<PendingReplicaReply<'_>, ObjectError> {
+        use super::shared_log_append_request::{LogControlFrame, PendingRequestFrame};
         self.begin_request_frame(
             crate::cluster::wire::RequestCode::LogOp,
-            super::shared_log_append_request::PendingRequestFrame::log_control(request)?,
+            PendingRequestFrame::LogControl(LogControlFrame::new(request)?),
             None,
         )
     }
@@ -2175,10 +2176,19 @@ impl RemoteReplicaClient {
         self.writer.set_nonblocking(false).map_err(|err| {
             transport_error(&self.endpoint, "entering blocking request mode", &err.to_string())
         })?;
-        let frame = encode_request(request);
+        match request {
+            ReplicaRequest::LogOp(op) if op.data.is_empty() => {
+                let frame = super::shared_log_append_request::LogControlFrame::new(op)?;
+                self.send_request_bytes(frame.as_bytes())
+            }
+            _ => self.send_request_bytes(&encode_request(request)),
+        }
+    }
+
+    fn send_request_bytes(&mut self, frame: &[u8]) -> Result<(), ObjectError> {
         write_before(
             &mut self.writer,
-            &frame,
+            frame,
             exchange_deadline(self.write_timeout, self.deadline)?,
         )
         .map_err(|err| transport_error(&self.endpoint, "sending a request", &err.to_string()))?;
