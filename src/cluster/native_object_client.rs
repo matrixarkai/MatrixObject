@@ -663,8 +663,7 @@ impl NativeObjectClient {
         let group = self.group(&extent.group)?;
         #[cfg(test)]
         let verifying = routing.map(|_| Instant::now());
-        let mut members = Vec::with_capacity(3);
-        for (i, endpoint) in group.api_endpoints.iter().enumerate() {
+        let connect_member = |i: usize| -> Result<_, NativeObjectError> {
             let root = binding.replicas[i]
                 .storage_incarnation
                 .as_slice()
@@ -675,9 +674,12 @@ impl NativeObjectClient {
                 .as_slice()
                 .try_into()
                 .unwrap();
-            let client = RemoteReplicaClient::connect_for_native_control(endpoint, &self.replica)?;
-            members.push((client, root, init, None));
-        }
+            let client = RemoteReplicaClient::connect_for_native_control(
+                &group.api_endpoints[i], &self.replica,
+            )?;
+            Ok((client, root, init, None))
+        };
+        let mut members = [connect_member(0)?, connect_member(1)?, connect_member(2)?];
         let mut probes = std::array::from_fn(|_| None);
         {
             let mut pending = std::array::from_fn(|_| None);
