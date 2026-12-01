@@ -41,7 +41,9 @@ pub struct LogChunkStore {
     /// Records of sealed chunks, shared by all of them.
     cache: RecordCache,
     /// Chunks with applied records that no sync has covered yet (deferred mode).
-    dirty: BTreeSet<(u64, u64)>,
+    // The group committer bounds the batch size. Keep the keys sorted for
+    // deterministic sync order and retain their backing storage between groups.
+    dirty: Vec<(u64, u64)>,
     /// Syncs completed, one per chunk per group.
     commits: u64,
     syncer: fn(&File) -> std::io::Result<()>,
@@ -187,7 +189,7 @@ impl LogChunkStore {
             max_sealed_open: max_sealed_open.max(1),
             tail_budget,
             cache: RecordCache::new(cache_bytes),
-            dirty: BTreeSet::new(),
+            dirty: Vec::new(),
             commits: 0,
             syncer: sync_data,
             publication_writes: false,
@@ -247,7 +249,7 @@ impl LogChunkStore {
         let victim = self
             .sealed_by_age
             .iter()
-            .find(|(_, key)| Some(*key) != keep && !self.dirty.contains(key))
+            .find(|(_, key)| Some(*key) != keep && self.dirty.binary_search(key).is_err())
             .copied();
         let Some((age, key)) = victim else {
             return false;
@@ -382,9 +384,8 @@ impl LogChunkStore {
     /// Hand out one handle per dirty chunk and forget that they were dirty. The caller syncs them
     /// with `sync_pending` WITHOUT the replica lock and then calls `note_synced`.
     pub fn take_pending_syncs(&mut self) -> Result<Vec<PendingSync>, ObjectError> {
-        let keys = std::mem::take(&mut self.dirty);
-        let mut pending = Vec::with_capacity(keys.len());
-        for key in keys {
+        let mut pending = Vec::with_capacity(self.dirty.len());
+        for key in self.dirty.drain(..) {
             if let Some(chunk) = self.chunks.get(&key).filter(|chunk| chunk.needs_sync()) {
                 let (file, length) = chunk.sync_handle().map_err(|error| {
                     ObjectError::Corruption(format!("log chunk handle failed: {error}"))
@@ -478,7 +479,9 @@ impl LogChunkStore {
             self.trim_sealed(None);
         }
         if dirtied {
-            self.dirty.insert(key);
+            if let Err(index) = self.dirty.binary_search(&key) {
+                self.dirty.insert(index, key);
+            }
         } else if request.op == OP_INITIALIZE || request.seals_chunk() || (commit && request.is_mutation()) {
             self.commits += 1;
         }
