@@ -39,6 +39,7 @@
 //! when a socket died would tell a quorum read that a page is absent when nobody asked
 //! anyone.
 
+use std::borrow::Cow;
 use std::io::{BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
@@ -380,20 +381,20 @@ impl RemoteReplicaClient {
     /// an established socket with a PID on each end is the observable form of "these
     /// processes are talking to each other".
     pub fn connect(endpoint: &str, options: &ReplicaClientOptions) -> Result<Self, ObjectError> {
-        Self::connect_buffered(endpoint, options, None)
+        Self::connect_buffered(Cow::Borrowed(endpoint), options, None)
     }
 
-    pub(in crate::cluster) fn connect_for_native_control(
-        endpoint: &str,
+    pub(in crate::cluster) fn connect_for_native_control<'a>(
+        endpoint: impl Into<Cow<'a, str>>,
         options: &ReplicaClientOptions,
     ) -> Result<Self, ObjectError> {
         // Staged write and storage control replies are small. Larger reads
         // still work through BufReader's direct-read path.
-        Self::connect_buffered(endpoint, options, Some(512))
+        Self::connect_buffered(endpoint.into(), options, Some(512))
     }
 
     fn connect_buffered(
-        endpoint: &str,
+        endpoint: Cow<'_, str>,
         options: &ReplicaClientOptions,
         read_capacity: Option<usize>,
     ) -> Result<Self, ObjectError> {
@@ -404,13 +405,13 @@ impl RemoteReplicaClient {
                 )
             })?
         } else {
-            resolve(endpoint)?
+            resolve(endpoint.as_ref())?
         };
         let connect_timeout = match options.deadline {
             Some(deadline) => options
                 .connect_timeout
                 .min(time_left(deadline).map_err(|error| {
-                    transport_error(endpoint, "connecting", &error.to_string())
+                    transport_error(endpoint.as_ref(), "connecting", &error.to_string())
                 })?),
             None => options.connect_timeout,
         };
@@ -418,7 +419,7 @@ impl RemoteReplicaClient {
             ObjectError::InvalidArgument("connection timeout exceeds clock range".into())
         })?;
         let stream = TcpStream::connect_timeout(&address, connect_timeout)
-            .map_err(|err| transport_error(endpoint, "connecting", &err.to_string()))?;
+            .map_err(|err| transport_error(endpoint.as_ref(), "connecting", &err.to_string()))?;
         let stream = super::api_tls::ApiSocket::client(
             stream,
             address,
@@ -426,23 +427,23 @@ impl RemoteReplicaClient {
             handshake_deadline,
         )
         .map_err(|err| {
-            transport_error(endpoint, "authenticating API connection", &err.to_string())
+            transport_error(endpoint.as_ref(), "authenticating API connection", &err.to_string())
         })?;
         stream
             .set_read_timeout(Some(options.read_timeout))
-            .map_err(|err| transport_error(endpoint, "setting a read timeout", &err.to_string()))?;
+            .map_err(|err| transport_error(endpoint.as_ref(), "setting a read timeout", &err.to_string()))?;
         stream
             .set_write_timeout(Some(options.write_timeout))
             .map_err(|err| {
-                transport_error(endpoint, "setting a write timeout", &err.to_string())
+                transport_error(endpoint.as_ref(), "setting a write timeout", &err.to_string())
             })?;
         let _ = stream.set_nodelay(true);
         let writer = stream
             .try_clone()
-            .map_err(|err| transport_error(endpoint, "duplicating the socket", &err.to_string()))?;
+            .map_err(|err| transport_error(endpoint.as_ref(), "duplicating the socket", &err.to_string()))?;
         Ok(Self {
             deadline: options.deadline,
-            endpoint: endpoint.to_string(),
+            endpoint: endpoint.into_owned(),
             peer: address,
             reader: match read_capacity {
                 Some(capacity) => BufReader::with_capacity(capacity, stream),
