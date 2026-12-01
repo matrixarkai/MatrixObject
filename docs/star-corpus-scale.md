@@ -21,8 +21,8 @@ MATRIXOBJECT_CORPUS_SEED_DIR=/dev/shm cargo test --locked --release --all-featur
 
 The all-member benchmark uses three journal-backed replicas over loopback TCP
 and the native data-plane append transport, up to 131,072 sealed chunks per
-replica. An initial tail probe per replica measures lazy storage recovery outside
-the steady-state samples. At each corpus size it times 256
+replica. Server bind time and the first tail probe per replica are measured
+outside the steady-state samples. At each corpus size it times 256
 fresh 4 KiB appends and an exact retry of each append. Success requires all
 three confirmations. It reports latency separately for fresh appends and
 retries, and verifies the combined growth of the three tail files. Metadata
@@ -38,7 +38,7 @@ The benchmark also sends the same logical byte count in 64 independently
 acknowledged 16 KiB records to measure the effect of payload size on write
 amplification. This phase follows the 4 KiB records on the same tail.
 
-One WSL ext4 run, with 256 fresh 4 KiB appends and 256 exact retries at
+One WSL ext4 run before startup recovery, with 256 fresh 4 KiB appends and 256 exact retries at
 each size, reported the following latencies in milliseconds:
 
 | Sealed chunks per replica | Fresh p50 | Fresh p95 | Fresh p99 | Retry p99 | First tail probe range |
@@ -53,6 +53,11 @@ for 4 KiB records and 3.75× for 16 KiB records, summed across the three
 replicas. The first probe cost grows with the storage ownership registry.
 Steady-state p95 stayed within 0.49 ms across the sweep, while the highest
 fresh and retry p99 values occurred at 131,072 chunks.
+
+With existing ownership history recovered before a publication-enabled replica
+begins serving, initial probes at 131,072 chunks took 0.30–0.67 ms. The same
+replicas took 113–177 ms to bind, including recovery. This moves the replay
+cost to startup. Replay still scales with registry size.
 
 ```sh
 cargo test --locked --release --all-features --lib \

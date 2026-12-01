@@ -1771,11 +1771,14 @@ mod shared_write_tests {
                 let file = log_dir.join(format!("{:016x}-{tail:016x}.log", 1));
                 let initial = file.metadata().unwrap().len();
                 files.push((file, initial));
+                let binding_started = Instant::now();
                 let server = super::super::ReplicaNodeServer::bind_with_journal(
                     "127.0.0.1:0",
                     super::super::ReplicaNodeOptions { publication_writes: true, ..Default::default() },
                     &dir.join("journal"),
                 ).unwrap();
+                eprintln!("NATIVE_ALL_MEMBER_BIND corpus={corpus} member={member} bind_ns={}",
+                    binding_started.elapsed().as_nanos());
                 nodes.endpoints.push(server.local_addr().unwrap().to_string());
                 nodes.stops.push(server.shutdown_handle());
                 nodes.workers.push(std::thread::spawn(move || server.serve()));

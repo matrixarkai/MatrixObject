@@ -204,6 +204,13 @@ impl LogChunkStore {
     pub(crate) fn set_publication_writes(&mut self, enabled: bool) { self.publication_writes = enabled; }
     pub(crate) fn set_publication_payload_limit(&mut self, limit: usize) { self.publication_payload_limit = limit; }
 
+    pub(super) fn recover_native_authority_for_serving(&mut self) -> std::io::Result<()> {
+        if self.publication_writes && self.native_authority_present {
+            self.native_authority().map_err(std::io::Error::other)?;
+        }
+        Ok(())
+    }
+
     fn native_authority(&mut self) -> Result<&mut super::native_storage_authority::NativeStorageAuthority,ObjectError> {
         self.claim_directory()?;
         if self.native_authority.is_none() {

@@ -429,6 +429,7 @@ impl ReplicaNodeServer {
                             options.publication_writes && !options.maintenance,
                         );
                         store.set_publication_payload_limit(options.max_payload_bytes);
+                        store.recover_native_authority_for_serving()?;
                         Some(store)
                     }
                     None => None,
