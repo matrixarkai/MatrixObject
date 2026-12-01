@@ -238,6 +238,16 @@ p50/p95/p99 with one flush and 46.29/56.34/62.10 ms with separate requests.
 Total write amplification was 28.09× and 33.78×, respectively. One-flush
 p99 ranged from 56.05 to 73.00 ms across the four sizes in this run.
 
+An interference run set `MATRIXOBJECT_NATIVE_PROCESS_CHECKPOINT_BYTES=1048576`.
+During the sweep, one voter's WAL shrank from 1,049,250 to 277,327 bytes
+while the workload advanced, confirming that the run exercised compaction.
+At 4,096 objects, one-flush publication measured 50.56/82.03/132.68 ms at
+p50/p95/p99 and wrote 7,213,056 metadata bytes for 524,288 logical bytes in
+its window. The prior 64 MiB run measured 44.30/55.20/73.00 ms at the same
+catalog size. Replica writes remained 18.16×. The runs did not correlate
+individual latency samples with checkpoint activity, so the gap cannot be
+assigned to checkpoints alone.
+
 At 4,096 objects, the write phase had a p95/p99 of 34.19/81.08 ms with one
 flush and 37.05/42.18 ms with separate requests. The combined creation RPC
 itself reached 80.53 ms at p99, while route and connection setup and capability
