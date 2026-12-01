@@ -62,6 +62,12 @@ Read-only replicas with existing native ownership also attempt recovery at
 startup. A failed native recovery on a read-only replica leaves unrelated
 page service available. Maintenance mode retains lazy recovery.
 
+A later sweep with reusable dirty-chunk tracking and stack storage for a
+single idle sync handle measured 4.31–4.43 ms p50 and 5.20–6.07 ms p95
+for fresh 4 KiB appends across all four corpus sizes. At 131,072 chunks, p99
+was 6.55 ms. The highest p99 in this sweep was 18.99 ms at 8,192 chunks.
+Kernel write accounting stayed at 6.00× across the sweep.
+
 ```sh
 cargo test --locked --release --all-features --lib \
   measure_native_same_tail_group_amplification -- --ignored --nocapture --test-threads=1
