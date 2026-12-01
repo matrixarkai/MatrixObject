@@ -319,10 +319,11 @@ impl LogChunkStore {
         &mut self,
         request: &LogOpRequest,
         create: bool,
+        path: Option<PathBuf>,
     ) -> Result<Option<&mut LogChunk>, ObjectError> {
         let key = (request.volume, request.chunk);
         if !self.chunks.contains_key(&key) {
-            let path = self.path(request.volume, request.chunk);
+            let path = path.unwrap_or_else(|| self.path(request.volume, request.chunk));
             // A missing-chunk query neither caches a handle nor reserves storage.
             if self.directory_lock.is_none()
                 && !create
@@ -469,10 +470,11 @@ impl LogChunkStore {
         if request.version!=5 && self.native_authority.as_ref().is_some_and(|a| a.contains(request.volume,request.chunk)) {
             return Err(ObjectError::PreconditionFailed("native storage requires a physical incarnation".into()));
         }
+        let initialization_path = (request.version == 5 && request.initializes_chunk())
+            .then(|| self.path(request.volume, request.chunk));
         if request.version==5 {
-            let exists = request.initializes_chunk()
-                && self.path(request.volume, request.chunk).try_exists()
-                    .map_err(|e| ObjectError::Corruption(e.to_string()))?;
+            let exists = initialization_path.as_deref().map(Path::try_exists).transpose()
+                .map_err(|e| ObjectError::Corruption(e.to_string()))?.unwrap_or(false);
             let authority=self.native_authority()?;
             authority.verify_incarnation(request.storage_incarnation().unwrap()).map_err(|e| ObjectError::PreconditionFailed(e.to_string()))?;
             let initialization=request.initialization_tag().ok_or_else(|| ObjectError::InvalidArgument("native request lacks initialization".into()))?;
@@ -485,7 +487,7 @@ impl LogChunkStore {
         }
         let key = (request.volume, request.chunk);
         let mut dirtied = false;
-        let reply = self.apply_inner(request, commit, &mut dirtied);
+        let reply = self.apply_inner(request, commit, &mut dirtied, initialization_path);
         if request.seals_chunk()
             && !self.used.contains_key(&key)
             && self.chunks.get(&key).is_some_and(|chunk| chunk.sealed().is_some())
@@ -517,6 +519,7 @@ impl LogChunkStore {
         request: &LogOpRequest,
         commit: bool,
         dirtied: &mut bool,
+        initialization_path: Option<PathBuf>,
     ) -> Result<LogOpReply, ObjectError> {
         let key = (request.volume, request.chunk);
         let writes_enabled = self.publication_writes;
@@ -524,7 +527,7 @@ impl LogChunkStore {
         let completed_creation = request.version==5 && request.initializes_chunk()
             && self.native_authority.as_ref().is_some_and(|a| a.is_ready(request.volume,request.chunk));
         let create = request.is_mutation() && (request.version < 4 || request.initializes_chunk());
-        let Some(chunk) = self.chunk(request, create)?
+        let Some(chunk) = self.chunk(request, create, initialization_path)?
         else {
             // a chunk this replica has never held: it is empty, and asking creates nothing
             if request.version == 5 || (request.version >= 4 && (request.is_mutation() || matches!(request.op,OP_READ|OP_IDENTITY))) {

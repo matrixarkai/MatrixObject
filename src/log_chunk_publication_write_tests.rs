@@ -605,7 +605,7 @@ fn initialization_directory_sync_failure_cannot_be_acknowledged_even_on_a_retry(
         if already_initialized {
             c.initialize_publication(1, [7; 16]).unwrap();
         }
-        c.path = d.0.join("missing-parent").join("chunk");
+        c.path = Arc::from(d.0.join("missing-parent").join("chunk"));
         assert!(matches!(
             c.initialize_publication(1, [7; 16]),
             Err(LogError::Io(_))

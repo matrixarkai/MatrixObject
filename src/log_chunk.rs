@@ -32,7 +32,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 use std::sync::Arc;
 
 #[path = "log_chunk_resident_data.rs"]
@@ -537,8 +539,7 @@ struct PendingRecord {
 pub struct LogChunk {
     file: Arc<File>,
     failed: bool,
-    path: PathBuf,
-    shared_path: Arc<Path>,
+    path: Arc<Path>,
     generation: u32,
     max_length: u64,
     /// The bytes of the chunk, held only while the chunk can still change: an open tail. A sealed
@@ -606,8 +607,7 @@ impl LogChunk {
         let mut chunk = Self {
             file: Arc::new(file),
             failed: false,
-            path: path.to_path_buf(),
-            shared_path: Arc::from(path),
+            path: Arc::from(path),
             generation,
             max_length,
             data: ResidentData::default(),
@@ -732,7 +732,7 @@ impl LogChunk {
                             && *wanted - header.offset < u64::from(header.length)
                             && needed == header.length as usize
                             && needed <= cache.cap_bytes()
-                            && !cache.entries.contains_key(&(Arc::clone(&chunk.shared_path), data_pos))
+                            && !cache.entries.contains_key(&(Arc::clone(&chunk.path), data_pos))
                     });
                     let buffer = if prefetch {
                         let (_, buffer) = prefetched.insert((data_pos, vec![0; needed]));
@@ -799,7 +799,7 @@ impl LogChunk {
                 extent.logical + u64::from(extent.len) <= wanted
             });
             if chunk.extents.get(index).is_some_and(|extent| extent.file_pos == file_pos) {
-                cache.insert(&chunk.shared_path, file_pos, Arc::new(data));
+                cache.insert(&chunk.path, file_pos, Arc::new(data));
             }
         }
         Ok(chunk)
@@ -1127,14 +1127,14 @@ impl LogChunk {
                 }
                 continue;
             }
-            let record = match cache.get(&self.shared_path, extent.file_pos) {
+            let record = match cache.get(&self.path, extent.file_pos) {
                 Some(record) => record,
                 None => {
                     let mut bytes = vec![0u8; extent.record_len() as usize];
                     read_exact_at(&self.file, &mut bytes, extent.file_pos)?;
                     Self::check_record_crc(extent, crc32c_stored_record(&bytes))?;
                     let record: Arc<Vec<u8>> = Arc::new(bytes);
-                    cache.insert(&self.shared_path, extent.file_pos, Arc::clone(&record));
+                    cache.insert(&self.path, extent.file_pos, Arc::clone(&record));
                     record
                 }
             };
