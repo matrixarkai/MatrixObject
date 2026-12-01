@@ -1065,6 +1065,7 @@ fn native_allocation_and_publication_fan_out_before_waiting_for_replies() {
         client.write_chunk(&stage, &owned, &body, [2; 16]).unwrap();
         let published = client.publish(&stage, false).unwrap();
         assert_eq!(published.manifest.length, body.len() as u64);
+        assert!(client.writer(&published).is_err());
         assert_eq!(*gate.0.lock().unwrap(), 3);
     }
 }

@@ -102,7 +102,7 @@ pub struct NativeStageHandle {
 #[derive(Clone, Debug)]
 pub struct NativePublishedObject {
     pub manifest: ChunkManifest,
-    start: NativeStageStart,
+    writer_start: Option<NativeStageStart>,
     deadline: Instant,
     lease: Option<WriterLease>,
 }
@@ -860,8 +860,7 @@ impl NativeObjectClient {
                 "native publication changed its tail boundary",
             ));
         }
-        let mut start = stage.start.clone();
-        let deadline = if tail {
+        let (writer_start, deadline) = if tail {
             let lease = reply
                 .lease
                 .as_ref()
@@ -882,20 +881,21 @@ impl NativeObjectClient {
                     "native publication writer grant does not own its tail",
                 ));
             }
+            let mut start = stage.start.clone();
             start.writer_epoch = lease.epoch;
             start.expires_at_ms = lease.expires_at_ms;
-            writer_deadline(lease, reply.now_ms, sent)?
+            (Some(start), writer_deadline(lease, reply.now_ms, sent)?)
         } else {
             if reply.lease.is_some() {
                 return Err(unproven_grant(
                     "sealed native publication returned a writer grant",
                 ));
             }
-            sent
+            (None, sent)
         };
         Ok(NativePublishedObject {
             manifest,
-            start,
+            writer_start,
             deadline,
             lease: reply.lease,
         })
@@ -905,7 +905,11 @@ impl NativeObjectClient {
         published: &NativePublishedObject,
     ) -> Result<NativeTailWriter, NativeObjectError> {
         let manifest = &published.manifest;
-        let original = published.start.header()?;
+        let start = published
+            .writer_start
+            .as_ref()
+            .ok_or_else(|| invalid("object has no writer grant"))?;
+        let original = start.header()?;
         if manifest.bucket != original.bucket
             || manifest.key != original.key
             || manifest.generation != original.generation
@@ -941,7 +945,7 @@ impl NativeObjectClient {
             .as_ref()
             .unwrap()
             .physical_binding(manifest, index)?;
-        if lease.epoch != binding.writer_epoch || lease.holder != published.start.holder {
+        if lease.epoch != binding.writer_epoch || lease.holder != start.holder {
             return Err(invalid("published writer grant does not match its tail").into());
         }
         let group = self.group(&extent.group)?;
