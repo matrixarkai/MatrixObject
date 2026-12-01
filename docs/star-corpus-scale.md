@@ -517,6 +517,14 @@ stall is therefore intermittent even at the same cache position.
 These are diagnostic runs on a memory-backed filesystem, so their latency
 and write counters do not characterize production durability on disk.
 
+With the same instrumentation on WSL ext4, pair 172 took 1,338.05 ms,
+including 1,257.09 ms in the metadata commit RPC. Per-voter cache
+accounting took 25.49–27.79 ms, and opening the reader and releasing the
+cache lock took 0.04–2.08 ms. The synchronous resident-log compaction of
+the prefix up to index 12,625 took 1,198.97–1,218.91 ms. This accounts
+for most of the observed delay. The run passed all 256 pairs with no
+change to the pinned dependency's eviction policy.
+
 At 4,096 objects, the write phase had a p95/p99 of 34.19/81.08 ms with one
 flush and 37.05/42.18 ms with separate requests. The combined creation RPC
 itself reached 80.53 ms at p99, while route and connection setup and capability
