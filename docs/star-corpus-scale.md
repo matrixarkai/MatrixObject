@@ -407,6 +407,20 @@ stayed constant during sampling in the current run. The runs were
 sequential across revisions, so the change in maximum commit time is
 observational. The earlier stall's cause is still unconfirmed.
 
+The interleaved run at `46abac89`, after the replica write and path
+changes, used the same 64 MiB checkpoint threshold and 256 pairs.
+
+| Starting objects | Publication p50 / p95 / p99 (ms) | Replica write p50 / p95 / p99 (ms) | Maximum commit RPC (ms) |
+| ---: | ---: | ---: | ---: |
+| 128 | 58.46 / 103.33 / 156.70 | 38.41 / 71.16 / 109.18 | 27.78 |
+| 8,192 | 60.11 / 107.01 / 118.04 | 39.67 / 68.35 / 80.74 | 28.99 |
+
+The median paired difference in total latency was +1.37 ms. The five
+slowest large-corpus samples spent 64–86 ms of their 116–125 ms in
+replica write. The large-corpus p99 was lower in this run and higher in
+the preceding run. This run does not isolate the replica changes from
+host conditions across revisions.
+
 ```sh
 cargo test --locked --release --all-features --lib \
   measure_native_publication_apply_allocations -- --ignored --nocapture
