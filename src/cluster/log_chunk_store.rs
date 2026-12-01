@@ -383,8 +383,15 @@ impl LogChunkStore {
 
     /// Hand out one handle per dirty chunk and forget that they were dirty. The caller syncs them
     /// with `sync_pending` WITHOUT the replica lock and then calls `note_synced`.
+    #[cfg(test)]
     pub fn take_pending_syncs(&mut self) -> Result<Vec<PendingSync>, ObjectError> {
-        let mut pending = Vec::with_capacity(self.dirty.len());
+        let mut pending = Vec::new();
+        self.take_pending_syncs_into(&mut pending)?;
+        Ok(pending)
+    }
+
+    pub(super) fn take_pending_syncs_into(&mut self, pending: &mut Vec<PendingSync>) -> Result<(), ObjectError> {
+        pending.reserve(self.dirty.len());
         for key in self.dirty.drain(..) {
             if let Some(chunk) = self.chunks.get(&key).filter(|chunk| chunk.needs_sync()) {
                 let (file, length) = chunk.sync_handle().map_err(|error| {
@@ -403,7 +410,7 @@ impl LogChunkStore {
                 });
             }
         }
-        Ok(pending)
+        Ok(())
     }
 
     pub fn note_synced(&mut self, done: &[PendingSync]) {
