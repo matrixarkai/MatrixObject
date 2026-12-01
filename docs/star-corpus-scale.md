@@ -362,6 +362,13 @@ and 4,712 bytes for create and 23 requests and 5,595 bytes for replace.
 The 128-object totals were 13 requests and 3,304 bytes for create and 21
 requests and 4,187 bytes for replace.
 
+The native outcome check now prepares the catalog entry against a borrowed
+catalog. Apply installs the entry only after the stage and lease checks
+succeed. Speculative metadata batches roll back the affected entry and
+its catalog revision using the same entry-level undo as log publication.
+This removes the catalog root clones from these two paths. A concurrent
+checkpoint can still hold a shared root.
+
 ```sh
 cargo test --locked --release --all-features --lib \
   measure_native_publication_apply_allocations -- --ignored --nocapture

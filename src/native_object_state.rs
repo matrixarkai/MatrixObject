@@ -3,7 +3,7 @@
 //! Durable ownership of unpublished native chunks and protection of captured generations.
 //! Storage durability and metadata lease admission are checked by the command layer before
 //! these deterministic transitions are committed. No operation here performs storage IO.
-use crate::chunk_catalog::ChunkCatalog;
+use crate::chunk_catalog::{ChunkCatalog, PreparedChunkPublication};
 use crate::chunk_manifest::{
     ChunkExtent, ChunkManifest, CHUNK_FLAG_SEALED, CHUNK_FLAG_TAIL,
     CHUNK_KIND_LOG, MAX_CHUNK_EXTENTS,
@@ -910,6 +910,25 @@ impl NativeObjectState {
         after: ChunkManifest,
         catalog: &mut ChunkCatalog,
     ) -> Result<(), ObjectError> {
+        if let Some(publication) = self.prepare_publish(
+            id, expected_revision, holder, now, position, after, catalog, None,
+        )? {
+            catalog.install_publication(publication);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn prepare_publish(
+        &mut self,
+        id: u64,
+        expected_revision: u64,
+        holder: &str,
+        now: u64,
+        position: u64,
+        after: ChunkManifest,
+        catalog: &ChunkCatalog,
+        admission: Option<usize>,
+    ) -> Result<Option<PreparedChunkPublication>, ObjectError> {
         let stage = self.live_stage(id, expected_revision, holder, now)?;
         stage.check_publication(&after)?;
         let object = stage.start.header()?.object_id();
@@ -917,13 +936,13 @@ impl NativeObjectState {
         let cost = stage.cost();
         let revision = self.next_revision(position)?;
         let size = self.budget(cost, 0)?;
-        catalog.apply_publication(&object, before.as_deref(), after)?;
+        let publication = catalog.prepare_publication(&object, before.as_deref(), after, admission)?;
         self.stages.remove(&id);
         self.owners.remove(&object);
         self.last_position = position;
         self.revision = revision;
         self.body_bytes = size;
-        Ok(())
+        Ok(publication)
     }
     pub fn open_pin(
         &mut self,

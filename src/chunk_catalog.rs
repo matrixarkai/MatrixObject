@@ -131,6 +131,13 @@ pub struct ChunkCatalog {
     image_limit: Option<usize>,
 }
 
+pub(crate) struct PreparedChunkPublication {
+    id: ObjectId,
+    manifest: ChunkManifest,
+    replaced: usize,
+    encoded: usize,
+}
+
 /// Two catalogs are equal when they hold the same manifests. The revision is bookkeeping (a decoded
 /// image restarts it at the number of objects) and the image bound is a test switch, so neither is
 /// part of what a snapshot says.
@@ -234,17 +241,28 @@ impl ChunkCatalog {
         self.apply_manifest(after.object_id(), outcome.before.as_ref(), Cow::Borrowed(after))
     }
 
-    pub(crate) fn apply_publication(
-        &mut self,
+    pub(crate) fn prepare_publication(
+        &self,
         id: &ObjectId,
         before: Option<&ChunkManifest>,
         after: ChunkManifest,
-    ) -> Result<bool, ObjectError> {
+        admission: Option<usize>,
+    ) -> Result<Option<PreparedChunkPublication>, ObjectError> {
         ChunkOutcome::validate_transition(before, &after)?;
         if id.bucket.as_str() != after.bucket || id.key.as_str() != after.key {
             return Err(invalid("chunk publication does not match the catalog key"));
         }
-        self.apply_manifest(id.clone(), before, Cow::Owned(after))
+        Ok(self.check_manifest(id, before, &after, admission)?.map(|(replaced, encoded)| {
+            PreparedChunkPublication { id: id.clone(), manifest: after, replaced, encoded }
+        }))
+    }
+
+    pub(crate) fn install_publication(&mut self, publication: PreparedChunkPublication) {
+        let PreparedChunkPublication { id, manifest, replaced, encoded } = publication;
+        self.body_bytes = self.body_bytes - replaced + encoded;
+        self.framed_bytes = self.framed_bytes - entry_size(replaced) + entry_size(encoded);
+        self.objects.insert(id, Arc::new(manifest));
+        self.revision += 1;
     }
 
     fn apply_manifest(
@@ -256,10 +274,9 @@ impl ChunkCatalog {
         let Some((replaced, encoded)) = self.check_manifest(&id, before, &after, None)? else {
             return Ok(false);
         };
-        self.body_bytes = self.body_bytes - replaced + encoded;
-        self.framed_bytes = self.framed_bytes - entry_size(replaced) + entry_size(encoded);
-        self.objects.insert(id, Arc::new(after.into_owned()));
-        self.revision += 1;
+        self.install_publication(PreparedChunkPublication {
+            id, manifest: after.into_owned(), replaced, encoded,
+        });
         Ok(true)
     }
 

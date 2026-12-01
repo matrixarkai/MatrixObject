@@ -1470,6 +1470,15 @@ fn prepare_batch(
     let mut chunk_keys = BTreeSet::new();
     for request in queued.iter() {
         match &request.request {
+            MetaRequest::NativeObject(command) => {
+                if let Some(crate::native_object_outcome::native_operation::Operation::Publish(command)) =
+                    &command.operation
+                {
+                    if let Some(manifest) = &command.manifest {
+                        chunk_keys.insert(manifest.object_id());
+                    }
+                }
+            }
             MetaRequest::LogChunk(command) if !command.is_read() => {
                 log_chunk_records(service, command, &mut nodes, &mut objects, &mut lease_keys);
                 if command.version == 2 {
@@ -1535,7 +1544,7 @@ fn prepare_batch(
         .filter(|id| service.nodes.contains_key(id))
         .collect();
     let native = queued.iter().any(|r| matches!(&r.request, MetaRequest::NativeObject(c) if !c.is_read())).then(|| (
-        service.native_objects.clone(), service.chunk_catalog.clone(), service.writer_leases.clone(),
+        service.native_objects.clone(), service.writer_leases.clone(),
     ));
     let mut draft = PlacementDraft::with_records(service, nodes, objects.into_iter().collect());
     draft.native = native;
@@ -1886,7 +1895,7 @@ fn log_chunk_records(
 /// Undo state for the closed set of placement mutations admitted by `prepare`.
 /// Never use this for membership, health reports, or other metadata operations.
 struct PlacementDraft<'a> {
-    native: Option<(crate::native_object_state::NativeObjectState, crate::chunk_catalog::ChunkCatalog, crate::log_chunk_outcome::WriterLeaseTable)>,
+    native: Option<(crate::native_object_state::NativeObjectState, crate::log_chunk_outcome::WriterLeaseTable)>,
     chunks: Vec<(crate::ObjectId, Option<std::sync::Arc<crate::chunk_manifest::ChunkManifest>>)>,
     chunk_revision: u64,
     service: &'a mut MatrixMetaService,
@@ -1996,9 +2005,8 @@ impl Drop for PlacementDraft<'_> {
         for (id, entry) in self.chunks.drain(..) {
             self.service.chunk_catalog.restore_entry(&id, entry, self.chunk_revision);
         }
-        if let Some((state, catalog, leases)) = self.native.take() {
+        if let Some((state, leases)) = self.native.take() {
             self.service.native_objects = state;
-            self.service.chunk_catalog = catalog;
             self.service.writer_leases = leases;
         }
         self.service.placement_commit_index = self.index;
