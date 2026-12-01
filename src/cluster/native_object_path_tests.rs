@@ -588,7 +588,7 @@ fn measure_native_publication_at_interleaved_catalogs() {
         #[cfg(not(target_os = "linux"))]
         { (0u64, 0u64) }
     };
-    let publish = |client: &mut NativeObjectClient, index: usize| {
+    let publish = |client: &mut NativeObjectClient, index: usize, separate: bool| {
         let body = [71; BODY_BYTES];
         let key = format!("paired-object-{index:08}");
         let attempt = (index as u128 + 1).to_le_bytes();
@@ -601,7 +601,11 @@ fn measure_native_publication_at_interleaved_catalogs() {
         let owned = client.allocate(&mut stage, "native-group", body.len() as u64).unwrap();
         let writing = Instant::now();
         let allocate_alloc = alloc_snapshot();
-        client.write_sealed_chunk(&stage, &owned, &body, attempt).unwrap();
+        if separate {
+            client.write_chunk(&stage, &owned, &body, attempt).unwrap();
+        } else {
+            client.write_sealed_chunk(&stage, &owned, &body, attempt).unwrap();
+        }
         let written = Instant::now();
         let write_alloc = alloc_snapshot();
         let (published, [route, verify, commit]) = client.measure_publish(&stage).unwrap();
@@ -617,7 +621,7 @@ fn measure_native_publication_at_interleaved_catalogs() {
     let large = Cluster::new();
     let mut large_client = large.client();
     for index in 0..sizes[1] {
-        publish(&mut large_client, index);
+        publish(&mut large_client, index, false);
         if (index + 1) % 1024 == 0 {
             eprintln!("NATIVE_INTERLEAVED_PREFILL objects={}", index + 1);
         }
@@ -625,7 +629,7 @@ fn measure_native_publication_at_interleaved_catalogs() {
     let small = Cluster::new();
     let mut small_client = small.client();
     for index in 0..sizes[0] {
-        publish(&mut small_client, index);
+        publish(&mut small_client, index, false);
     }
     let clients = [&mut small_client, &mut large_client];
     let mut samples = [[[0; PAIRS]; PHASES.len()]; 3];
@@ -636,6 +640,7 @@ fn measure_native_publication_at_interleaved_catalogs() {
     let mut allocations = [(0, 0); 2];
     #[cfg(target_os = "linux")]
     let mut phase_allocations = [[(0, 0); 4]; 2];
+    let separate = std::env::var_os("MATRIXOBJECT_NATIVE_SEPARATE_PUBLICATION").is_some();
     for pair in 0..PAIRS {
         for cohort in [pair % 2, 1 - pair % 2] {
             if trace_worker {
@@ -643,7 +648,8 @@ fn measure_native_publication_at_interleaved_catalogs() {
             }
             #[cfg(target_os = "linux")]
             allocation_measurement::start();
-            let (timings, _allocation_boundaries) = publish(clients[cohort], sizes[cohort] + pair);
+            let (timings, _allocation_boundaries) =
+                publish(clients[cohort], sizes[cohort] + pair, separate);
             if trace_worker {
                 wall_spans[cohort][pair].1 = crate::cluster::consensus_checkpoint::checkpoint_clock_ns();
             }
