@@ -58,6 +58,9 @@ With existing ownership history recovered before a publication-enabled replica
 begins serving, initial probes at 131,072 chunks took 0.30–0.67 ms. The same
 replicas took 113–177 ms to bind, including recovery. This moves the replay
 cost to startup. Replay still scales with registry size.
+Read-only replicas with existing native ownership also attempt recovery at
+startup. A failed native recovery on a read-only replica leaves unrelated
+page service available. Maintenance mode retains lazy recovery.
 
 ```sh
 cargo test --locked --release --all-features --lib \

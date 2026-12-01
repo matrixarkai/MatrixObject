@@ -205,8 +205,13 @@ impl LogChunkStore {
     pub(crate) fn set_publication_payload_limit(&mut self, limit: usize) { self.publication_payload_limit = limit; }
 
     pub(super) fn recover_native_authority_for_serving(&mut self) -> std::io::Result<()> {
-        if self.publication_writes && self.native_authority_present {
-            self.native_authority().map_err(std::io::Error::other)?;
+        if self.native_authority_present {
+            let recovery = self.native_authority().map(|_| ()).map_err(std::io::Error::other);
+            // A read-only node can still serve unrelated page requests if its
+            // native registry is damaged. Native operations will fail closed.
+            if self.publication_writes {
+                recovery?;
+            }
         }
         Ok(())
     }

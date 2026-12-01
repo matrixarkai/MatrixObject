@@ -397,6 +397,30 @@ fn opted_in_replica_runs_init_append_fence_seal_and_bound_reads() {
     );
 }
 #[test]
+fn read_only_restart_keeps_native_reads_available_without_enabling_writes() {
+    let d = Dir::new();
+    let path = d.0.join("node");
+    let mut node = Node::new(path.clone(), ReplicaNodeOptions {
+        publication_writes: true,
+        ..Default::default()
+    });
+    let root = node.call(LogOpRequest::storage_probe()).unwrap().storage_incarnation().unwrap();
+    node.call(init().for_storage(root, INIT)).unwrap();
+    let append = LogOpRequest::append_published(3, 11, 7, 1, 0, b"data".to_vec(), [4; 16], 4, INIT)
+        .for_storage(root, INIT);
+    node.call(append.clone()).unwrap();
+    node.halt();
+
+    let node = Node::new(path, ReplicaNodeOptions::default());
+    let probe = node.call(LogOpRequest::storage_probe()).unwrap();
+    assert_eq!(probe.storage_incarnation(), Some(root));
+    assert!(!probe.has_storage_write_protocol(root));
+    assert_eq!(node.call(LogOpRequest::read_initialized_publication(3, 11, 7, 0, 4, INIT)
+        .for_storage(root, INIT)).unwrap().data, b"data");
+    assert!(node.call(append).is_err());
+}
+
+#[test]
 fn maintenance_mode_never_advertises_writable_publication() {
     let d = Dir::new();
     let n = Node::new(
