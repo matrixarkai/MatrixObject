@@ -363,7 +363,7 @@ dependencies = [
 [[package]]
 name = "matrixraft"
 version = "0.1.0"
-source = "git+https://github.com/matrixarkai/matrixraft.git?rev=6ecf5a256d38e8062f812d5d8918e9c8200abbba#6ecf5a256d38e8062f812d5d8918e9c8200abbba"
+source = "git+https://github.com/matrixarkai/matrixraft.git?rev=a2ce976c09aba7dfc1a5afcfc34305ab14a2dfa8#a2ce976c09aba7dfc1a5afcfc34305ab14a2dfa8"
 dependencies = [
  "fs2",
  "prost",
