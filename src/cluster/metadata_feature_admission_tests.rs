@@ -11,6 +11,10 @@ fn state() -> MembershipState {
         learners: vec![5],
         next_learners: vec![3],
         auto_leave: false,
+        automatic_learners: vec![],
+        witnesses: vec![],
+        witness_voting: false,
+        nonvoting_witnesses: vec![],
     }
 }
 fn service() -> MatrixMetaService {
