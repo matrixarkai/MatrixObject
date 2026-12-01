@@ -545,6 +545,25 @@ amplification was 27.92× and 27.96×, respectively. Small-cohort latency
 also changed substantially between runs despite having no cache eviction,
 so the absolute latency differences include run-to-run variation.
 
+The merged build at `e44dfa2e` and the pre-update baseline at `e6c21e7a`
+each completed the same fixture on one WSL ext4 runner. The merged build
+ran first. Each cohort measured 256 publications of 4 KiB after prefill.
+
+| Revision | Starting objects | p50 (ms) | p95 (ms) | p99 (ms) | Max (ms) | Client calls / bytes per object | Total write amplification |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline | 128 | 80.27 | 159.00 | 481.81 | 684.85 | 231 / 16,230 | 28.207× |
+| Baseline | 8,192 | 81.80 | 148.13 | 376.09 | 1,403.56 | 231 / 16,266 | 28.230× |
+| Merged | 128 | 36.76 | 48.54 | 56.80 | 63.95 | 226 / 15,644 | 27.926× |
+| Merged | 8,192 | 36.94 | 46.43 | 50.05 | 54.29 | 226 / 15,680 | 27.949× |
+
+The merged build used five fewer client allocation calls and 586 fewer
+requested bytes per publication at both sizes. Replica write bytes matched
+between revisions within each cohort, and metadata voters wrote 288 KiB
+less per cohort. The longest baseline publication spent 999.49 ms in the
+replica write phase, and both baseline cohorts saw slower writes. This
+variation limits how much of the between-run latency difference can be
+attributed to the code changes.
+
 At 4,096 objects, the write phase had a p95/p99 of 34.19/81.08 ms with one
 flush and 37.05/42.18 ms with separate requests. The combined creation RPC
 itself reached 80.53 ms at p99, while route and connection setup and capability
