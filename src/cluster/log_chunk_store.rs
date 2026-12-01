@@ -404,6 +404,13 @@ impl LogChunkStore {
 
     pub(super) fn take_pending_syncs_into(&mut self, pending: &mut Vec<PendingSync>) -> Result<(), ObjectError> {
         pending.reserve(self.dirty.len());
+        self.drain_pending_syncs(|sync| pending.push(sync))
+    }
+
+    pub(super) fn drain_pending_syncs(
+        &mut self,
+        mut take: impl FnMut(PendingSync),
+    ) -> Result<(), ObjectError> {
         for key in self.dirty.drain(..) {
             if let Some(chunk) = self.chunks.get(&key).filter(|chunk| chunk.needs_sync()) {
                 let (file, length) = chunk.sync_handle().map_err(|error| {
@@ -412,7 +419,7 @@ impl LogChunkStore {
                 let ownership = self.directory_lock.as_ref().ok_or_else(|| {
                     ObjectError::Corruption("dirty log chunk has no directory owner".into())
                 })?;
-                pending.push(PendingSync {
+                take(PendingSync {
                     key,
                     file,
                     length,

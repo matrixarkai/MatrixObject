@@ -175,10 +175,23 @@ impl Committer {
                             .map(|journal| journal.logical_length());
                         let result = apply_queued(&mut guard, request, self.max_payload_bytes);
                         finish_mutations(&mut guard, before, finish_deferred_journal)?;
+                        let mut first = None;
                         let mut pending = Vec::new();
-                        take_log_syncs(&mut guard, &mut pending)?;
+                        if let Some(store) = guard.log_chunks.as_mut() {
+                            store.drain_pending_syncs(|sync| {
+                                if let Some(first) = first.take() {
+                                    pending.push(first);
+                                }
+                                if pending.is_empty() {
+                                    first = Some(sync);
+                                } else {
+                                    pending.push(sync);
+                                }
+                            })?;
+                        }
                         drop(guard);
-                        finish_log_syncs(&self.replica, &pending)?;
+                        let handles = if pending.is_empty() { first.as_slice() } else { &pending };
+                        finish_log_syncs(&self.replica, handles)?;
                         return result;
                     }
                 }
