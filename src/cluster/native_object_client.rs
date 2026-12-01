@@ -275,10 +275,11 @@ impl NativeObjectClient {
             return Err(invalid("allocation exceeds configured native chunk capacity").into());
         }
         let group = self.group(group_id)?;
+        let [first, second, third]: [String; 3] = group.api_endpoints.try_into().unwrap();
         let mut clients = [
-            RemoteReplicaClient::connect_for_native_control(&group.api_endpoints[0], &self.replica)?,
-            RemoteReplicaClient::connect_for_native_control(&group.api_endpoints[1], &self.replica)?,
-            RemoteReplicaClient::connect_for_native_control(&group.api_endpoints[2], &self.replica)?,
+            RemoteReplicaClient::connect_for_native_control(first, &self.replica)?,
+            RemoteReplicaClient::connect_for_native_control(second, &self.replica)?,
+            RemoteReplicaClient::connect_for_native_control(third, &self.replica)?,
         ];
         let request = LogOpRequest::storage_probe();
         let mut replies = std::array::from_fn(|_| None);
@@ -293,7 +294,7 @@ impl NativeObjectClient {
             collect_member_replies(&mut pending, &mut replies);
         }
         let mut replicas = Vec::with_capacity(3);
-        for (i, (client, result)) in clients.into_iter().zip(replies).enumerate() {
+        for ((client, result), member_id) in clients.into_iter().zip(replies).zip(group.member_ids) {
             let probe = member_log_reply(result.unwrap(), &client)?;
             let root = probe
                 .storage_incarnation()
@@ -302,7 +303,7 @@ impl NativeObjectClient {
                 return Err(invalid("storage publication writes are unavailable").into());
             }
             replicas.push(InitializedReplica {
-                member_id: group.member_ids[i].clone(),
+                member_id,
                 storage_incarnation: root.to_vec(),
                 ..Default::default()
             });
@@ -666,7 +667,7 @@ impl NativeObjectClient {
         let group = self.group(&extent.group)?;
         #[cfg(test)]
         let verifying = routing.map(|_| Instant::now());
-        let connect_member = |i: usize| -> Result<_, NativeObjectError> {
+        let connect_member = |i: usize, endpoint: String| -> Result<_, NativeObjectError> {
             let root = binding.replicas[i]
                 .storage_incarnation
                 .as_slice()
@@ -678,11 +679,16 @@ impl NativeObjectClient {
                 .try_into()
                 .unwrap();
             let client = RemoteReplicaClient::connect_for_native_control(
-                &group.api_endpoints[i], &self.replica,
+                endpoint, &self.replica,
             )?;
             Ok((client, root, init, None))
         };
-        let mut members = [connect_member(0)?, connect_member(1)?, connect_member(2)?];
+        let [first, second, third]: [String; 3] = group.api_endpoints.try_into().unwrap();
+        let mut members = [
+            connect_member(0, first)?,
+            connect_member(1, second)?,
+            connect_member(2, third)?,
+        ];
         let mut probes = std::array::from_fn(|_| None);
         {
             let mut pending = std::array::from_fn(|_| None);
