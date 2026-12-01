@@ -476,6 +476,14 @@ application outcome handling as phase 9. A matching span identifies where
 the worker spent time. File sync and scheduler delays can both appear
 in the Raft Ready phase.
 
+The traced run reproduced the large-corpus stall at pair 172. The
+publication took 557.17 ms, including 498.89 ms in the metadata commit
+RPC. The three voters recorded 452, 469, and 496 ms in Raft Ready
+handling during that request. Their process file-read counters stayed
+at 17 calls and 12,055 bytes throughout sampling, so this occurrence
+had no observed cold WAL scan. These spans leave WAL writes and syncs,
+resident log eviction, and scheduling delay within Ready handling.
+
 At 4,096 objects, the write phase had a p95/p99 of 34.19/81.08 ms with one
 flush and 37.05/42.18 ms with separate requests. The combined creation RPC
 itself reached 80.53 ms at p99, while route and connection setup and capability
