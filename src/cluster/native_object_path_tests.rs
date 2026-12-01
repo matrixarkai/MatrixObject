@@ -15,7 +15,7 @@ const HELPER: &str = "cluster::meta_server::native_object_path_tests::native_obj
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(target_os = "linux")]
-mod allocation_measurement {
+pub(crate) mod allocation_measurement {
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
 
@@ -58,11 +58,11 @@ mod allocation_measurement {
         }
     }
 
-    pub(super) fn start() {
+    pub(crate) fn start() {
         COUNTS.set(Some((0, 0)));
     }
 
-    pub(super) fn finish() -> (u64, u64) {
+    pub(crate) fn finish() -> (u64, u64) {
         COUNTS.take().unwrap()
     }
 }

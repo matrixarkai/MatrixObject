@@ -338,6 +338,28 @@ apply. Replay, generation, and image-size checks use the same catalog rules
 as other publication paths. The client allocation counts above do not
 measure these metadata-server savings.
 
+A Linux allocation benchmark measured native state apply with shared draft
+roots, one 4 KiB sealed extent, and physical replica bindings. The same
+harness ran on `3a91ad63` before the manifest-copy changes and on
+`825d9d2e` after them. Each row was identical across 128 repetitions.
+
+| Existing objects | Operation | Allocation requests before / after | Requested bytes before / after |
+| ---: | --- | ---: | ---: |
+| 128 | Create | 55 / 23 | 4,472 / 3,436 |
+| 128 | Replace | 82 / 31 | 6,205 / 4,319 |
+| 8,192 | Create | 57 / 25 | 5,880 / 4,844 |
+| 8,192 | Replace | 84 / 33 | 7,613 / 5,727 |
+
+The larger catalog adds two allocations and 1,408 requested bytes under
+the same shared-root setup in both revisions. The measured scope starts
+with an owned manifest and ends when native state apply returns. It
+excludes RPC encoding, consensus durability, and reply handling.
+
+```sh
+cargo test --locked --release --all-features --lib \
+  measure_native_publication_apply_allocations -- --ignored --nocapture
+```
+
 ```sh
 MATRIXOBJECT_NATIVE_PROCESS_CHECKPOINT_BYTES=67108864 cargo test --locked --release \
   --all-features --lib measure_native_publication_at_interleaved_catalogs \

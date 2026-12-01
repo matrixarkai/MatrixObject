@@ -112,6 +112,63 @@ pub(crate) fn publication(s: &NativeStageStart, owned: &[NativeOwnedChunk]) -> C
 fn assert_same(state: &NativeObjectState, before: &[u8]) {
     assert_eq!(state.to_bytes().unwrap(), before);
 }
+
+#[cfg(all(target_os = "linux", feature = "metadata-consensus"))]
+#[test]
+#[ignore = "allocation measurement for metadata publication apply"]
+fn measure_native_publication_apply_allocations() {
+    use crate::cluster::meta_server::native_object_path_tests::allocation_measurement;
+
+    let physical = || {
+        let mut manifest = old_manifest();
+        manifest.format_version = CHUNK_MANIFEST_PHYSICAL_FORMAT;
+        for (index, replica) in manifest.initialized_log.as_mut().unwrap().chunks[0].replicas.iter_mut().enumerate() {
+            replica.storage_incarnation = vec![40 + index as u8; 16];
+        }
+        manifest
+    };
+    for corpus in [128, 8192] {
+        for replace in [false, true] {
+            let mut catalog = ChunkCatalog::default();
+            for index in 0..corpus {
+                let mut manifest = physical();
+                manifest.key = format!("prefill-{index:08}");
+                catalog.apply(&ChunkOutcome::decide(None, manifest).unwrap()).unwrap();
+            }
+            let prior = replace.then(physical);
+            if let Some(prior) = &prior {
+                catalog.apply(&ChunkOutcome::decide(None, prior.clone()).unwrap()).unwrap();
+            }
+            let mut stage = start(10, prior.as_ref(), 4096);
+            stage.header.as_mut().unwrap().format_version = CHUNK_MANIFEST_PHYSICAL_FORMAT;
+            let owned = chunk(&stage, 11, 0, 4096, 0);
+            let mut after = publication(&stage, std::slice::from_ref(&owned));
+            after.extents[0].flags = CHUNK_FLAG_SEALED;
+            let mut state = NativeObjectState::default();
+            state.begin(stage, &catalog, 1000).unwrap();
+            state.extend(10, 10, "writer", 1001, owned).unwrap();
+            let (mut min_calls, mut max_calls) = (u64::MAX, 0);
+            let (mut min_bytes, mut max_bytes) = (u64::MAX, 0);
+            for _ in 0..128 {
+                // Keep the original shallow roots alive as on the leader draft path.
+                let mut draft = state.clone();
+                let mut draft_catalog = catalog.clone();
+                let proposed = after.clone();
+                allocation_measurement::start();
+                let result = draft.publish(10, 11, "writer", 1002, 12, proposed, &mut draft_catalog);
+                let (calls, bytes) = allocation_measurement::finish();
+                result.unwrap();
+                assert_eq!(draft_catalog.get(&after.object_id()).unwrap().as_ref(), &after);
+                min_calls = min_calls.min(calls);
+                max_calls = max_calls.max(calls);
+                min_bytes = min_bytes.min(bytes);
+                max_bytes = max_bytes.max(bytes);
+            }
+            eprintln!("NATIVE_METADATA_ALLOCATIONS corpus={corpus} replace={replace} samples=128 calls={min_calls}..{max_calls} bytes={min_bytes}..{max_bytes}");
+        }
+    }
+}
+
 #[test]
 fn staged_chunks_remain_unpublished_and_recover_before_atomic_publication() {
     let mut c = ChunkCatalog::default();
