@@ -447,6 +447,10 @@ decoded three-member route, dropped from 40 allocation requests and 4,645
 requested bytes to 6 requests and 72 bytes. The comparison ran the prior
 catalog normalization and the borrowed validation on the same fixture
 for 128 iterations each. It excludes protobuf decoding and network I/O.
+Comparing the canonical socket display directly against the input removed
+the remaining six requests. The same harness measured zero allocation
+requests for borrowed validation and 34 requests for catalog normalization
+using the shared endpoint check.
 
 At 4,096 objects, the write phase had a p95/p99 of 34.19/81.08 ms with one
 flush and 37.05/42.18 ms with separate requests. The combined creation RPC

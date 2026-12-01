@@ -382,13 +382,14 @@ mod tests {
     #[test]
     fn borrowed_star_validation_preserves_catalog_rejections() {
         let route = star_route();
-        let cases: [fn(&mut ChunkGroupConfig); 8] = [
+        let cases: [fn(&mut ChunkGroupConfig); 9] = [
             |group| group.failure_domain.clear(),
             |group| group.api_endpoints.pop().map(drop).unwrap(),
             |group| group.member_ids[1] = group.member_ids[0].clone(),
             |group| group.member_ids[0] = group.placement_id.clone(),
             |group| group.api_endpoints[1] = group.api_endpoints[0].clone(),
             |group| group.api_endpoints[0] = "[::ffff:127.0.0.1]:9000".into(),
+            |group| group.api_endpoints[0] = "[2001:0db8::1]:9000".into(),
             |group| group.api_endpoints[0] = "0.0.0.0:9000".into(),
             |group| group.identity.as_mut().unwrap().node_id = 2,
         ];
@@ -399,6 +400,9 @@ mod tests {
             assert!(!group.clone().normalized_inventory().is_ok_and(|normalized| normalized == *group));
             assert!(ChunkGroupRoute::from_payload(&malformed.encode_to_vec()).is_err());
         }
+        let mut ipv6 = route;
+        ipv6.group.as_mut().unwrap().api_endpoints[0] = "[2001:db8::1]:9000".into();
+        assert!(ChunkGroupRoute::from_payload(&ipv6.encode_to_vec()).is_ok());
     }
 
     #[cfg(all(target_os = "linux", feature = "metadata-consensus"))]

@@ -69,14 +69,26 @@ fn name_ok(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 fn canonical_api_endpoint(endpoint: &str) -> Result<std::net::SocketAddr, ObjectError> {
+    use std::fmt::{self, Write};
+
+    struct MatchAddress<'a>(&'a str);
+    impl Write for MatchAddress<'_> {
+        fn write_str(&mut self, fragment: &str) -> fmt::Result {
+            self.0 = self.0.strip_prefix(fragment).ok_or(fmt::Error)?;
+            Ok(())
+        }
+    }
+
     let addr = endpoint
         .parse::<std::net::SocketAddr>()
         .map_err(|_| invalid("chunk API endpoint must be an IP socket"))?;
+    let mut canonical = MatchAddress(endpoint);
     if addr.port() == 0
         || addr.ip().is_unspecified()
         || addr.ip().is_multicast()
-        || addr.to_string() != endpoint
         || matches!(addr.ip(), std::net::IpAddr::V6(ip) if ip.to_ipv4_mapped().is_some())
+        || write!(canonical, "{addr}").is_err()
+        || !canonical.0.is_empty()
     {
         return Err(invalid("invalid or duplicate chunk API endpoint"));
     }
