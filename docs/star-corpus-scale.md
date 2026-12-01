@@ -579,6 +579,21 @@ the two corpus sizes in each run. The allocation savings repeated exactly.
 Write amplification stayed within 0.03× across corpus sizes on the merged
 build, and the difference versus baseline varied across runs.
 
+A release-mode run with phase allocation counters extended the large
+cohort to 16,384 starting objects. It used WSL ext4, a 64 MiB metadata
+checkpoint threshold, and 256 publications per cohort.
+
+| Starting objects | Publication p50 (ms) | p95 (ms) | p99 (ms) | Max (ms) | Allocation calls per publication | Total write amplification |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 39.14 | 84.19 | 96.31 | 121.45 | 226 | 27.930× |
+| 16,384 | 38.83 | 83.72 | 95.91 | 150.48 | 226 | 27.965× |
+
+Both cohorts recorded 21 allocation calls for begin, 82 for allocation,
+34 for replica write, and 89 for final publication. The slowest
+large-cohort sample spent 125.63 ms of its 150.48 ms in the replica
+write phase. An earlier attempt hit a replica response deadline during
+prefill and produced no samples.
+
 At 4,096 objects, the write phase had a p95/p99 of 34.19/81.08 ms with one
 flush and 37.05/42.18 ms with separate requests. The combined creation RPC
 itself reached 80.53 ms at p99, while route and connection setup and capability
