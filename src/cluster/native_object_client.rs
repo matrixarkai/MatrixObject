@@ -1728,7 +1728,27 @@ mod shared_write_tests {
         let mut store = LogChunkStore::open(&fixture.root).unwrap();
         store.set_publication_writes(true);
         let storage = store.apply(&LogOpRequest::storage_probe()).unwrap().storage_incarnation().unwrap();
-        let mut first_chunk = 1;
+        let before = kernel_write_bytes();
+        for chunk in 1..=SAMPLES {
+            let init = (chunk as u128).to_le_bytes();
+            let mut request = LogOpRequest::append_published(
+                1, chunk, 1, 1, 0, vec![0x57; 4096], init, 4096, init,
+            )
+            .for_storage(storage, init);
+            request.flags = super::super::log_op::FLAG_CREATE_SEALED;
+            let request = LogOpRequest::from_payload_owned(
+                prost::Message::encode_to_vec(&request),
+            )
+            .unwrap();
+            let reply = store.apply_deferred(&request).unwrap();
+            assert!(reply.sealed);
+            assert_eq!(reply.durable_length, 4096);
+            assert!(store.take_pending_syncs().unwrap().is_empty());
+        }
+        let written = kernel_write_bytes() - before;
+        eprintln!("NATIVE_COMBINED_CREATE_IO samples={SAMPLES} payload=4096 written={written}");
+
+        let mut first_chunk = SAMPLES + 1;
         for (bytes, shared_flush) in [(4096, false), (16384, false), (65536, false), (4096, true)] {
             let mut writes = [0; 3];
             for chunk in first_chunk..first_chunk + SAMPLES {
