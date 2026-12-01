@@ -110,6 +110,8 @@ pub struct RemoteReplicaClient {
 
 // Owns an exclusive client borrow until its response is consumed or abandoned.
 // Abandoning an incomplete response closes the socket before it can be reused.
+const INLINE_LOG_REPLY_BYTES: usize = 256;
+
 pub(super) struct PendingReplicaReply<'a> {
     client: &'a mut RemoteReplicaClient,
     code: crate::cluster::wire::RequestCode,
@@ -120,7 +122,7 @@ pub(super) struct PendingReplicaReply<'a> {
     header: [u8; HEADER_BYTES],
     header_read: usize,
     payload: Option<(StatusCode, usize)>,
-    inline_payload: [u8; 256],
+    inline_payload: [u8; INLINE_LOG_REPLY_BYTES],
     large_payload: Vec<u8>,
     payload_read: usize,
 }
@@ -2154,7 +2156,7 @@ impl RemoteReplicaClient {
             header: [0; HEADER_BYTES],
             header_read: 0,
             payload: None,
-            inline_payload: [0; 256],
+            inline_payload: [0; INLINE_LOG_REPLY_BYTES],
             large_payload: Vec::new(),
             payload_read: 0,
         })
@@ -2197,15 +2199,25 @@ impl RemoteReplicaClient {
             )
         })?;
         let (status, payload_len) = self.reply_header(&header)?;
+        if code == crate::cluster::wire::RequestCode::LogOp && payload_len <= INLINE_LOG_REPLY_BYTES {
+            let mut buffer = [0; INLINE_LOG_REPLY_BYTES];
+            let payload = &mut buffer[..payload_len];
+            self.read_reply_payload(payload, deadline)?;
+            return self.decode_reply(code, status, payload);
+        }
         let mut payload = vec![0u8; payload_len];
-        read_before(&mut self.reader, &mut payload, deadline).map_err(|err| {
+        self.read_reply_payload(&mut payload, deadline)?;
+        self.decode_reply_owned(code, status, payload)
+    }
+
+    fn read_reply_payload(&mut self, payload: &mut [u8], deadline: Instant) -> Result<(), ObjectError> {
+        read_before(&mut self.reader, payload, deadline).map_err(|err| {
             transport_error(
                 &self.endpoint,
                 "reading a response payload",
                 &err.to_string(),
             )
-        })?;
-        self.decode_reply_owned(code, status, payload)
+        })
     }
 
     fn reply_header(
