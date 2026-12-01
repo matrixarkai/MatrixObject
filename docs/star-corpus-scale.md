@@ -484,6 +484,18 @@ at 17 calls and 12,055 bytes throughout sampling, so this occurrence
 had no observed cold WAL scan. These spans leave WAL writes and syncs,
 resident log eviction, and scheduling delay within Ready handling.
 
+Two diagnostic runs used a 512-object starting cohort and reduced the
+metadata resident log cache. With a 512 KiB cache, all three large-cohort
+voters opened the cold WAL reader after 527 chunk creates and before the
+next one. With a 640 KiB cache, the same transition occurred after 659
+creates. The maximum WAL sync durations within 50 ms of the first reader
+open were 4.16 ms and 5.94 ms. This locates the cache boundary without
+reproducing the long delay at the default 8 MiB cache size.
+
+The test-only variables `MATRIXOBJECT_NATIVE_TEST_LARGE_CORPUS` and
+`MATRIXOBJECT_NATIVE_TEST_LOG_CACHE_BYTES` reproduce these reduced
+boundary experiments.
+
 At 4,096 objects, the write phase had a p95/p99 of 34.19/81.08 ms with one
 flush and 37.05/42.18 ms with separate requests. The combined creation RPC
 itself reached 80.53 ms at p99, while route and connection setup and capability

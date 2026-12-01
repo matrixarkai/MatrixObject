@@ -549,7 +549,10 @@ fn measure_native_publication_at_growing_catalogs() {
 #[test]
 #[ignore = "release-mode publication benchmark with two independent six-process clusters"]
 fn measure_native_publication_at_interleaved_catalogs() {
-    const SIZES: [usize; 2] = [128, 8192];
+    let large_corpus = std::env::var("MATRIXOBJECT_NATIVE_TEST_LARGE_CORPUS")
+        .map(|value| value.parse().unwrap())
+        .unwrap_or(8192);
+    let sizes = [128, large_corpus];
     const PAIRS: usize = 256;
     const BODY_BYTES: usize = 4096;
     let trace_worker = std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_WORKER").is_some();
@@ -581,7 +584,7 @@ fn measure_native_publication_at_interleaved_catalogs() {
 
     let large = Cluster::new();
     let mut large_client = large.client();
-    for index in 0..SIZES[1] {
+    for index in 0..sizes[1] {
         publish(&mut large_client, index);
         if (index + 1) % 1024 == 0 {
             eprintln!("NATIVE_INTERLEAVED_PREFILL objects={}", index + 1);
@@ -589,7 +592,7 @@ fn measure_native_publication_at_interleaved_catalogs() {
     }
     let small = Cluster::new();
     let mut small_client = small.client();
-    for index in 0..SIZES[0] {
+    for index in 0..sizes[0] {
         publish(&mut small_client, index);
     }
     let clients = [&mut small_client, &mut large_client];
@@ -606,7 +609,7 @@ fn measure_native_publication_at_interleaved_catalogs() {
             }
             #[cfg(target_os = "linux")]
             allocation_measurement::start();
-            let timings = publish(clients[cohort], SIZES[cohort] + pair);
+            let timings = publish(clients[cohort], sizes[cohort] + pair);
             if trace_worker {
                 wall_spans[cohort][pair].1 = crate::cluster::consensus_checkpoint::checkpoint_clock_ns();
             }
@@ -630,9 +633,9 @@ fn measure_native_publication_at_interleaved_catalogs() {
         let (data_before, metadata_before) = writes_before[cohort];
         let (calls, bytes) = allocations[cohort];
         eprintln!("NATIVE_INTERLEAVED_COST corpus={} samples={PAIRS} allocation_calls={calls} allocation_bytes={bytes} data_write_bytes={} metadata_write_bytes={} logical_bytes={}",
-            SIZES[cohort], data - data_before, metadata - metadata_before, PAIRS * BODY_BYTES);
+            sizes[cohort], data - data_before, metadata - metadata_before, PAIRS * BODY_BYTES);
     }
-    for (cohort, (corpus, by_phase)) in SIZES.into_iter().zip(&samples[..2]).enumerate() {
+    for (cohort, (corpus, by_phase)) in sizes.into_iter().zip(&samples[..2]).enumerate() {
         let mut slowest: [usize; PAIRS] = std::array::from_fn(|index| index);
         slowest.sort_unstable_by_key(|&pair| std::cmp::Reverse(by_phase[0][pair]));
         for &pair in &slowest[..5] {
@@ -645,7 +648,8 @@ fn measure_native_publication_at_interleaved_catalogs() {
             }
         }
     }
-    for (cohort, by_phase) in ["128", "8192", "8192_minus_128"].into_iter().zip(samples) {
+    let labels = [sizes[0].to_string(), sizes[1].to_string(), format!("{}_minus_{}", sizes[1], sizes[0])];
+    for (cohort, by_phase) in labels.into_iter().zip(samples) {
         for (phase, mut times) in PHASES.into_iter().zip(by_phase) {
             times.sort_unstable();
             let percentile = |p: usize| times[(PAIRS * p).div_ceil(100) - 1];
@@ -654,7 +658,7 @@ fn measure_native_publication_at_interleaved_catalogs() {
         }
     }
     if trace_worker {
-        for (corpus, cluster) in SIZES.into_iter().zip([&small, &large]) {
+        for (corpus, cluster) in sizes.into_iter().zip([&small, &large]) {
             for node in &cluster.meta {
                 let log = std::fs::read_to_string(node.root.join("process.stderr")).unwrap();
                 for event in log.lines().filter(|line| line.starts_with("NATIVE_WORKER_STALL ")) {

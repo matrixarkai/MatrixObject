@@ -42,9 +42,14 @@ const PROPOSALS_PER_BATCH: usize = 8;
 fn metadata_peer_tuning(
     wal_zero_fill_bytes: Option<u64>,
 ) -> io::Result<matrixraft::peer_runtime::PeerTuning> {
+    let log_cache_bytes = PACKET_LIMIT as u64;
+    #[cfg(test)]
+    let log_cache_bytes = std::env::var("MATRIXOBJECT_NATIVE_TEST_LOG_CACHE_BYTES")
+        .map(|bytes| bytes.parse::<u64>().map_err(invalid))
+        .unwrap_or(Ok(log_cache_bytes))?;
     Ok(matrixraft::peer_runtime::PeerTuning {
         // Retain cold committed history in the journal independently of checkpoint cadence.
-        max_log_cache_bytes: Some(PACKET_LIMIT as u64),
+        max_log_cache_bytes: Some(log_cache_bytes),
         // Keep application batches at the proposal byte limit rather than the cache fallback.
         max_apply_bytes: Some((PACKET_LIMIT / 2) as u64),
         wal_zero_fill_bytes: super::validate_wal_zero_fill_bytes(wal_zero_fill_bytes).map_err(invalid)?,
