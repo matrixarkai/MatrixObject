@@ -547,6 +547,66 @@ fn measure_native_publication_at_growing_catalogs() {
 }
 
 #[test]
+#[ignore = "release-mode publication benchmark with two independent six-process clusters"]
+fn measure_native_publication_at_interleaved_catalogs() {
+    const SIZES: [usize; 2] = [128, 8192];
+    const PAIRS: usize = 256;
+    let publish = |client: &mut NativeObjectClient, index: usize| {
+        let body = [71; 4096];
+        let key = format!("paired-object-{index:08}");
+        let attempt = (index as u128 + 1).to_le_bytes();
+        let mut nonce = [0; 32];
+        nonce[..16].copy_from_slice(&attempt);
+        let start = Instant::now();
+        let mut stage = client.begin("bucket", &key, "writer", nonce, body.len() as u64, None, 120_000).unwrap();
+        let owned = client.allocate(&mut stage, "native-group", body.len() as u64).unwrap();
+        let writing = Instant::now();
+        client.write_sealed_chunk(&stage, &owned, &body, attempt).unwrap();
+        let write = writing.elapsed();
+        let published = client.publish(&stage, false).unwrap();
+        let total = start.elapsed();
+        assert_eq!(published.manifest.length, body.len() as u64);
+        assert_eq!(published.manifest.extents.len(), 1);
+        [total.as_nanos() as i128, write.as_nanos() as i128]
+    };
+
+    let large = Cluster::new();
+    let mut large_client = large.client();
+    for index in 0..SIZES[1] {
+        publish(&mut large_client, index);
+        if (index + 1) % 1024 == 0 {
+            eprintln!("NATIVE_INTERLEAVED_PREFILL objects={}", index + 1);
+        }
+    }
+    let small = Cluster::new();
+    let mut small_client = small.client();
+    for index in 0..SIZES[0] {
+        publish(&mut small_client, index);
+    }
+    let clients = [&mut small_client, &mut large_client];
+    let mut samples: [[[i128; PAIRS]; 2]; 3] = [[[0; PAIRS]; 2]; 3];
+    for pair in 0..PAIRS {
+        for cohort in [pair % 2, 1 - pair % 2] {
+            let timings = publish(clients[cohort], SIZES[cohort] + pair);
+            for (phase, elapsed) in timings.into_iter().enumerate() {
+                samples[cohort][phase][pair] = elapsed;
+            }
+        }
+        for phase in 0..2 {
+            samples[2][phase][pair] = samples[1][phase][pair] - samples[0][phase][pair];
+        }
+    }
+    for (cohort, by_phase) in ["128", "8192", "8192_minus_128"].into_iter().zip(samples) {
+        for (phase, mut times) in ["total", "write"].into_iter().zip(by_phase) {
+            times.sort_unstable();
+            let percentile = |p: usize| times[(PAIRS * p).div_ceil(100) - 1];
+            eprintln!("NATIVE_INTERLEAVED cohort={cohort} phase={phase} samples={PAIRS} p50_ns={} p95_ns={} p99_ns={} max_ns={}",
+                percentile(50), percentile(95), percentile(99), times[PAIRS - 1]);
+        }
+    }
+}
+
+#[test]
 fn native_object_stages_pins_and_data_only_appends_survive_six_process_restarts() {
     let mut cluster = Cluster::new();
     let mut client = cluster.client();

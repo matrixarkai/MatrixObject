@@ -291,6 +291,32 @@ sweep cannot distinguish a corpus effect from changing host conditions
 across windows. The paired comparison switches the entire publication
 path, so it does not isolate the latency effect of the vectored write.
 
+The interleaved benchmark prefills two independent six-process clusters
+with 128 and 8,192 objects. It alternates which cluster publishes first
+in each of 256 adjacent pairs. Both use the one-flush publication path.
+Paired deltas are large minus small for each adjacent pair and are sorted
+independently of the per-cluster latencies.
+
+| Starting objects | Publication p50/p95/p99 (ms) | Replica write p50/p95/p99 (ms) |
+| ---: | ---: | ---: |
+| 128 | 43.20 / 55.51 / 62.53 | 28.94 / 39.06 / 45.53 |
+| 8,192 | 43.44 / 56.77 / 77.50 | 29.66 / 39.46 / 46.99 |
+| Paired difference | +0.69 / +15.81 / +28.81 | -0.17 / +12.98 / +19.74 |
+
+Publication p95 was 2.3% higher at the large size and p99 was 24% higher.
+The longest large-corpus publication took 361.80 ms, while no large-corpus
+replica write exceeded 59.35 ms. At least 302.45 ms of that publication fell
+outside the replica write phase. The cohorts use independent processes,
+so this result controls for test order and reduces host drift across
+samples while leaving process-specific noise and checkpoint interference
+to be measured separately.
+
+```sh
+MATRIXOBJECT_NATIVE_PROCESS_CHECKPOINT_BYTES=67108864 cargo test --locked --release \
+  --all-features --lib measure_native_publication_at_interleaved_catalogs \
+  -- --ignored --nocapture
+```
+
 At 4,096 objects, the write phase had a p95/p99 of 34.19/81.08 ms with one
 flush and 37.05/42.18 ms with separate requests. The combined creation RPC
 itself reached 80.53 ms at p99, while route and connection setup and capability
