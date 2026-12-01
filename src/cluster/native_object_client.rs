@@ -376,7 +376,7 @@ impl NativeObjectClient {
         self.write_chunk_inner(stage, owned, data, attempt, true, #[cfg(test)] None)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "metadata-consensus"))]
     pub(crate) fn measure_sealed_chunk_write(
         &mut self,
         stage: &NativeStageHandle,
@@ -781,7 +781,7 @@ impl NativeObjectClient {
         self.publish_inner(stage, open_tail, #[cfg(test)] None)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "metadata-consensus"))]
     pub(crate) fn measure_publish(
         &mut self,
         stage: &NativeStageHandle,

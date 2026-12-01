@@ -62,6 +62,10 @@ pub(crate) mod allocation_measurement {
         COUNTS.set(Some((0, 0)));
     }
 
+    pub(super) fn snapshot() -> (u64, u64) {
+        COUNTS.get().unwrap_or_default()
+    }
+
     pub(crate) fn finish() -> (u64, u64) {
         COUNTS.take().unwrap()
     }
@@ -578,6 +582,12 @@ fn measure_native_publication_at_interleaved_catalogs() {
         "total", "begin", "allocate", "write", "publish",
         "publish_route", "publish_verify", "publish_commit",
     ];
+    let alloc_snapshot = || {
+        #[cfg(target_os = "linux")]
+        { allocation_measurement::snapshot() }
+        #[cfg(not(target_os = "linux"))]
+        { (0u64, 0u64) }
+    };
     let publish = |client: &mut NativeObjectClient, index: usize| {
         let body = [71; BODY_BYTES];
         let key = format!("paired-object-{index:08}");
@@ -587,17 +597,21 @@ fn measure_native_publication_at_interleaved_catalogs() {
         let start = Instant::now();
         let mut stage = client.begin("bucket", &key, "writer", nonce, body.len() as u64, None, 120_000).unwrap();
         let begun = Instant::now();
+        let begin_alloc = alloc_snapshot();
         let owned = client.allocate(&mut stage, "native-group", body.len() as u64).unwrap();
         let writing = Instant::now();
+        let allocate_alloc = alloc_snapshot();
         client.write_sealed_chunk(&stage, &owned, &body, attempt).unwrap();
         let written = Instant::now();
+        let write_alloc = alloc_snapshot();
         let (published, [route, verify, commit]) = client.measure_publish(&stage).unwrap();
         let finished = Instant::now();
         assert_eq!(published.manifest.length, body.len() as u64);
         assert_eq!(published.manifest.extents.len(), 1);
-        [finished - start, begun - start, writing - begun, written - writing,
+        let timings = [finished - start, begun - start, writing - begun, written - writing,
             finished - written, route, verify, commit]
-            .map(|duration| duration.as_nanos() as i128)
+            .map(|duration| duration.as_nanos() as i128);
+        (timings, [begin_alloc, allocate_alloc, write_alloc])
     };
 
     let large = Cluster::new();
@@ -620,6 +634,8 @@ fn measure_native_publication_at_interleaved_catalogs() {
     let writes_before = [&small, &large].map(cluster_write_bytes);
     #[cfg(target_os = "linux")]
     let mut allocations = [(0, 0); 2];
+    #[cfg(target_os = "linux")]
+    let mut phase_allocations = [[(0, 0); 4]; 2];
     for pair in 0..PAIRS {
         for cohort in [pair % 2, 1 - pair % 2] {
             if trace_worker {
@@ -627,15 +643,25 @@ fn measure_native_publication_at_interleaved_catalogs() {
             }
             #[cfg(target_os = "linux")]
             allocation_measurement::start();
-            let timings = publish(clients[cohort], sizes[cohort] + pair);
+            let (timings, _allocation_boundaries) = publish(clients[cohort], sizes[cohort] + pair);
             if trace_worker {
                 wall_spans[cohort][pair].1 = crate::cluster::consensus_checkpoint::checkpoint_clock_ns();
             }
             #[cfg(target_os = "linux")]
             {
-                let (calls, bytes) = allocation_measurement::finish();
+                let (calls, requested) = allocation_measurement::finish();
                 allocations[cohort].0 += calls;
-                allocations[cohort].1 += bytes;
+                allocations[cohort].1 += requested;
+                let [begin, allocate, write] = _allocation_boundaries;
+                let mut previous = (0, 0);
+                for (total, current) in phase_allocations[cohort]
+                    .iter_mut()
+                    .zip([begin, allocate, write, (calls, requested)])
+                {
+                    total.0 += current.0 - previous.0;
+                    total.1 += current.1 - previous.1;
+                    previous = current;
+                }
             }
             for (phase, elapsed) in timings.into_iter().enumerate() {
                 samples[cohort][phase][pair] = elapsed;
@@ -652,6 +678,9 @@ fn measure_native_publication_at_interleaved_catalogs() {
         let (calls, bytes) = allocations[cohort];
         eprintln!("NATIVE_INTERLEAVED_COST corpus={} samples={PAIRS} allocation_calls={calls} allocation_bytes={bytes} data_write_bytes={} metadata_write_bytes={} logical_bytes={}",
             sizes[cohort], data - data_before, metadata - metadata_before, PAIRS * BODY_BYTES);
+        for (phase, (calls, requested)) in PHASES[1..5].iter().zip(phase_allocations[cohort]) {
+            eprintln!("NATIVE_INTERLEAVED_ALLOC corpus={} phase={phase} samples={PAIRS} calls={calls} requested={requested}", sizes[cohort]);
+        }
     }
     for (cohort, (corpus, by_phase)) in sizes.into_iter().zip(&samples[..2]).enumerate() {
         let mut slowest: [usize; PAIRS] = std::array::from_fn(|index| index);
