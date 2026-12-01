@@ -224,6 +224,18 @@ impl ChunkAttributes {
 }
 
 impl ChunkManifest {
+    pub(crate) fn same_attributes(&self, other: &Self) -> bool {
+        self.content_type == other.content_type
+            && self.user_metadata == other.user_metadata
+            && self.tags == other.tags
+            && self.retention_mode == other.retention_mode
+            && self.retain_until_ms == other.retain_until_ms
+            && self.legal_hold == other.legal_hold
+            && self.modified_ms == other.modified_ms
+            && self.storage_class == other.storage_class
+            && self.restore_until_ms == other.restore_until_ms
+    }
+
     /// [`ChunkAttributes::locked_at`] for a live object; a tombstone is never locked.
     pub fn locked_at(&self, now_ms: u64, bypass_governance: bool) -> bool {
         !self.deleted && ChunkAttributes::of(self).locked_at(now_ms, bypass_governance)
