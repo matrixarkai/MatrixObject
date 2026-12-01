@@ -277,13 +277,12 @@ impl NativeObjectClient {
             RemoteReplicaClient::connect_for_native_control(&group.api_endpoints[1], &self.replica)?,
             RemoteReplicaClient::connect_for_native_control(&group.api_endpoints[2], &self.replica)?,
         ];
-        let request = super::message::ReplicaRequest::LogOp(LogOpRequest::storage_probe());
-        let frame = std::sync::Arc::new(super::message::encode_request(&request));
+        let request = LogOpRequest::storage_probe();
         let mut replies = std::array::from_fn(|_| None);
         {
             let mut pending = std::array::from_fn(|_| None);
             for (i, client) in clients.iter_mut().enumerate() {
-                match client.begin_encoded_before(request.code(), frame.clone(), None) {
+                match client.begin_log_control(&request) {
                     Ok(reply) => pending[i] = Some(reply),
                     Err(error) => replies[i] = Some(Err(error)),
                 }
@@ -511,7 +510,7 @@ impl NativeObjectClient {
         {
             let mut pending = std::array::from_fn(|_| None);
             for (i, (client, request)) in clients.iter_mut().zip(requests).enumerate() {
-                match begin_member_op(client.as_mut().unwrap(), request.unwrap()) {
+                match client.as_mut().unwrap().begin_log_control(&request.unwrap()) {
                     Ok(reply) => pending[i] = Some(reply),
                     Err(error) => initializations[i] = Some(Err(error)),
                 }
@@ -697,7 +696,7 @@ impl NativeObjectClient {
                     binding.chunk_generation,
                 )
                 .for_storage(*root, *init);
-                match begin_member_op(client, request) {
+                match client.begin_log_control(&request) {
                     Ok(reply) => pending[index] = Some(reply),
                     Err(error) => probes[index] = Some(Err(error)),
                 }
@@ -727,7 +726,7 @@ impl NativeObjectClient {
                         false,
                     )
                     .for_storage(*root, *init);
-                match begin_member_op(client, request) {
+                match client.begin_log_control(&request) {
                     Ok(reply) => pending[index] = Some(reply),
                     Err(error) => seals[index] = Some(Err(error)),
                 }
@@ -1513,15 +1512,12 @@ fn supports_combined_seal(
     probe: LogOpRequest,
     capacity: Option<(usize, &ReplicaClientOptions)>,
 ) -> bool {
-    use super::message::{encode_request, ReplicaReply, ReplicaRequest};
-
-    let request = ReplicaRequest::LogOp(probe);
-    let frame = std::sync::Arc::new(encode_request(&request));
+    use super::message::ReplicaReply;
     let mut results = std::array::from_fn(|_| None);
     {
         let mut pending = std::array::from_fn(|_| None);
         for (i, client) in clients.iter_mut().enumerate() {
-            match client.as_mut().unwrap().begin_encoded_before(request.code(), frame.clone(), None) {
+            match client.as_mut().unwrap().begin_log_control(&probe) {
                 Ok(reply) => pending[i] = Some(reply),
                 Err(error) => results[i] = Some(Err(error)),
             }
@@ -1538,15 +1534,6 @@ fn supports_combined_seal(
         }
     }
     supported
-}
-
-fn begin_member_op(
-    client: &mut RemoteReplicaClient,
-    request: LogOpRequest,
-) -> Result<super::client::PendingReplicaReply<'_>, ObjectError> {
-    let request = super::message::ReplicaRequest::LogOp(request);
-    let frame = std::sync::Arc::new(super::message::encode_request(&request));
-    client.begin_encoded_before(request.code(), frame, None)
 }
 
 fn member_log_reply(

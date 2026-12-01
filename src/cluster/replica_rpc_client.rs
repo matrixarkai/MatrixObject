@@ -2110,6 +2110,16 @@ impl RemoteReplicaClient {
             operation_deadline,
         )
     }
+    pub(super) fn begin_log_control(
+        &mut self,
+        request: &super::log_op::LogOpRequest,
+    ) -> Result<PendingReplicaReply<'_>, ObjectError> {
+        self.begin_request_frame(
+            crate::cluster::wire::RequestCode::LogOp,
+            super::shared_log_append_request::PendingRequestFrame::log_control(request)?,
+            None,
+        )
+    }
     fn begin_request_frame<'a>(
         &'a mut self,
         code: crate::cluster::wire::RequestCode,

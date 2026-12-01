@@ -168,12 +168,30 @@ impl<'a> SharedLogAppendRequest<'a> {
 pub(super) enum PendingRequestFrame<'a> {
     Contiguous(Arc<Vec<u8>>),
     Shared(SharedLogAppendRequest<'a>),
+    LogControl { frame: [u8; 256], length: usize },
 }
 impl PendingRequestFrame<'_> {
+    pub(super) fn log_control(request: &LogOpRequest) -> Result<Self, ObjectError> {
+        use super::wire::{HEADER_BYTES, PROTOCOL_STAMP, RequestCode};
+        let mut frame = [0; 256];
+        let payload_len = request.encoded_len();
+        if !request.data.is_empty() || payload_len > frame.len() - HEADER_BYTES {
+            return Err(ObjectError::InvalidArgument("log control frame exceeds inline capacity".into()));
+        }
+        let length = HEADER_BYTES + payload_len;
+        frame[0] = PROTOCOL_STAMP;
+        frame[1] = RequestCode::LogOp as u8;
+        frame[2..HEADER_BYTES].copy_from_slice(&(payload_len as u32).to_be_bytes());
+        request.encode(&mut &mut frame[HEADER_BYTES..length])
+            .map_err(|error| ObjectError::InvalidArgument(error.to_string()))?;
+        Ok(Self::LogControl { frame, length })
+    }
+
     pub(super) fn len(&self) -> usize {
         match self {
             Self::Contiguous(frame) => frame.len(),
             Self::Shared(frame) => frame.len(),
+            Self::LogControl { length, .. } => *length,
         }
     }
     pub(super) fn write_from(
@@ -187,12 +205,32 @@ impl PendingRequestFrame<'_> {
                 writer.write(&frame[position..frame.len().min(position + budget)])
             }
             Self::Shared(frame) => frame.write_from(writer, position, budget),
+            Self::LogControl { frame, length } => writer.write(&frame[position..(*length).min(position + budget)]),
         }
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_log_control_matches_the_existing_frame() {
+        use super::super::message::{encode_request, ReplicaRequest};
+        for request in [
+            LogOpRequest::create_sealed_storage_probe(),
+            LogOpRequest::initialize_publication(3, 11, 1, 7, [4; 16])
+                .for_storage([5; 16], [4; 16]),
+        ] {
+            let frame = PendingRequestFrame::log_control(&request).unwrap();
+            let expected = encode_request(&ReplicaRequest::LogOp(request));
+            let mut bytes = Vec::new();
+            while bytes.len() < frame.len() {
+                let position = bytes.len();
+                frame.write_from(&mut bytes, position, 3).unwrap();
+            }
+            assert_eq!(bytes, expected);
+        }
+    }
     fn flatten(frame: &SharedLogAppendRequest<'_>) -> Vec<u8> {
         [
             &frame.prefix[..frame.prefix_len],
