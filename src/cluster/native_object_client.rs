@@ -252,12 +252,14 @@ impl NativeObjectClient {
         })
     }
     fn group(&mut self, id: &str) -> Result<ChunkGroupConfig, NativeObjectError> {
+        // The route decoder already checked the inventory and fence. Star
+        // membership is fixed, so use its endpoints in their validated order.
         let route = self.meta.read_chunk_route(id)?;
-        let (endpoints, quorum) = route
-            .standalone_star_route()?
-            .ok_or_else(|| invalid("native object writes require a Star group"))?;
         let group = route.group.unwrap();
-        if quorum != 3 || endpoints.len() != 3 || group.member_ids.len() != 3 {
+        if !group.identity.as_ref().is_some_and(|identity| identity.is_standalone_star()) {
+            return Err(invalid("native object writes require a Star group").into());
+        }
+        if group.api_endpoints.len() != 3 || group.member_ids.len() != 3 {
             return Err(invalid("native object writes require three durable members").into());
         }
         Ok(group)
