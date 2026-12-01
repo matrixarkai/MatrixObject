@@ -106,8 +106,24 @@ struct Anchor {
     #[prost(bytes = "vec", tag = "5")]
     digest: Vec<u8>,
 }
-pub(super) struct NativeStorageAuthority {
+struct AnchorPaths {
     directory: PathBuf,
+    published: PathBuf,
+    pending: PathBuf,
+}
+
+impl AnchorPaths {
+    fn new(directory: PathBuf) -> Self {
+        Self {
+            published: directory.join("anchor"),
+            pending: directory.join("anchor.pending"),
+            directory,
+        }
+    }
+}
+
+pub(super) struct NativeStorageAuthority {
+    paths: AnchorPaths,
     registry: File,
     anchor: Anchor,
     entry_buffer: Entry,
@@ -133,6 +149,7 @@ impl NativeStorageAuthority {
             .write(true)
             .create_new(fresh)
             .open(directory.join("owners"))?;
+        let paths = AnchorPaths::new(directory);
         let anchor = if fresh {
             let mut incarnation = [0; 16];
             SystemRandom::new()
@@ -145,7 +162,7 @@ impl NativeStorageAuthority {
             header.extend_from_slice(&incarnation);
             registry.write_all(&header)?;
             registry.sync_all()?;
-            sync_directory(&directory)?;
+            sync_directory(&paths.directory)?;
             let anchor = Anchor {
                 version: 1,
                 incarnation: incarnation.to_vec(),
@@ -153,10 +170,10 @@ impl NativeStorageAuthority {
                 sequence: 0,
                 digest: digest(&header).to_vec(),
             };
-            Self::persist_anchor(&directory, &anchor)?;
+            Self::persist_anchor(&paths, &anchor)?;
             anchor
         } else {
-            Self::read_anchor(&directory)?
+            Self::read_anchor(&paths.published)?
         };
         if anchor.version != 1
             || anchor.incarnation.len() != 16
@@ -267,7 +284,7 @@ impl NativeStorageAuthority {
         }
         registry.seek(SeekFrom::Start(position))?;
         Ok(Self {
-            directory,
+            paths,
             registry,
             anchor,
             entry_buffer: Entry {
@@ -283,9 +300,9 @@ impl NativeStorageAuthority {
             poisoned: false,
         })
     }
-    fn read_anchor(directory: &Path) -> io::Result<Anchor> {
+    fn read_anchor(path: &Path) -> io::Result<Anchor> {
         let mut bytes = Vec::new();
-        File::open(directory.join("anchor"))?
+        File::open(path)?
             .take((MAX_ANCHOR + 1) as u64)
             .read_to_end(&mut bytes)?;
         if bytes.len() > MAX_ANCHOR
@@ -306,7 +323,7 @@ impl NativeStorageAuthority {
         }
         Ok(anchor)
     }
-    fn persist_anchor(directory: &Path, anchor: &Anchor) -> io::Result<()> {
+    fn persist_anchor(paths: &AnchorPaths, anchor: &Anchor) -> io::Result<()> {
         let payload_start = ANCHOR_MAGIC.len();
         let payload_end = payload_start + anchor.encoded_len();
         if payload_end > MAX_ANCHOR - 32 {
@@ -323,12 +340,12 @@ impl NativeStorageAuthority {
             .write(true)
             .create(true)
             .truncate(true)
-            .open(directory.join("anchor.pending"))?;
+            .open(&paths.pending)?;
         file.write_all(&bytes[..payload_end + 32])?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(directory.join("anchor.pending"), directory.join("anchor"))?;
-        sync_directory(directory)
+        std::fs::rename(&paths.pending, &paths.published)?;
+        sync_directory(&paths.directory)
     }
     fn check_transition(
         previous: Option<&OwnerState>,
@@ -394,7 +411,7 @@ impl NativeStorageAuthority {
         self.anchor.sequence = sequence;
         self.anchor.length = length;
         self.anchor.digest.copy_from_slice(&checksum);
-        Self::persist_anchor(&self.directory, &self.anchor)?;
+        Self::persist_anchor(&self.paths, &self.anchor)?;
         self.owners.insert(key, owner);
         self.poisoned = false;
         Ok(())

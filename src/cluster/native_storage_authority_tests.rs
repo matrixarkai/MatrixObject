@@ -125,10 +125,10 @@ fn noncanonical_committed_entry_is_rejected_with_matching_checksums() {
     let header_len = authority.anchor.length as usize;
     authority.begin(owner(), false).unwrap();
     let mut anchor = authority.anchor.clone();
-    let directory = authority.directory.clone();
+    let paths = AnchorPaths::new(NativeStorageAuthority::path(&d.0));
     drop(authority);
 
-    let path = directory.join("owners");
+    let path = paths.directory.join("owners");
     let mut registry = std::fs::read(&path).unwrap();
     let size_offset = header_len + 4;
     let size = u32::from_be_bytes(registry[header_len..size_offset].try_into().unwrap());
@@ -140,7 +140,7 @@ fn noncanonical_committed_entry_is_rejected_with_matching_checksums() {
     anchor.length = registry.len() as u64;
     anchor.digest = checksum.to_vec();
     std::fs::write(path, registry).unwrap();
-    NativeStorageAuthority::persist_anchor(&directory, &anchor).unwrap();
+    NativeStorageAuthority::persist_anchor(&paths, &anchor).unwrap();
 
     assert!(NativeStorageAuthority::open(&d.0).is_err());
 }
@@ -186,7 +186,7 @@ fn anchor_unknown_version_and_unknown_fields_are_rejected() {
         let d = Directory::new();
         let a = NativeStorageAuthority::open(&d.0).unwrap();
         let mut anchor = a.anchor.clone();
-        let directory = a.directory.clone();
+        let paths = AnchorPaths::new(NativeStorageAuthority::path(&d.0));
         drop(a);
         if unknown {
             let mut b = ANCHOR_MAGIC.to_vec();
@@ -194,10 +194,10 @@ fn anchor_unknown_version_and_unknown_fields_are_rejected() {
             b.extend_from_slice(&[0x78, 1]);
             let hash = digest(&b);
             b.extend_from_slice(&hash);
-            std::fs::write(directory.join("anchor"), b).unwrap();
+            std::fs::write(&paths.published, b).unwrap();
         } else {
             anchor.version = 2;
-            NativeStorageAuthority::persist_anchor(&directory, &anchor).unwrap();
+            NativeStorageAuthority::persist_anchor(&paths, &anchor).unwrap();
         }
         assert!(NativeStorageAuthority::open(&d.0).is_err());
     }
