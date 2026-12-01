@@ -459,26 +459,13 @@ impl NativeObjectClient {
             request_offset: 0,
             request_length: stage.start.target_length,
         };
-        let physical_binding = PhysicalMemberBinding {
+        let append_target = AppendTarget {
             volume_id: extent.volume_id,
             chunk_id: extent.chunk_id,
             generation: binding.chunk_generation,
             writer_epoch: binding.writer_epoch,
-            storage_incarnations: std::array::from_fn(|i| {
-                binding.replicas[i]
-                    .storage_incarnation
-                    .as_slice()
-                    .try_into()
-                    .unwrap()
-            }),
-            initializations: std::array::from_fn(|i| {
-                binding.replicas[i]
-                    .initialization
-                    .as_slice()
-                    .try_into()
-                    .unwrap()
-            }),
-            member_ids: std::array::from_fn(|i| binding.replicas[i].member_id.clone()),
+            storage_incarnations: identities.map(|(root, _)| root),
+            initializations: identities.map(|(_, init)| init),
         };
         #[cfg(test)]
         let create_probe = started.map(|_| Instant::now());
@@ -490,7 +477,7 @@ impl NativeObjectClient {
             let creating = started.map(|_| Instant::now());
             let tag = identity.record_tag(extent.volume_id, extent.chunk_id, binding.chunk_generation,
                 0, extent.object_offset, data.len() as u32)?;
-            append_to_members(&physical_binding, &group, &self.replica, &mut clients, data, 0, tag,
+            append_to_members(&append_target, &group, &self.replica, &mut clients, data, 0, tag,
                 extent.length, Some((super::log_op::FLAG_CREATE_SEALED, crate::log_chunk::crc32c(data))), None)?;
             #[cfg(test)]
             if let Some(timings) = timings.take() {
@@ -560,7 +547,7 @@ impl NativeObjectClient {
             )?;
             if shared_writes {
                 append_to_members(
-                    &physical_binding,
+                    &append_target,
                     &group,
                     &self.replica,
                     &mut clients,
@@ -1336,6 +1323,7 @@ impl NativeTailWriter {
             progress: 0,
             fragment: None,
         });
+        let append_target = AppendTarget::from(&self.binding);
         while pending.progress < data.len() {
             if Instant::now() >= self.deadline {
                 return Err(NativeObjectError::Unknown(invalid(
@@ -1362,7 +1350,7 @@ impl NativeTailWriter {
                 count as u32,
             )?;
             if let Err(error) = append_to_members(
-                &self.binding,
+                &append_target,
                 &self.group,
                 &self.options,
                 &mut self.clients,
@@ -1390,10 +1378,32 @@ impl NativeTailWriter {
     }
 }
 
+struct AppendTarget {
+    volume_id: u64,
+    chunk_id: u64,
+    generation: u32,
+    writer_epoch: u64,
+    storage_incarnations: [[u8; 16]; 3],
+    initializations: [[u8; 16]; 3],
+}
+
+impl From<&PhysicalMemberBinding> for AppendTarget {
+    fn from(binding: &PhysicalMemberBinding) -> Self {
+        Self {
+            volume_id: binding.volume_id,
+            chunk_id: binding.chunk_id,
+            generation: binding.generation,
+            writer_epoch: binding.writer_epoch,
+            storage_incarnations: binding.storage_incarnations,
+            initializations: binding.initializations,
+        }
+    }
+}
+
 // All requests are started before waiting for replies. Each frame borrows the
 // same payload and owns only its member-specific metadata.
 fn append_to_members(
-    binding: &PhysicalMemberBinding,
+    binding: &AppendTarget,
     group: &ChunkGroupConfig,
     options: &ReplicaClientOptions,
     clients: &mut [Option<RemoteReplicaClient>],
@@ -1799,7 +1809,7 @@ mod shared_write_tests {
                 let tag = (index as u128 + 1).to_le_bytes();
                 for samples in [&mut append_samples, &mut retry_samples] {
                     let start = Instant::now();
-                    append_to_members(&binding, &group, &options, &mut clients, &data,
+                    append_to_members(&AppendTarget::from(&binding), &group, &options, &mut clients, &data,
                         offset, tag, offset + BYTES as u64, None, None).unwrap();
                     samples.push(start.elapsed().as_nanos());
                 }
@@ -1832,7 +1842,7 @@ mod shared_write_tests {
                 let offset = (SAMPLES * BYTES + index * LARGE_BYTES) as u64;
                 let tag = (SAMPLES as u128 + index as u128 + 1).to_le_bytes();
                 let start = Instant::now();
-                append_to_members(&binding, &group, &options, &mut clients, &large_data,
+                append_to_members(&AppendTarget::from(&binding), &group, &options, &mut clients, &large_data,
                     offset, tag, offset + LARGE_BYTES as u64, None, None).unwrap();
                 large_samples.push(start.elapsed().as_nanos());
             }
