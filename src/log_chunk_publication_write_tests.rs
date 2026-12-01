@@ -105,6 +105,22 @@ fn initial_record_payload_and_seal_share_a_flush_and_recover() {
 }
 
 #[test]
+fn fresh_sealed_creation_recovers_from_every_partial_write() {
+    let dir = Dir::new();
+    let mut chunk = open(&dir.path());
+    chunk.initialize_and_seal_publication(1, [7; 16], b"abc", [2; 16]).unwrap();
+    drop(chunk);
+    let expected = std::fs::read(dir.path()).unwrap();
+    for cut in 0..expected.len() {
+        std::fs::write(dir.path(), &expected[..cut]).unwrap();
+        let mut chunk = open(&dir.path());
+        chunk.initialize_and_seal_publication(1, [7; 16], b"abc", [2; 16]).unwrap();
+        assert_eq!(std::fs::read(dir.path()).unwrap(), expected);
+        assert_eq!(chunk.read_vec(0, 3).unwrap(), b"abc");
+    }
+}
+
+#[test]
 fn combined_append_and_seal_preserves_the_wire_bytes_and_recovers_each_torn_tail() {
     let (dir, mut chunk) = initialized();
     let (control, mut separate) = initialized();

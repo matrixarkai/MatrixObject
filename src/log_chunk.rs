@@ -1253,13 +1253,14 @@ impl LogChunk {
         Ok(())
     }
     fn write_record(&mut self, header: Header, data: &[u8]) -> Result<(), LogError> {
-        self.write_record_with_footer(header, data, None)
+        self.write_record_with_boundaries(header, data, None, None)
     }
 
-    fn write_record_with_footer(
+    fn write_record_with_boundaries(
         &mut self,
         header: Header,
         data: &[u8],
+        prefix: Option<Header>,
         footer: Option<Header>,
     ) -> Result<(), LogError> {
         let header_len = header.encoded_len();
@@ -1271,21 +1272,24 @@ impl LogChunk {
         // the shared cursor. Recovery trims an incomplete suffix before this handle is used.
         let mut file = self.file.as_ref();
         let result = if let Some(footer) = footer {
+            let prefix_len = prefix.as_ref().map_or(0, Header::encoded_len);
+            let prefix = prefix.as_ref().map(Header::encode);
             let footer_len = footer.encoded_len();
             let footer = footer.encode();
             record_write::write_parts(&mut file, &mut [
+                io::IoSlice::new(prefix.as_ref().map_or(&[], |bytes| &bytes[..prefix_len])),
                 io::IoSlice::new(&encoded[..header_len]),
                 io::IoSlice::new(data),
                 io::IoSlice::new(&footer[..footer_len]),
-            ]).map(|()| footer_len)
+            ]).map(|()| prefix_len + footer_len)
         } else {
             record_write::write_record_parts(&mut file, &encoded[..header_len], data).map(|()| 0)
         };
-        let footer_len = result.map_err(|error| {
+        let boundary_len = result.map_err(|error| {
             self.failed = true;
             error
         })?;
-        self.file_len += (header_len + data.len() + footer_len) as u64;
+        self.file_len += (header_len + data.len() + boundary_len) as u64;
         Ok(())
     }
 
@@ -1420,24 +1424,29 @@ impl LogChunk {
     /// control record before returning; it must never be used to qualify a missing member
     /// of an existing replica group. Such a member requires validated history transfer.
     pub fn initialize_publication(&mut self, epoch: u64, tag: [u8; 16]) -> Result<(), LogError> {
-        self.prepare_publication_initialization(epoch, tag, true)
+        if let Some(header) = self.publication_initialization_header(epoch, tag)? {
+            self.write_record(header, &[])?;
+            self.sync_initialization()?;
+            self.initialization_tag = Some(tag);
+            self.publication_mode = true;
+            self.epoch = epoch;
+            Ok(())
+        } else {
+            self.sync_initialization()
+        }
     }
-    fn prepare_publication_initialization(
-        &mut self,
+    fn publication_initialization_header(
+        &self,
         epoch: u64,
         tag: [u8; 16],
-        sync: bool,
-    ) -> Result<(), LogError> {
+    ) -> Result<Option<Header>, LogError> {
         self.check_epoch(epoch)?;
         if epoch == 0 {
             return Err(LogError::Bounds("publication initialization epoch"));
         }
         if let Some(existing) = self.initialization_tag {
             if existing == tag && epoch == self.epoch {
-                if sync {
-                    self.sync_initialization()?;
-                }
-                return Ok(());
+                return Ok(None);
             }
             return Err(LogError::Overlap);
         }
@@ -1450,7 +1459,7 @@ impl LogChunk {
                 "publication initialization needs a fresh file",
             ));
         }
-        let header = Header {
+        Ok(Some(Header {
             kind: KIND_INITIALIZE,
             flags: 0,
             generation: self.generation,
@@ -1460,15 +1469,7 @@ impl LogChunk {
             data_crc: 0,
             attempt_tag: Some(tag),
             published_length: Some(0),
-        };
-        self.write_record(header, &[])?;
-        if sync {
-            self.sync_initialization()?;
-        }
-        self.initialization_tag = Some(tag);
-        self.publication_mode = true;
-        self.epoch = epoch;
-        Ok(())
+        }))
     }
     /// Create and seal in one file flush. The caller must durably reserve this
     /// file's ownership before calling and mark it ready only after success.
@@ -1482,11 +1483,11 @@ impl LogChunk {
         if data.is_empty() || data.len() > MAX_RECORD_DATA || data.len() as u64 > self.max_length {
             return Err(LogError::Bounds("initial publication record size"));
         }
-        let fresh = self.initialization_tag.is_none();
-        self.prepare_publication_initialization(epoch, initialization, false)?;
-        if let Err(error) = self.append_and_seal_publication(epoch, 0, data, attempt) {
-            self.failed |= fresh;
-            return Err(error);
+        if let Some(header) = self.publication_initialization_header(epoch, initialization)? {
+            self.apply_new(epoch, data, Some(attempt), Some(data.len() as u64), true, Some(header))?;
+            self.initialization_tag = Some(initialization);
+        } else {
+            self.append_and_seal_publication(epoch, 0, data, attempt)?;
         }
         // Sealing has already flushed the file. This persists its directory entry.
         self.sync_initialization_directory()
@@ -1646,7 +1647,7 @@ impl LogChunk {
         if !self.data.matches(offset as usize, &data[..overlap]) {
             return Err(LogError::Overlap);
         }
-        self.apply_new(epoch, &data[overlap..], attempt_tag, published_length, false)?;
+        self.apply_new(epoch, &data[overlap..], attempt_tag, published_length, false, None)?;
         self.drain_pending(epoch)?;
         Ok(self.length())
     }
@@ -1725,6 +1726,7 @@ impl LogChunk {
                     pending.attempt_tag,
                     pending.published_length,
                     false,
+                    None,
                 )?;
             }
         }
@@ -1737,6 +1739,7 @@ impl LogChunk {
         attempt_tag: Option<[u8; 16]>,
         published_length: Option<u64>,
         seal: bool,
+        prefix: Option<Header>,
     ) -> Result<(), LogError> {
         let offset = self.length();
         let (data_crc, total_crc) = crc32c_update_pair(0, self.crc, data);
@@ -1752,10 +1755,11 @@ impl LogChunk {
             published_length,
         };
         let published = self.next_publication(&header).map_err(LogError::Bounds)?;
-        let data_pos = self.file_len + header.encoded_len() as u64;
+        let data_pos = self.file_len
+            + (prefix.as_ref().map_or(0, Header::encoded_len) + header.encoded_len()) as u64;
         let end = offset + data.len() as u64;
         let footer = seal.then(|| self.seal_header(epoch, end, total_crc, false));
-        self.write_record_with_footer(header, data, footer)?;
+        self.write_record_with_boundaries(header, data, prefix, footer)?;
         self.extents.push(Extent::new(&header, data_pos, self.crc));
         if !seal {
             self.data.extend_from_slice(data);
@@ -1874,7 +1878,7 @@ impl LogChunk {
             if end > self.max_length {
                 return Err(LogError::Bounds("chunk full"));
             }
-            self.apply_new(epoch, data, Some(attempt), Some(end), true)?;
+            self.apply_new(epoch, data, Some(attempt), Some(end), true, None)?;
         } else {
             self.append_published(epoch, offset, data, attempt, end)?;
             self.seal_publication(epoch, false)?;

@@ -270,6 +270,12 @@ published-prefix checks are unchanged. A Linux syscall trace shows one
 vectored write for the final record header, payload, and seal footer,
 followed by one file sync. The initialization record has its own write.
 
+Fresh sealed creation now includes the initialization record in that same
+vectored write. A Linux syscall trace of the create path showed one write
+with four buffers, followed by one file sync. The recovery test truncates
+the resulting file at every byte boundary and verifies that retry restores
+the original bytes.
+
 An extended run with this write path used a 64 MiB metadata checkpoint
 threshold and 128 samples per mode at each size. Both modes used 121
 client allocation requests and 12,311 requested bytes per staged write
