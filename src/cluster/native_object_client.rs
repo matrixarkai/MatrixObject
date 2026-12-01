@@ -9,6 +9,7 @@ use super::{
 };
 use crate::chunk_manifest::{
     ChunkExtent, ChunkManifest, CHUNK_FLAG_SEALED, CHUNK_FLAG_TAIL, CHUNK_KIND_LOG,
+    MAX_CHUNK_EXTENTS,
 };
 use crate::initialized_log_manifest::{
     InitializedChunk, InitializedLogManifest, InitializedReplica, PhysicalMemberBinding,
@@ -798,6 +799,11 @@ impl NativeObjectClient {
     ) -> Result<NativePublishedObject, NativeObjectError> {
         let mut manifest = stage.start.header()?.clone();
         manifest.length = stage.start.target_length;
+        let staged = stage.chunks.len().min(MAX_CHUNK_EXTENTS);
+        manifest.extents.reserve_exact(staged);
+        if let Some(log) = manifest.initialized_log.as_mut() {
+            log.chunks.reserve_exact(staged);
+        }
         for (index, owned) in stage.chunks.iter().enumerate() {
             let tail = open_tail && index + 1 == stage.chunks.len();
             manifest.extents.push(self.complete_chunk(owned, tail, #[cfg(test)] timings.as_deref_mut())?);
