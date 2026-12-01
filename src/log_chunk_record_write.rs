@@ -189,7 +189,8 @@ mod tests {
         chunk.file = std::fs::OpenOptions::new()
             .write(true)
             .open("/dev/full")
-            .unwrap();
+            .unwrap()
+            .into();
         assert!(chunk.append(1, 0, b"abc").is_err());
         assert!(chunk.failed);
         assert_eq!(chunk.length(), 0);

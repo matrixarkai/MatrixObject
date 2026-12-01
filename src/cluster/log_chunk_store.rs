@@ -58,7 +58,7 @@ pub struct LogChunkStore {
 /// What the committer fsyncs after it has released the replica lock.
 pub struct PendingSync {
     key: (u64, u64),
-    file: File,
+    file: Arc<File>,
     length: u64,
     position: u64,
     syncer: fn(&File) -> std::io::Result<()>,
@@ -413,9 +413,7 @@ impl LogChunkStore {
     ) -> Result<(), ObjectError> {
         for key in self.dirty.drain(..) {
             if let Some(chunk) = self.chunks.get(&key).filter(|chunk| chunk.needs_sync()) {
-                let (file, length) = chunk.sync_handle().map_err(|error| {
-                    ObjectError::Corruption(format!("log chunk handle failed: {error}"))
-                })?;
+                let (file, length) = chunk.shared_sync_handle();
                 let ownership = self.directory_lock.as_ref().ok_or_else(|| {
                     ObjectError::Corruption("dirty log chunk has no directory owner".into())
                 })?;

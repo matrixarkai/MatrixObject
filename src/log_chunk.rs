@@ -535,7 +535,7 @@ struct PendingRecord {
 }
 
 pub struct LogChunk {
-    file: File,
+    file: Arc<File>,
     failed: bool,
     path: PathBuf,
     shared_path: Arc<Path>,
@@ -604,7 +604,7 @@ impl LogChunk {
             return Err(corrupt("initialized native storage file is empty"));
         }
         let mut chunk = Self {
-            file,
+            file: Arc::new(file),
             failed: false,
             path: path.to_path_buf(),
             shared_path: Arc::from(path),
@@ -1060,6 +1060,9 @@ impl LogChunk {
     pub fn sync_handle(&self) -> io::Result<(File, u64)> {
         Ok((self.file.try_clone()?, self.length()))
     }
+    pub(crate) fn shared_sync_handle(&self) -> (Arc<File>, u64) {
+        (Arc::clone(&self.file), self.length())
+    }
     /// Record that a sync of a handle taken when the chunk was `length` long has finished. A
     /// truncate in between can only have lowered the length, so the value is clamped to it.
     pub fn note_durable(&mut self, length: u64) {
@@ -1258,7 +1261,7 @@ impl LogChunk {
         // Append mode places every write at EOF even if a cloned sync handle moved
         // the shared cursor. Recovery trims an incomplete suffix before this handle is used.
         if let Err(error) =
-            record_write::write_record_parts(&mut self.file, &encoded[..header_len], data)
+            record_write::write_record_parts(&mut self.file.as_ref(), &encoded[..header_len], data)
         {
             self.failed = true;
             return Err(error.into());
