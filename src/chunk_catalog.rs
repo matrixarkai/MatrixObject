@@ -230,24 +230,29 @@ impl ChunkCatalog {
     /// Apply a committed outcome. Returns whether the catalog changed.
     pub fn apply(&mut self, outcome: &ChunkOutcome) -> Result<bool, ObjectError> {
         outcome.validate()?;
-        self.apply_manifest(outcome.before.as_ref(), Cow::Borrowed(outcome.after()?))
+        let after = outcome.after()?;
+        self.apply_manifest(after.object_id(), outcome.before.as_ref(), Cow::Borrowed(after))
     }
 
     pub(crate) fn apply_publication(
         &mut self,
+        id: &ObjectId,
         before: Option<&ChunkManifest>,
         after: ChunkManifest,
     ) -> Result<bool, ObjectError> {
         ChunkOutcome::validate_transition(before, &after)?;
-        self.apply_manifest(before, Cow::Owned(after))
+        if id.bucket.as_str() != after.bucket || id.key.as_str() != after.key {
+            return Err(invalid("chunk publication does not match the catalog key"));
+        }
+        self.apply_manifest(id.clone(), before, Cow::Owned(after))
     }
 
     fn apply_manifest(
         &mut self,
+        id: ObjectId,
         before: Option<&ChunkManifest>,
         after: Cow<'_, ChunkManifest>,
     ) -> Result<bool, ObjectError> {
-        let id = after.object_id();
         let Some((replaced, encoded)) = self.check_manifest(&id, before, &after, None)? else {
             return Ok(false);
         };

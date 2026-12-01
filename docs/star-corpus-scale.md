@@ -355,6 +355,13 @@ the same shared-root setup in both revisions. The measured scope starts
 with an owned manifest and ends when native state apply returns. It
 excludes RPC encoding, consensus durability, and reply handling.
 
+Sharing the object key across the prior-manifest lookup, catalog insertion,
+and stage-owner removal cut another ten allocation requests and 132 bytes
+per apply in the same benchmark. At 8,192 objects the totals were 15 requests
+and 4,712 bytes for create and 23 requests and 5,595 bytes for replace.
+The 128-object totals were 13 requests and 3,304 bytes for create and 21
+requests and 4,187 bytes for replace.
+
 ```sh
 cargo test --locked --release --all-features --lib \
   measure_native_publication_apply_allocations -- --ignored --nocapture

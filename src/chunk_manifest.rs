@@ -317,7 +317,7 @@ impl ChunkManifest {
     }
 
     pub fn object_id(&self) -> ObjectId {
-        ObjectId::new(self.bucket.clone(), self.key.clone())
+        ObjectId::new(&self.bucket, &self.key)
     }
 
     pub fn validate(&self) -> Result<(), ObjectError> {

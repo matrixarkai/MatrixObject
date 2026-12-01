@@ -696,9 +696,10 @@ impl NativeObjectState {
     }
     fn expected(
         start: &NativeStageStart,
+        object: &ObjectId,
         catalog: &ChunkCatalog,
     ) -> Result<Option<Arc<ChunkManifest>>, ObjectError> {
-        let current = catalog.get(&start.header()?.object_id());
+        let current = catalog.get(object);
         match current {
             None if start.expected_generation == 0 && start.expected_manifest_digest.is_empty() => {
                 Ok(None)
@@ -735,7 +736,7 @@ impl NativeObjectState {
         {
             return Err(refused("native object already staged or stage table full"));
         }
-        let current = Self::expected(&start, catalog)?;
+        let current = Self::expected(&start, &id, catalog)?;
         if start.kind == STAGE_REPLACE
             && current
                 .as_ref()
@@ -911,12 +912,12 @@ impl NativeObjectState {
     ) -> Result<(), ObjectError> {
         let stage = self.live_stage(id, expected_revision, holder, now)?;
         stage.check_publication(&after)?;
-        let before = Self::expected(&stage.start, catalog)?;
         let object = stage.start.header()?.object_id();
+        let before = Self::expected(&stage.start, &object, catalog)?;
         let cost = stage.cost();
         let revision = self.next_revision(position)?;
         let size = self.budget(cost, 0)?;
-        catalog.apply_publication(before.as_deref(), after)?;
+        catalog.apply_publication(&object, before.as_deref(), after)?;
         self.stages.remove(&id);
         self.owners.remove(&object);
         self.last_position = position;
