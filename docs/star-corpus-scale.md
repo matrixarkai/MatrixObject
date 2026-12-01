@@ -180,6 +180,8 @@ and there is no standalone `write_initialize` RPC.
 
 Set `MATRIXOBJECT_NATIVE_PAIRED_PUBLICATION=1` to alternate one-flush and
 separate publication within each catalog window. Each mode gets 128 samples.
+Set `MATRIXOBJECT_NATIVE_EXTENDED_CATALOG=1` to add a window starting at
+8,192 existing objects.
 The I/O counters are sampled around each publication, so asynchronous
 metadata-voter work can be charged to the next publication or fall between
 samples. The data replicas acknowledge their writes before publication returns.
@@ -202,6 +204,8 @@ Storing small fan-out replies inline removed six allocation requests per
 staged write in both modes. One-flush writes then measured 127 requests and
 12,393 requested bytes, and separate writes measured 133 requests and 12,773
 bytes at each catalog size.
+After inline control request encoding, both modes measured 124 requests and
+12,335 bytes per staged write, constant from 128 through 8,192 objects.
 
 The paired WSL ext4 run reported the following end-to-end latencies in
 milliseconds. Each latency cell lists one-flush / separate publication.
@@ -222,6 +226,11 @@ at p50/p95/p99, compared with 44.69/59.96/100.16 ms for separate requests.
 One-flush p99 was 46.66 ms at both smaller catalog sizes. The two runs
 agree on lower median and p95 versus separate publication, and they disagree
 on which path has the lower p99 at the largest size.
+
+The extended run at 8,192 objects measured 38.69/51.35/56.05 ms at
+p50/p95/p99 with one flush and 46.29/56.34/62.10 ms with separate requests.
+Total write amplification was 28.09× and 33.78×, respectively. One-flush
+p99 ranged from 56.05 to 73.00 ms across the four sizes in this run.
 
 At 4,096 objects, the write phase had a p95/p99 of 34.19/81.08 ms with one
 flush and 37.05/42.18 ms with separate requests. The combined creation RPC

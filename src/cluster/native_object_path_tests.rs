@@ -419,7 +419,12 @@ fn measure_native_publication_at_growing_catalogs() {
     let mut client = cluster.client();
     let body = [71; 4096];
     let mut count = 0usize;
-    for corpus in [128usize, 1024, 4096] {
+    let catalogs: &[usize] = if std::env::var_os("MATRIXOBJECT_NATIVE_EXTENDED_CATALOG").is_some() {
+        &[128, 1024, 4096, 8192]
+    } else {
+        &[128, 1024, 4096]
+    };
+    for &corpus in catalogs {
         let mut modes: [[Vec<u128>; 10]; 2] =
             std::array::from_fn(|_| std::array::from_fn(|_| Vec::with_capacity(SAMPLES)));
         #[cfg(target_os = "linux")]
