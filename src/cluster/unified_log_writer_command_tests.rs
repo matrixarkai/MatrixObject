@@ -374,6 +374,10 @@ mod unified_log_writer_command_tests {
             learners: vec![],
             next_learners: vec![],
             auto_leave: false,
+            automatic_learners: vec![],
+            witnesses: vec![],
+            witness_voting: false,
+            nonvoting_witnesses: vec![],
         }
     }
     fn commit(service: &mut MatrixMetaService, payloads: &[Vec<u8>]) {
