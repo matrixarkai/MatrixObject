@@ -617,6 +617,25 @@ candidate ran first, and its slowest large-cohort sample spent 88.91 ms
 in the replica write phase. The six-process restart test passed with
 compact records enabled. The ordinary journal remains the default.
 
+The interleaved corpus fixture also accepts
+`MATRIXOBJECT_NATIVE_SEPARATE_PUBLICATION=1` to sample separate
+initialization, append, and seal. Prefill uses combined creation in
+both modes. A sequential comparison used the same release binary and
+ext4 runner, with the separate mode first.
+
+| Mode | Starting objects | Publication p95 (ms) | p99 (ms) | Allocation calls per publication | Total write amplification |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Separate | 128 | 53.95 | 69.34 | 217 | 33.941× |
+| Separate | 16,384 | 54.10 | 68.26 | 217 | 33.969× |
+| Combined | 128 | 225.19 | 280.81 | 217 | 27.957× |
+| Combined | 16,384 | 248.90 | 306.66 | 217 | 27.988× |
+
+Combined creation reduced replica writes by 6 MiB per 256-publication
+cohort. Both cohorts ran substantially slower in the second run,
+including their metadata commit phase. The sequential measurements
+establish the observed write savings and leave the latency difference
+between modes unresolved.
+
 At 4,096 objects, the write phase had a p95/p99 of 34.19/81.08 ms with one
 flush and 37.05/42.18 ms with separate requests. The combined creation RPC
 itself reached 80.53 ms at p99, while route and connection setup and capability
