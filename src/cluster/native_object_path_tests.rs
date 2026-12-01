@@ -384,6 +384,24 @@ impl Cluster {
 }
 impl Drop for Cluster {
     fn drop(&mut self) {
+        if std::thread::panicking()
+            && std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_WORKER").is_some()
+        {
+            for node in self.meta.iter().chain(&self.data) {
+                let Ok(log) = std::fs::read_to_string(node.root.join("process.stderr")) else {
+                    continue;
+                };
+                let recent: Vec<_> = log.lines().rev().take(16).collect();
+                for event in recent.into_iter().rev() {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "NATIVE_FAILURE role={} node={} {event}",
+                        node.role,
+                        node.id
+                    );
+                }
+            }
+        }
         self.meta.clear();
         self.proxies.clear();
         self.data.clear();
