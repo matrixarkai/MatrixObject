@@ -1253,6 +1253,15 @@ impl LogChunk {
         Ok(())
     }
     fn write_record(&mut self, header: Header, data: &[u8]) -> Result<(), LogError> {
+        self.write_record_with_footer(header, data, None)
+    }
+
+    fn write_record_with_footer(
+        &mut self,
+        header: Header,
+        data: &[u8],
+        footer: Option<Header>,
+    ) -> Result<(), LogError> {
         let header_len = header.encoded_len();
         let encoded = header.encode();
         // Borrow the header and caller payload for one vectored write in the normal case.
@@ -1260,13 +1269,23 @@ impl LogChunk {
         self.check_available()?;
         // Append mode places every write at EOF even if a cloned sync handle moved
         // the shared cursor. Recovery trims an incomplete suffix before this handle is used.
-        if let Err(error) =
-            record_write::write_record_parts(&mut self.file.as_ref(), &encoded[..header_len], data)
-        {
+        let mut file = self.file.as_ref();
+        let result = if let Some(footer) = footer {
+            let footer_len = footer.encoded_len();
+            let footer = footer.encode();
+            record_write::write_parts(&mut file, &mut [
+                io::IoSlice::new(&encoded[..header_len]),
+                io::IoSlice::new(data),
+                io::IoSlice::new(&footer[..footer_len]),
+            ]).map(|()| footer_len)
+        } else {
+            record_write::write_record_parts(&mut file, &encoded[..header_len], data).map(|()| 0)
+        };
+        let footer_len = result.map_err(|error| {
             self.failed = true;
-            return Err(error.into());
-        }
-        self.file_len += (header_len + data.len()) as u64;
+            error
+        })?;
+        self.file_len += (header_len + data.len() + footer_len) as u64;
         Ok(())
     }
 
@@ -1627,7 +1646,7 @@ impl LogChunk {
         if !self.data.matches(offset as usize, &data[..overlap]) {
             return Err(LogError::Overlap);
         }
-        self.apply_new(epoch, &data[overlap..], attempt_tag, published_length, true)?;
+        self.apply_new(epoch, &data[overlap..], attempt_tag, published_length, false)?;
         self.drain_pending(epoch)?;
         Ok(self.length())
     }
@@ -1705,7 +1724,7 @@ impl LogChunk {
                     &data[overlap..],
                     pending.attempt_tag,
                     pending.published_length,
-                    true,
+                    false,
                 )?;
             }
         }
@@ -1717,7 +1736,7 @@ impl LogChunk {
         data: &[u8],
         attempt_tag: Option<[u8; 16]>,
         published_length: Option<u64>,
-        retain_payload: bool,
+        seal: bool,
     ) -> Result<(), LogError> {
         let offset = self.length();
         let (data_crc, total_crc) = crc32c_update_pair(0, self.crc, data);
@@ -1734,16 +1753,21 @@ impl LogChunk {
         };
         let published = self.next_publication(&header).map_err(LogError::Bounds)?;
         let data_pos = self.file_len + header.encoded_len() as u64;
-        self.write_record(header, data)?;
+        let end = offset + data.len() as u64;
+        let footer = seal.then(|| self.seal_header(epoch, end, total_crc, false));
+        self.write_record_with_footer(header, data, footer)?;
         self.extents.push(Extent::new(&header, data_pos, self.crc));
-        if retain_payload {
+        if !seal {
             self.data.extend_from_slice(data);
         }
-        self.length += data.len() as u64;
+        self.length = end;
         self.published_length = published;
         self.publication_mode |= published_length.is_some();
         self.crc = total_crc;
         self.epoch = epoch;
+        if seal {
+            self.finish_seal(epoch, None)?;
+        }
         Ok(())
     }
 
@@ -1850,13 +1874,7 @@ impl LogChunk {
             if end > self.max_length {
                 return Err(LogError::Bounds("chunk full"));
             }
-            // The seal uses the rolling CRC and drops the resident payload.
-            // Keep this record on disk only and fail closed if sealing fails.
-            self.apply_new(epoch, data, Some(attempt), Some(end), false)?;
-            if let Err(error) = self.seal_publication(epoch, false) {
-                self.failed = true;
-                return Err(error);
-            }
+            self.apply_new(epoch, data, Some(attempt), Some(end), true)?;
         } else {
             self.append_published(epoch, offset, data, attempt, end)?;
             self.seal_publication(epoch, false)?;
@@ -1885,18 +1903,26 @@ impl LogChunk {
             return Err(LogError::SealMismatch);
         }
         let digest = with_sha256.then(|| self.data.sha256());
-        let header = Header {
+        let header = self.seal_header(epoch, self.length(), self.crc, with_sha256);
+        self.write_record(header, digest.as_ref().map(|d| d.as_slice()).unwrap_or(&[]))?;
+        self.finish_seal(epoch, digest)
+    }
+
+    fn seal_header(&self, epoch: u64, length: u64, crc: u32, with_sha256: bool) -> Header {
+        Header {
             kind: KIND_SEAL,
             flags: if with_sha256 { FLAG_SEAL_SHA256 } else { 0 },
             generation: self.generation,
             epoch,
-            offset: self.length(),
+            offset: length,
             length: if with_sha256 { 32 } else { 0 },
-            data_crc: self.crc,
+            data_crc: crc,
             attempt_tag: None,
             published_length: None,
-        };
-        self.write_record(header, digest.as_ref().map(|d| d.as_slice()).unwrap_or(&[]))?;
+        }
+    }
+
+    fn finish_seal(&mut self, epoch: u64, digest: Option<[u8; 32]>) -> Result<Sealed, LogError> {
         self.sync()?;
         self.durable_length = self.length();
         self.epoch = epoch;

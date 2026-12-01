@@ -105,6 +105,30 @@ fn initial_record_payload_and_seal_share_a_flush_and_recover() {
 }
 
 #[test]
+fn combined_append_and_seal_preserves_the_wire_bytes_and_recovers_each_torn_tail() {
+    let (dir, mut chunk) = initialized();
+    let (control, mut separate) = initialized();
+    let prefix = chunk.file_len as usize;
+    chunk.append_and_seal_publication(1, 0, b"abc", [2; 16]).unwrap();
+    separate.append_published(1, 0, b"abc", [2; 16], 3).unwrap();
+    separate.seal_publication(1, false).unwrap();
+    drop(chunk);
+    drop(separate);
+    let bytes = std::fs::read(dir.path()).unwrap();
+    assert_eq!(bytes, std::fs::read(control.path()).unwrap());
+
+    let record_end = prefix + PUBLISHED_LOG_HEADER_LEN + 3;
+    for cut in prefix..bytes.len() {
+        std::fs::write(dir.path(), &bytes[..cut]).unwrap();
+        let mut chunk = open(&dir.path());
+        assert!(chunk.sealed().is_none());
+        assert_eq!(chunk.durable_published_length().unwrap(), if cut < record_end { 0 } else { 3 });
+        chunk.append_and_seal_publication(1, 0, b"abc", [2; 16]).unwrap();
+        assert_eq!(std::fs::read(dir.path()).unwrap(), bytes);
+    }
+}
+
+#[test]
 fn final_append_and_seal_accepts_only_exact_retries_after_reopen() {
     let (d, mut c) = initialized();
     c.append_published(1, 0, b"abc", [1; 16], 0).unwrap();
