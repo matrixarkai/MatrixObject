@@ -442,6 +442,12 @@ with separate requests. Publication p95/p99 at that size were
 in the final window. The sequential sweep cannot separate catalog growth
 from changing host conditions.
 
+The standalone Star inventory check, measured separately on an already
+decoded three-member route, dropped from 40 allocation requests and 4,645
+requested bytes to 6 requests and 72 bytes. The comparison ran the prior
+catalog normalization and the borrowed validation on the same fixture
+for 128 iterations each. It excludes protobuf decoding and network I/O.
+
 At 4,096 objects, the write phase had a p95/p99 of 34.19/81.08 ms with one
 flush and 37.05/42.18 ms with separate requests. The combined creation RPC
 itself reached 80.53 ms at p99, while route and connection setup and capability

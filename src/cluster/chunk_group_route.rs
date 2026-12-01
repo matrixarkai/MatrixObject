@@ -350,8 +350,7 @@ mod tests {
         assert!(RoutePage::from_payload(&empty_more.encode_to_vec()).is_err());
     }
 
-    #[test]
-    fn standalone_star_route_requires_all_fixed_members() {
+    fn star_route() -> ChunkGroupRoute {
         let mut route = route();
         let group = route.group.as_mut().unwrap();
         let identity = group.identity.as_mut().unwrap();
@@ -363,7 +362,13 @@ mod tests {
         group.api_endpoints.truncate(3);
         group.member_ids.truncate(3);
         route.fence.clear();
-        let endpoints = group.api_endpoints.clone();
+        route
+    }
+
+    #[test]
+    fn standalone_star_route_requires_all_fixed_members() {
+        let route = star_route();
+        let endpoints = route.group.as_ref().unwrap().api_endpoints.clone();
         assert_eq!(
             route.standalone_star_route().unwrap(),
             Some((endpoints, 3))
@@ -372,6 +377,52 @@ mod tests {
             ChunkGroupRoute::from_payload(&route.encode_to_vec()).unwrap(),
             route
         );
+    }
+
+    #[test]
+    fn borrowed_star_validation_preserves_catalog_rejections() {
+        let route = star_route();
+        let cases: [fn(&mut ChunkGroupConfig); 8] = [
+            |group| group.failure_domain.clear(),
+            |group| group.api_endpoints.pop().map(drop).unwrap(),
+            |group| group.member_ids[1] = group.member_ids[0].clone(),
+            |group| group.member_ids[0] = group.placement_id.clone(),
+            |group| group.api_endpoints[1] = group.api_endpoints[0].clone(),
+            |group| group.api_endpoints[0] = "[::ffff:127.0.0.1]:9000".into(),
+            |group| group.api_endpoints[0] = "0.0.0.0:9000".into(),
+            |group| group.identity.as_mut().unwrap().node_id = 2,
+        ];
+        for modify in cases {
+            let mut malformed = route.clone();
+            let group = malformed.group.as_mut().unwrap();
+            modify(group);
+            assert!(!group.clone().normalized_inventory().is_ok_and(|normalized| normalized == *group));
+            assert!(ChunkGroupRoute::from_payload(&malformed.encode_to_vec()).is_err());
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "metadata-consensus"))]
+    #[test]
+    #[ignore = "allocation benchmark for standalone Star inventory validation"]
+    fn measure_star_inventory_validation_allocations() {
+        use crate::cluster::meta_server::native_object_path_tests::allocation_measurement;
+        const ITERATIONS: u64 = 128;
+        let route = star_route();
+        let group = route.group.as_ref().unwrap();
+        allocation_measurement::start();
+        for _ in 0..ITERATIONS {
+            let group = std::hint::black_box(group);
+            assert_eq!(group.clone().normalized_inventory().unwrap(), *group);
+        }
+        let (before_calls, before_bytes) = allocation_measurement::finish();
+        allocation_measurement::start();
+        for _ in 0..ITERATIONS {
+            std::hint::black_box(group).validate_star_inventory().unwrap();
+        }
+        let (after_calls, after_bytes) = allocation_measurement::finish();
+        eprintln!("STAR_VALIDATION_ALLOCATIONS before_calls={} before_bytes={} after_calls={} after_bytes={}",
+            before_calls / ITERATIONS, before_bytes / ITERATIONS,
+            after_calls / ITERATIONS, after_bytes / ITERATIONS);
     }
     #[test]
     fn routes_only_joint_voters_from_large_inventory() {
