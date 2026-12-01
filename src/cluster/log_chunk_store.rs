@@ -319,11 +319,12 @@ impl LogChunkStore {
         &mut self,
         request: &LogOpRequest,
         create: bool,
-        path: Option<PathBuf>,
+        initialization: Option<(PathBuf, bool)>,
     ) -> Result<Option<&mut LogChunk>, ObjectError> {
         let key = (request.volume, request.chunk);
         if !self.chunks.contains_key(&key) {
-            let path = path.unwrap_or_else(|| self.path(request.volume, request.chunk));
+            let (path, fresh) = initialization
+                .unwrap_or_else(|| (self.path(request.volume, request.chunk), false));
             // A missing-chunk query neither caches a handle nor reserves storage.
             if self.directory_lock.is_none()
                 && !create
@@ -334,7 +335,9 @@ impl LogChunkStore {
                 return Ok(None);
             }
             self.claim_directory()?;
-            let mode = if request.version == 5
+            let mode = if fresh {
+                LogChunkOpenMode::CreateNew
+            } else if request.version == 5
                 && self.native_authority.as_ref().is_some_and(|authority| {
                     authority.is_ready(request.volume, request.chunk)
                 })
@@ -351,7 +354,7 @@ impl LogChunkStore {
                 &path, request.generation, LOG_CHUNK_LIMIT, mode, read_hint,
             ) {
                 Err(LogError::Io(error))
-                    if mode != LogChunkOpenMode::Create
+                    if matches!(mode, LogChunkOpenMode::Existing | LogChunkOpenMode::Initialized)
                         && error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 result => result.map_err(to_object_error)?,
             };
@@ -472,6 +475,7 @@ impl LogChunkStore {
         }
         let initialization_path = (request.version == 5 && request.initializes_chunk())
             .then(|| self.path(request.volume, request.chunk));
+        let mut fresh = false;
         if request.version==5 {
             let exists = initialization_path.as_deref().map(Path::try_exists).transpose()
                 .map_err(|e| ObjectError::Corruption(e.to_string()))?.unwrap_or(false);
@@ -479,7 +483,7 @@ impl LogChunkStore {
             authority.verify_incarnation(request.storage_incarnation().unwrap()).map_err(|e| ObjectError::PreconditionFailed(e.to_string()))?;
             let initialization=request.initialization_tag().ok_or_else(|| ObjectError::InvalidArgument("native request lacks initialization".into()))?;
             if request.initializes_chunk() {
-                authority.reserve((request.volume, request.chunk), request.generation, request.epoch, initialization, exists)
+                fresh = authority.reserve((request.volume, request.chunk), request.generation, request.epoch, initialization, exists)
                     .map_err(|e| ObjectError::PreconditionFailed(e.to_string()))?;
             } else {
                 authority.authorize(request.volume,request.chunk,request.generation,initialization).map_err(|e| ObjectError::PreconditionFailed(e.to_string()))?;
@@ -487,7 +491,7 @@ impl LogChunkStore {
         }
         let key = (request.volume, request.chunk);
         let mut dirtied = false;
-        let reply = self.apply_inner(request, commit, &mut dirtied, initialization_path);
+        let reply = self.apply_inner(request, commit, &mut dirtied, initialization_path.map(|path| (path, fresh)));
         if request.seals_chunk()
             && !self.used.contains_key(&key)
             && self.chunks.get(&key).is_some_and(|chunk| chunk.sealed().is_some())
@@ -519,7 +523,7 @@ impl LogChunkStore {
         request: &LogOpRequest,
         commit: bool,
         dirtied: &mut bool,
-        initialization_path: Option<PathBuf>,
+        initialization: Option<(PathBuf, bool)>,
     ) -> Result<LogOpReply, ObjectError> {
         let key = (request.volume, request.chunk);
         let writes_enabled = self.publication_writes;
@@ -527,7 +531,7 @@ impl LogChunkStore {
         let completed_creation = request.version==5 && request.initializes_chunk()
             && self.native_authority.as_ref().is_some_and(|a| a.is_ready(request.volume,request.chunk));
         let create = request.is_mutation() && (request.version < 4 || request.initializes_chunk());
-        let Some(chunk) = self.chunk(request, create, initialization_path)?
+        let Some(chunk) = self.chunk(request, create, initialization)?
         else {
             // a chunk this replica has never held: it is empty, and asking creates nothing
             if request.version == 5 || (request.version >= 4 && (request.is_mutation() || matches!(request.op,OP_READ|OP_IDENTITY))) {

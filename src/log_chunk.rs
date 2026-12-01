@@ -572,6 +572,7 @@ pub struct LogChunk {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LogChunkOpenMode {
     Create,
+    CreateNew,
     Existing,
     Initialized,
 }
@@ -598,9 +599,14 @@ impl LogChunk {
             .read(true)
             .append(true)
             .create(mode == LogChunkOpenMode::Create)
+            .create_new(mode == LogChunkOpenMode::CreateNew)
             .truncate(false)
             .open(path)?;
-        let file_len = file.metadata()?.len();
+        let file_len = if mode == LogChunkOpenMode::CreateNew {
+            0
+        } else {
+            file.metadata()?.len()
+        };
         if mode == LogChunkOpenMode::Initialized && file_len == 0 {
             return Err(corrupt("initialized native storage file is empty"));
         }

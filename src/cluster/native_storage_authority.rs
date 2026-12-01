@@ -439,6 +439,7 @@ impl NativeStorageAuthority {
         let initialization = owner.initialization.as_slice().try_into()
             .map_err(|_| invalid("invalid native storage owner"))?;
         self.reserve((owner.volume, owner.chunk), owner.generation, owner.epoch, initialization, file_exists)
+            .map(|_| ())
     }
     pub(super) fn reserve(
         &mut self,
@@ -447,7 +448,7 @@ impl NativeStorageAuthority {
         epoch: u64,
         initialization: [u8; 16],
         file_exists: bool,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         self.healthy()?;
         crate::ChunkId::new(key.0, key.1).map_err(|_| invalid("invalid owner coordinates"))?;
         if generation == 0 || epoch == 0 || initialization == [0; 16] {
@@ -463,14 +464,15 @@ impl NativeStorageAuthority {
                     "initialized storage cannot be recreated or reassigned",
                 ));
             }
-            return Ok(());
+            return Ok(false);
         }
         if file_exists {
             return Err(invalid(
                 "unowned existing file cannot become native storage",
             ));
         }
-        self.commit(key, owner)
+        self.commit(key, owner)?;
+        Ok(true)
     }
     pub(super) fn complete(&mut self, volume: u64, chunk: u64) -> io::Result<()> {
         let mut owner = self
