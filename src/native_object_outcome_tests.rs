@@ -82,6 +82,58 @@ fn published() -> MatrixMetaService {
     s
 }
 #[test]
+#[cfg(all(target_os = "linux", feature = "metadata-consensus"))]
+#[ignore = "allocation benchmark for native outcome validation and apply"]
+fn measure_native_outcome_catalog_allocations() {
+    use crate::chunk_catalog::ChunkOutcome;
+    use crate::cluster::meta_server::native_object_path_tests::allocation_measurement;
+
+    const SAMPLES: u64 = 32;
+    let [(begin, _), (extend, _), (publish, now)] = commands().try_into().ok().unwrap();
+    let Operation::Publish(publication) = &publish else { unreachable!() };
+    let mut manifest = publication.manifest.clone().unwrap();
+    manifest.extents[0].flags = crate::chunk_manifest::CHUNK_FLAG_SEALED;
+    let mut publication = publication.clone();
+    publication.manifest = Some(manifest.clone());
+    let change = NativeObjectChange {
+        version: 2,
+        now_ms: now,
+        operation: Some(Operation::Publish(publication)),
+    };
+    for corpus in [128, 8192] {
+        let mut checked = (0, 0);
+        let mut applied = (0, 0);
+        for _ in 0..SAMPLES {
+            let mut meta = service();
+            commit(&mut meta, begin.clone(), 1000);
+            commit(&mut meta, extend.clone(), 1001);
+            // Build a unique root for each sample, as on a voter between checkpoints.
+            for index in 0..corpus {
+                let mut prior = manifest.clone();
+                prior.key = format!("prefill-{index:08}");
+                meta.chunk_catalog.apply(&ChunkOutcome::decide(None, prior).unwrap()).unwrap();
+            }
+            allocation_measurement::start();
+            let check = change.check(&meta, 3, 4, Some(corpus + 1));
+            let (calls, bytes) = allocation_measurement::finish();
+            check.unwrap();
+            checked.0 += calls;
+            checked.1 += bytes;
+            assert_eq!(meta.chunk_catalog.len(), corpus);
+            allocation_measurement::start();
+            let apply = change.apply(&mut meta, 3, 4);
+            let (calls, bytes) = allocation_measurement::finish();
+            apply.unwrap();
+            applied.0 += calls;
+            applied.1 += bytes;
+            assert_eq!(meta.chunk_catalog.len(), corpus + 1);
+        }
+        eprintln!("NATIVE_OUTCOME_ALLOCATIONS corpus={corpus} samples={SAMPLES} check_calls={} check_bytes={} apply_calls={} apply_bytes={}",
+            checked.0 / SAMPLES, checked.1 / SAMPLES, applied.0 / SAMPLES, applied.1 / SAMPLES);
+    }
+}
+
+#[test]
 fn binary_commands_replay_identically_across_three_metadata_replicas() {
     let mut leader = service();
     let mut followers = [service(), service(), service()];

@@ -369,6 +369,19 @@ its catalog revision using the same entry-level undo as log publication.
 This removes the catalog root clones from these two paths. A concurrent
 checkpoint can still hold a shared root.
 
+The native outcome benchmark measured 32 sealed creates per catalog size
+with an unshared catalog before each operation. It compares `37e7cfb9`
+with `b63a950b`. Values are mean allocation requests and requested bytes
+per operation.
+
+| Existing objects | Validation requests / bytes, before → after | Apply requests / bytes, before → after |
+| ---: | ---: | ---: |
+| 128 | 67 / 5,502 → 40 / 2,620 | 67 / 5,502 → 41 / 2,916 |
+| 8,192 | 69 / 6,910 → 40 / 2,620 | 69 / 6,910 → 41 / 2,916 |
+
+This isolates native outcome validation and application. It excludes
+batch rollback, the Raft journal, checkpoint overlap, and network latency.
+
 ```sh
 cargo test --locked --release --all-features --lib \
   measure_native_publication_apply_allocations -- --ignored --nocapture
