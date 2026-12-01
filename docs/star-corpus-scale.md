@@ -320,6 +320,18 @@ Its large-corpus p99 was 9.32 ms. The second-slowest sample spent
 84.48 ms of its 100.41 ms in replica write. The two outliers show
 different sources of delay within the same window.
 
+A subsequent run split final publication into route lookup, replica
+verification, and the metadata commit RPC. At 8,192 objects, one
+135.44 ms publication spent 93.95 ms waiting for the metadata commit
+RPC, 0.76 ms on routing, and 0.29 ms on replica verification. The
+slowest publication took 138.04 ms, including 106.88 ms in replica write.
+Across the large-corpus window, final-publication route lookup and replica
+verification peaked at 2.35 ms and 0.62 ms, respectively. End-to-end
+p95 was 52.27 ms at 128 objects and 50.98 ms at 8,192, while p99 rose
+from 66.56 to 114.31 ms. The client-side commit timing includes transport,
+consensus, and reply handling. The earlier 501.65 ms final-publication
+stall did not recur in this run.
+
 ```sh
 MATRIXOBJECT_NATIVE_PROCESS_CHECKPOINT_BYTES=67108864 cargo test --locked --release \
   --all-features --lib measure_native_publication_at_interleaved_catalogs \

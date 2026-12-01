@@ -640,7 +640,7 @@ impl NativeObjectClient {
             }
         }
         if seal && !combined {
-            self.complete_chunk(owned, false)?;
+            self.complete_chunk(owned, false, #[cfg(test)] None)?;
         }
         #[cfg(test)]
         if let Some(timings) = timings.take() {
@@ -654,10 +654,15 @@ impl NativeObjectClient {
         &mut self,
         owned: &NativeOwnedChunk,
         tail: bool,
+        #[cfg(test)] timings: Option<&mut [Duration; 3]>,
     ) -> Result<ChunkExtent, NativeObjectError> {
         let mut extent = owned.extent.as_ref().unwrap().clone();
         let binding = owned.initialization.as_ref().unwrap();
+        #[cfg(test)]
+        let routing = timings.as_ref().map(|_| Instant::now());
         let group = self.group(&extent.group)?;
+        #[cfg(test)]
+        let verifying = routing.map(|_| Instant::now());
         let mut members = Vec::with_capacity(3);
         for (i, endpoint) in group.api_endpoints.iter().enumerate() {
             let root = binding.replicas[i]
@@ -755,6 +760,12 @@ impl NativeObjectClient {
             extent.footer_crc = footer.crc;
             extent.footer_sha256 = footer.sha256;
         }
+        #[cfg(test)]
+        if let Some(timings) = timings {
+            let verifying = verifying.unwrap();
+            timings[0] += verifying - routing.unwrap();
+            timings[1] += verifying.elapsed();
+        }
         Ok(extent)
     }
     pub fn publish(
@@ -762,11 +773,30 @@ impl NativeObjectClient {
         stage: &NativeStageHandle,
         open_tail: bool,
     ) -> Result<NativePublishedObject, NativeObjectError> {
+        self.publish_inner(stage, open_tail, #[cfg(test)] None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn measure_publish(
+        &mut self,
+        stage: &NativeStageHandle,
+    ) -> Result<(NativePublishedObject, [Duration; 3]), NativeObjectError> {
+        let mut timings = [Duration::ZERO; 3];
+        let published = self.publish_inner(stage, false, Some(&mut timings))?;
+        Ok((published, timings))
+    }
+
+    fn publish_inner(
+        &mut self,
+        stage: &NativeStageHandle,
+        open_tail: bool,
+        #[cfg(test)] mut timings: Option<&mut [Duration; 3]>,
+    ) -> Result<NativePublishedObject, NativeObjectError> {
         let mut manifest = stage.start.header()?.clone();
         manifest.length = stage.start.target_length;
         for (index, owned) in stage.chunks.iter().enumerate() {
             let tail = open_tail && index + 1 == stage.chunks.len();
-            manifest.extents.push(self.complete_chunk(owned, tail)?);
+            manifest.extents.push(self.complete_chunk(owned, tail, #[cfg(test)] timings.as_deref_mut())?);
             manifest
                 .initialized_log
                 .as_mut()
@@ -775,6 +805,8 @@ impl NativeObjectClient {
                 .push(owned.initialization.as_ref().unwrap().clone());
         }
         manifest.validate()?;
+        #[cfg(test)]
+        let committing = timings.as_ref().map(|_| Instant::now());
         let (reply, sent) = self.call(NativeObjectRequest::mutation(
             Operation::Publish(NativePublish {
                 stage: Some(stage.reference()),
@@ -783,6 +815,10 @@ impl NativeObjectClient {
             }),
             0,
         ))?;
+        #[cfg(test)]
+        if let Some(timings) = timings {
+            timings[2] = committing.unwrap().elapsed();
+        }
         if reply.version != 1 || reply.commit_index == 0 {
             return Err(unproven_grant(
                 "native publication omitted its committed reply identity",

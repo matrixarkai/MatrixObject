@@ -551,7 +551,10 @@ fn measure_native_publication_at_growing_catalogs() {
 fn measure_native_publication_at_interleaved_catalogs() {
     const SIZES: [usize; 2] = [128, 8192];
     const PAIRS: usize = 256;
-    const PHASES: [&str; 5] = ["total", "begin", "allocate", "write", "publish"];
+    const PHASES: [&str; 8] = [
+        "total", "begin", "allocate", "write", "publish",
+        "publish_route", "publish_verify", "publish_commit",
+    ];
     let publish = |client: &mut NativeObjectClient, index: usize| {
         let body = [71; 4096];
         let key = format!("paired-object-{index:08}");
@@ -565,11 +568,12 @@ fn measure_native_publication_at_interleaved_catalogs() {
         let writing = Instant::now();
         client.write_sealed_chunk(&stage, &owned, &body, attempt).unwrap();
         let written = Instant::now();
-        let published = client.publish(&stage, false).unwrap();
+        let (published, [route, verify, commit]) = client.measure_publish(&stage).unwrap();
         let finished = Instant::now();
         assert_eq!(published.manifest.length, body.len() as u64);
         assert_eq!(published.manifest.extents.len(), 1);
-        [finished - start, begun - start, writing - begun, written - writing, finished - written]
+        [finished - start, begun - start, writing - begun, written - writing,
+            finished - written, route, verify, commit]
             .map(|duration| duration.as_nanos() as i128)
     };
 
@@ -603,8 +607,9 @@ fn measure_native_publication_at_interleaved_catalogs() {
         let mut slowest: [usize; PAIRS] = std::array::from_fn(|index| index);
         slowest.sort_unstable_by_key(|&pair| std::cmp::Reverse(by_phase[0][pair]));
         for &pair in &slowest[..5] {
-            let [total, begin, allocate, write, publish] = by_phase.map(|times| times[pair]);
-            eprintln!("NATIVE_INTERLEAVED_TAIL corpus={corpus} pair={pair} total_ns={total} begin_ns={begin} allocate_ns={allocate} write_ns={write} publish_ns={publish}");
+            let [total, begin, allocate, write, publish, route, verify, commit] =
+                by_phase.map(|times| times[pair]);
+            eprintln!("NATIVE_INTERLEAVED_TAIL corpus={corpus} pair={pair} total_ns={total} begin_ns={begin} allocate_ns={allocate} write_ns={write} publish_ns={publish} publish_route_ns={route} publish_verify_ns={verify} publish_commit_ns={commit}");
         }
     }
     for (cohort, by_phase) in ["128", "8192", "8192_minus_128"].into_iter().zip(samples) {
