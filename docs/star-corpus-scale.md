@@ -594,6 +594,29 @@ large-cohort sample spent 125.63 ms of its 150.48 ms in the replica
 write phase. An earlier attempt hit a replica response deadline during
 prefill and produced no samples.
 
+After reusing decoded route strings in the client, allocation calls fell
+from 226 to 217 per publication at both 128 and 16,384 starting objects.
+Chunk allocation fell from 82 to 76 calls and final publication from 89
+to 86. The disk-backed run measured publication p99 at 62.72 and
+63.44 ms, with total write amplification of 27.926× and 27.945×.
+
+A local comparison ran compact commit records and the ordinary journal
+on the same release binary and WSL ext4 runner. Both completed 256
+publications per cohort. Allocation counts remained at 217 in all four
+cohorts.
+
+| Journal | Starting objects | Publication p95 (ms) | p99 (ms) | Max (ms) | Total write amplification |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ordinary | 128 | 47.40 | 56.31 | 87.91 | 27.922× |
+| Ordinary | 16,384 | 48.14 | 55.53 | 64.95 | 27.961× |
+| Compact commit records | 128 | 46.83 | 69.63 | 93.64 | 27.855× |
+| Compact commit records | 16,384 | 46.80 | 82.05 | 101.85 | 27.895× |
+
+Compact records saved 68 KiB of metadata writes per cohort. The
+candidate ran first, and its slowest large-cohort sample spent 88.91 ms
+in the replica write phase. The six-process restart test passed with
+compact records enabled. The ordinary journal remains the default.
+
 At 4,096 objects, the write phase had a p95/p99 of 34.19/81.08 ms with one
 flush and 37.05/42.18 ms with separate requests. The combined creation RPC
 itself reached 80.53 ms at p99, while route and connection setup and capability
