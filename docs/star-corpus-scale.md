@@ -432,6 +432,16 @@ MATRIXOBJECT_NATIVE_PROCESS_CHECKPOINT_BYTES=67108864 cargo test --locked --rele
   -- --ignored --nocapture
 ```
 
+An extended sweep at `6ea2e2fb` measured 74 client allocation requests
+and 7,216 requested bytes per staged write in both modes, constant from
+128 to 8,192 starting objects. The earlier 121-request, 12,311-byte
+measurement included the second Star route validation pass. At 8,192
+objects, total write amplification was 27.95× with one flush and 33.95×
+with separate requests. Publication p95/p99 at that size were
+155.80/169.17 ms and 170.70/182.38 ms, respectively. Both modes slowed
+in the final window. The sequential sweep cannot separate catalog growth
+from changing host conditions.
+
 At 4,096 objects, the write phase had a p95/p99 of 34.19/81.08 ms with one
 flush and 37.05/42.18 ms with separate requests. The combined creation RPC
 itself reached 80.53 ms at p99, while route and connection setup and capability
