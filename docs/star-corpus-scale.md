@@ -525,6 +525,26 @@ the prefix up to index 12,625 took 1,198.97–1,218.91 ms. This accounts
 for most of the observed delay. The run passed all 256 pairs with no
 change to the pinned dependency's eviction policy.
 
+An isolated prototype limited each normal Ready refresh to evicting 256
+resident log entries. Both runs used WSL ext4 and the same paired fixture
+with 256 publications per cohort and a 64 MiB checkpoint threshold.
+
+| Eviction policy | Starting objects | Publication p95 (ms) | Publication p99 (ms) | Publication max (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Original | 128 | 103.69 | 113.24 | 115.93 |
+| Original | 8,192 | 105.37 | 139.62 | 1,338.05 |
+| Capped | 128 | 47.43 | 52.15 | 55.36 |
+| Capped | 8,192 | 46.68 | 51.89 | 103.73 |
+
+The first eviction still occurred during pair 172. Compaction took
+55.56–68.41 ms across the three metadata voters, and the metadata commit
+took 69.75 ms. The next eviction took 6.13–8.90 ms per voter, and no
+later publication exceeded the first eviction's latency. Both cohorts
+averaged 231 client allocation calls per publication and total write
+amplification was 27.92× and 27.96×, respectively. Small-cohort latency
+also changed substantially between runs despite having no cache eviction,
+so the absolute latency differences include run-to-run variation.
+
 At 4,096 objects, the write phase had a p95/p99 of 34.19/81.08 ms with one
 flush and 37.05/42.18 ms with separate requests. The combined creation RPC
 itself reached 80.53 ms at p99, while route and connection setup and capability
