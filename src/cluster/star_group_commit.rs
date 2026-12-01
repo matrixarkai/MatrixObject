@@ -72,10 +72,11 @@ pub(super) fn eligible(request: &ReplicaRequest) -> bool {
 /// Hand out handles for the chunks this group dirtied. Called with the replica lock held.
 fn take_log_syncs(
     guard: &mut NodeReplica,
-) -> Result<Vec<crate::cluster::log_chunk_store::PendingSync>, ObjectError> {
+    pending: &mut Vec<crate::cluster::log_chunk_store::PendingSync>,
+) -> Result<(), ObjectError> {
     match guard.log_chunks.as_mut() {
-        Some(store) if store.has_dirty() => store.take_pending_syncs(),
-        _ => Ok(Vec::new()),
+        Some(store) if store.has_dirty() => store.take_pending_syncs_into(pending),
+        _ => Ok(()),
     }
 }
 
@@ -83,12 +84,12 @@ fn take_log_syncs(
 /// skip its beat), then take the lock only to note the lengths, or to fail the node.
 fn finish_log_syncs(
     replica: &Mutex<NodeReplica>,
-    pending: Vec<crate::cluster::log_chunk_store::PendingSync>,
+    pending: &[crate::cluster::log_chunk_store::PendingSync],
 ) -> Result<(), ObjectError> {
     if pending.is_empty() {
         return Ok(());
     }
-    let outcome = crate::cluster::log_chunk_store::sync_pending(&pending);
+    let outcome = crate::cluster::log_chunk_store::sync_pending(pending);
     let Ok(mut guard) = replica.lock() else {
         return Err(ObjectError::Corruption(
             "replica state lock is poisoned".into(),
@@ -97,7 +98,7 @@ fn finish_log_syncs(
     match outcome {
         Ok(()) => {
             if let Some(store) = guard.log_chunks.as_mut() {
-                store.note_synced(&pending);
+                store.note_synced(pending);
             }
             Ok(())
         }
@@ -174,9 +175,23 @@ impl Committer {
                             .map(|journal| journal.logical_length());
                         let result = apply_queued(&mut guard, request, self.max_payload_bytes);
                         finish_mutations(&mut guard, before, finish_deferred_journal)?;
-                        let pending = take_log_syncs(&mut guard)?;
+                        let mut first = None;
+                        let mut pending = Vec::new();
+                        if let Some(store) = guard.log_chunks.as_mut() {
+                            store.drain_pending_syncs(|sync| {
+                                if let Some(first) = first.take() {
+                                    pending.push(first);
+                                }
+                                if pending.is_empty() {
+                                    first = Some(sync);
+                                } else {
+                                    pending.push(sync);
+                                }
+                            })?;
+                        }
                         drop(guard);
-                        finish_log_syncs(&self.replica, pending)?;
+                        let handles = if pending.is_empty() { first.as_slice() } else { &pending };
+                        finish_log_syncs(&self.replica, handles)?;
                         return result;
                     }
                 }
@@ -295,6 +310,7 @@ fn collect_ready(
 fn run(receiver: Receiver<Job>, replica: Arc<Mutex<NodeReplica>>, max_payload_bytes: usize) {
     let mut pending = None;
     let mut jobs = Vec::with_capacity(MAX_GROUP_REQUESTS);
+    let mut sync_handles = Vec::new();
     loop {
         let first = match pending.take().or_else(|| receiver.recv().ok()) {
             Some(job) => job,
@@ -305,6 +321,7 @@ fn run(receiver: Receiver<Job>, replica: Arc<Mutex<NodeReplica>>, max_payload_by
             &replica,
             &mut jobs,
             max_payload_bytes,
+            &mut sync_handles,
             |jobs| {
                 // Requests offered while the previous owner held the state lock
                 // can share this synchronization. Collection never waits for arrivals.
@@ -338,17 +355,18 @@ fn commit_jobs(
     max_payload_bytes: usize,
     sync: impl FnOnce(&mut NodeReplica) -> Result<(), ObjectError>,
 ) {
-    commit_jobs_with_ready(replica, jobs, max_payload_bytes, |_| {}, sync);
+    commit_jobs_with_ready(replica, jobs, max_payload_bytes, &mut Vec::new(), |_| {}, sync);
 }
 
 fn commit_jobs_with_ready(
     replica: &Mutex<NodeReplica>,
     jobs: &mut Vec<Job>,
     max_payload_bytes: usize,
+    sync_handles: &mut Vec<crate::cluster::log_chunk_store::PendingSync>,
     ready: impl FnOnce(&mut Vec<Job>),
     sync: impl FnOnce(&mut NodeReplica) -> Result<(), ObjectError>,
 ) {
-    let (mut failure, pending) = match replica.lock() {
+    let mut failure = match replica.lock() {
         Ok(mut guard) => {
             ready(jobs);
             let before = guard
@@ -363,25 +381,23 @@ fn commit_jobs_with_ready(
                 ));
             }
             let outcome = finish_mutations(&mut guard, before, sync)
-                .and_then(|()| take_log_syncs(&mut guard));
+                .and_then(|()| take_log_syncs(&mut guard, sync_handles));
             match outcome {
-                Ok(pending) => (None, pending),
+                Ok(()) => None,
                 Err(error) => {
                     guard.health.fail();
-                    (Some(error.to_string()), Vec::new())
+                    Some(error.to_string())
                 }
             }
         }
-        Err(_) => (
-            Some("replica state lock is poisoned".to_string()),
-            Vec::new(),
-        ),
+        Err(_) => Some("replica state lock is poisoned".to_string()),
     };
     if failure.is_none() {
-        if let Err(error) = finish_log_syncs(replica, pending) {
+        if let Err(error) = finish_log_syncs(replica, sync_handles) {
             failure = Some(error.to_string());
         }
     }
+    sync_handles.clear();
     // Keep the service lock across mutation and durable sync. Direct readers and
     // repair cannot observe this group's state before its persistence completes.
     // Even an independent refusal is conservatively uncertain on group failure.

@@ -194,6 +194,28 @@ fn a_torn_final_record_is_cut_off_by_the_streaming_replay_and_everything_before_
 }
 
 #[test]
+fn large_sha_seals_are_verified_with_or_without_a_shrinking_truncate() {
+    for shrink in [false, true] {
+        let dir = Dir::new(if shrink { "sha-truncated" } else { "sha-contiguous" });
+        let path = dir.0.join("c.log");
+        let mut chunk = LogChunk::open(&path, 1, MAX).unwrap();
+        let data = bytes(43, 512 * 1024);
+        chunk.append(1, 0, &data).unwrap();
+        let retained = data.len() - usize::from(shrink);
+        chunk.truncate(2, retained as u64).unwrap();
+        let footer = chunk.seal(2, true).unwrap();
+        drop(chunk);
+        assert_eq!(LogChunk::open(&path, 1, MAX).unwrap().sealed(), Some(&footer));
+
+        let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::End(-1)).unwrap();
+        file.write_all(&[footer.sha256.unwrap()[31] ^ 0xff]).unwrap();
+        file.sync_data().unwrap();
+        assert!(matches!(LogChunk::open(&path, 1, MAX), Err(LogError::Corrupt(_))));
+    }
+}
+
+#[test]
 fn sealed_large_record_checks_the_whole_checksum_for_small_uncached_reads() {
     let dir = Dir::new("large-record-small-read");
     let path = dir.0.join("c.log");
@@ -229,4 +251,14 @@ fn sealed_large_record_checks_the_whole_checksum_for_small_uncached_reads() {
     file.write_all(&[first[first.len() - 1] ^ 0xff]).unwrap();
     file.sync_data().unwrap();
     assert!(matches!(chunk.read_vec(0, 1), Err(LogError::Corrupt(_))));
+    let mut cache = RecordCache::new(4096);
+    for length in [1, first.len()] {
+        let mut out = b"existing".to_vec();
+        assert!(matches!(
+            chunk.read_into(0, length, &mut cache, &mut out),
+            Err(LogError::Corrupt(_))
+        ));
+        assert_eq!(out, b"existing");
+        assert!(cache.is_empty());
+    }
 }

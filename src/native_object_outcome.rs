@@ -148,7 +148,7 @@ pub mod native_operation {
 use native_operation::Operation;
 struct NativeDraft {
     state: NativeObjectState,
-    catalog: crate::chunk_catalog::ChunkCatalog,
+    publication: Option<crate::chunk_catalog::PreparedChunkPublication>,
     leases: crate::log_chunk_outcome::WriterLeaseTable,
 }
 fn reference(value: &NativeStageRef, before: u64) -> Result<(), ObjectError> {
@@ -470,9 +470,10 @@ impl NativeObjectChange {
         }
         let mut draft = NativeDraft {
             state: service.native_objects.clone(),
-            catalog: service.chunk_catalog.clone(),
+            publication: None,
             leases: service.writer_leases.clone(),
         };
+        let catalog = &service.chunk_catalog;
         match self.operation.as_ref().unwrap() {
             Operation::Begin(command) => {
                 let start = command.start.as_ref().unwrap();
@@ -486,7 +487,7 @@ impl NativeObjectChange {
                     ));
                 }
                 if let Some(limit) = admission {
-                    if draft.catalog.get(&id).is_none() && draft.catalog.len() >= limit {
+                    if catalog.get(&id).is_none() && catalog.len() >= limit {
                         return Err(crate::object_manifest::catalog_full(limit));
                     }
                 }
@@ -503,8 +504,7 @@ impl NativeObjectChange {
                         return Err(refused("native begin does not own the writer transition"));
                     }
                 }
-                if draft
-                    .catalog
+                if catalog
                     .get(&id)
                     .is_some_and(|m| m.locked_at(self.now_ms, command.bypass_governance))
                 {
@@ -512,7 +512,7 @@ impl NativeObjectChange {
                 }
                 if !draft
                     .state
-                    .begin(start.clone(), &draft.catalog, self.now_ms)?
+                    .begin(start.clone(), catalog, self.now_ms)?
                 {
                     return Err(invalid("committed native begin is not a new transition"));
                 }
@@ -545,19 +545,15 @@ impl NativeObjectChange {
                     return Err(refused("native publication writer lease changed"));
                 }
                 let manifest = command.manifest.as_ref().unwrap();
-                let before_manifest = draft.catalog.get(&id).map(|m| (**m).clone());
-                draft.catalog.check(
-                    &crate::chunk_catalog::ChunkOutcome::decide(before_manifest, manifest.clone())?,
-                    admission,
-                )?;
-                draft.state.publish(
+                draft.publication = draft.state.prepare_publish(
                     reference.stage_id,
                     reference.expected_revision,
                     &reference.holder,
                     self.now_ms,
                     after,
                     manifest.clone(),
-                    &mut draft.catalog,
+                    catalog,
+                    admission,
                 )?;
                 if manifest
                     .extents
@@ -597,7 +593,7 @@ impl NativeObjectChange {
             Operation::OpenPin(pin) => {
                 draft
                     .state
-                    .open_pin(pin.clone(), &draft.catalog, self.now_ms)?
+                    .open_pin(pin.clone(), catalog, self.now_ms)?
             }
             Operation::RenewPin(command) => draft.state.renew_pin(
                 command.pin_id,
@@ -622,7 +618,7 @@ impl NativeObjectChange {
                 let prior = command.before.as_ref().unwrap();
                 if draft.state.is_staged(&id)
                     || draft.leases.get(&id.bucket, &id.key).as_ref() != Some(prior)
-                    || !draft.catalog.get(&id).is_some_and(|m| {
+                    || !catalog.get(&id).is_some_and(|m| {
                         !m.deleted
                             && m.initialized_log.is_some()
                             && m.extents.last().is_some_and(|e| e.flags == CHUNK_FLAG_TAIL)
@@ -646,8 +642,7 @@ impl NativeObjectChange {
                 let id = names(&command.bucket, &command.key)?;
                 if draft.state.is_staged(&id)
                     || draft.leases.get(&id.bucket, &id.key) != command.before
-                    || !draft
-                        .catalog
+                    || !catalog
                         .get(&id)
                         .is_some_and(|m| m.initialized_log.is_some())
                 {
@@ -679,7 +674,9 @@ impl NativeObjectChange {
     ) -> Result<(), ObjectError> {
         let draft = self.candidate(service, before, after, None)?;
         service.native_objects = draft.state;
-        service.chunk_catalog = draft.catalog;
+        if let Some(publication) = draft.publication {
+            service.chunk_catalog.install_publication(publication);
+        }
         service.writer_leases = draft.leases;
         service.placement_commit_index = after;
         service.invalidate_snapshot_export_cache();

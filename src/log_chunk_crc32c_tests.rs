@@ -35,6 +35,10 @@ fn crc32c_stored_updates_match_portable_for_offsets_and_incremental_state() {
                     crc32c_update_portable(seed, bytes),
                     "offset={offset} length={length} seed={seed}"
                 );
+                assert_eq!(
+                    super::crc32c_update_pair(0, seed, bytes),
+                    (crc32c_update_portable(0, bytes), crc32c_update_portable(seed, bytes))
+                );
             }
         }
     }

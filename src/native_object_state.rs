@@ -3,9 +3,9 @@
 //! Durable ownership of unpublished native chunks and protection of captured generations.
 //! Storage durability and metadata lease admission are checked by the command layer before
 //! these deterministic transitions are committed. No operation here performs storage IO.
-use crate::chunk_catalog::{ChunkCatalog, ChunkOutcome};
+use crate::chunk_catalog::{ChunkCatalog, PreparedChunkPublication};
 use crate::chunk_manifest::{
-    ChunkAttributes, ChunkExtent, ChunkManifest, CHUNK_FLAG_SEALED, CHUNK_FLAG_TAIL,
+    ChunkExtent, ChunkManifest, CHUNK_FLAG_SEALED, CHUNK_FLAG_TAIL,
     CHUNK_KIND_LOG, MAX_CHUNK_EXTENTS,
 };
 use crate::initialized_log_manifest::{InitializedChunk, CHUNK_MANIFEST_INITIALIZED_FORMAT};
@@ -215,7 +215,7 @@ impl Stage {
                     || base.object_id() != start.header()?.object_id()
                     || base.generation != start.expected_generation
                     || digest(base)? != start.expected_manifest_digest
-                    || ChunkAttributes::of(base) != ChunkAttributes::of(start.header()?)
+                    || !base.same_attributes(start.header()?)
                     || base.initialized_log.as_ref().unwrap().object_incarnation
                         != start
                             .header()?
@@ -378,11 +378,12 @@ impl Stage {
         if self.next_offset != self.start.target_length
             || after.deleted
             || after.format_version != header.format_version
-            || after.object_id() != header.object_id()
+            || after.bucket != header.bucket
+            || after.key != header.key
             || after.generation != header.generation
             || after.length != self.start.target_length
             || after.kind != CHUNK_KIND_LOG
-            || ChunkAttributes::of(after) != ChunkAttributes::of(header)
+            || !after.same_attributes(header)
             || after.initialized_log.as_ref().unwrap().object_incarnation
                 != header.initialized_log.as_ref().unwrap().object_incarnation
             || after.extents.len() != self.base_count() + self.chunks.len()
@@ -394,32 +395,35 @@ impl Stage {
         if let Some(base) = &self.base {
             for (index, old) in base.extents.iter().enumerate() {
                 let new = &after.extents[index];
-                let equal = if index + 1 == base.extents.len() && old.flags == CHUNK_FLAG_TAIL {
-                    let mut expected = old.clone();
-                    expected.length = self
+                let rollover = index + 1 == base.extents.len() && old.flags == CHUNK_FLAG_TAIL;
+                let equal = if rollover {
+                    let length = self
                         .start
                         .base_length
                         .checked_sub(old.object_offset)
                         .ok_or_else(|| refused("native rollover shortens its old prefix"))?;
-                    expected.flags = new.flags;
-                    expected.footer_crc = new.footer_crc;
-                    expected.footer_sha256 = new.footer_sha256.clone();
-                    expected == *new
+                    same_extent_range(old, new, length)
                         && new.flags & CHUNK_FLAG_SEALED != 0
                         && new.length >= old.length
                 } else {
                     old == new
                 };
-                let mut binding = base.initialized_log.as_ref().unwrap().chunks[index].clone();
-                if index + 1 == base.extents.len() && old.flags == CHUNK_FLAG_TAIL {
+                let binding = &base.initialized_log.as_ref().unwrap().chunks[index];
+                let next_binding = &after.initialized_log.as_ref().unwrap().chunks[index];
+                let same_binding = if rollover {
                     if self.start.writer_epoch < binding.writer_epoch {
                         return Err(refused(
                             "native rollover moves its qualified epoch backward",
                         ));
                     }
-                    binding.writer_epoch = self.start.writer_epoch;
-                }
-                if !equal || binding != after.initialized_log.as_ref().unwrap().chunks[index] {
+                    binding.extent_index == next_binding.extent_index
+                        && binding.chunk_generation == next_binding.chunk_generation
+                        && binding.replicas == next_binding.replicas
+                        && next_binding.writer_epoch == self.start.writer_epoch
+                } else {
+                    binding == next_binding
+                };
+                if !equal || !same_binding {
                     return Err(refused(
                         "native rollover changes a retained chunk identity or prefix",
                     ));
@@ -430,11 +434,7 @@ impl Stage {
             let index = self.base_count() + index;
             let planned = owned.extent.as_ref().unwrap();
             let actual = &after.extents[index];
-            let mut expected = planned.clone();
-            expected.flags = actual.flags;
-            expected.footer_crc = actual.footer_crc;
-            expected.footer_sha256 = actual.footer_sha256.clone();
-            if expected != *actual
+            if !same_extent_range(planned, actual, planned.length)
                 || owned.initialization.as_ref().unwrap()
                     != &after.initialized_log.as_ref().unwrap().chunks[index]
             {
@@ -446,6 +446,19 @@ impl Stage {
         Ok(())
     }
 }
+
+// The new manifest validates the seal fields independently from the planned range.
+fn same_extent_range(planned: &ChunkExtent, actual: &ChunkExtent, length: u64) -> bool {
+    planned.group == actual.group
+        && planned.volume_id == actual.volume_id
+        && planned.chunk_id == actual.chunk_id
+        && planned.kind == actual.kind
+        && planned.object_offset == actual.object_offset
+        && planned.chunk_offset == actual.chunk_offset
+        && planned.digest == actual.digest
+        && actual.length == length
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Retained {
     manifest: Arc<ChunkManifest>,
@@ -683,9 +696,10 @@ impl NativeObjectState {
     }
     fn expected(
         start: &NativeStageStart,
+        object: &ObjectId,
         catalog: &ChunkCatalog,
     ) -> Result<Option<Arc<ChunkManifest>>, ObjectError> {
-        let current = catalog.get(&start.header()?.object_id());
+        let current = catalog.get(object);
         match current {
             None if start.expected_generation == 0 && start.expected_manifest_digest.is_empty() => {
                 Ok(None)
@@ -722,7 +736,7 @@ impl NativeObjectState {
         {
             return Err(refused("native object already staged or stage table full"));
         }
-        let current = Self::expected(&start, catalog)?;
+        let current = Self::expected(&start, &id, catalog)?;
         if start.kind == STAGE_REPLACE
             && current
                 .as_ref()
@@ -768,12 +782,19 @@ impl NativeObjectState {
             .stages
             .get(&id)
             .ok_or_else(|| refused("native stage is missing; outcome is unconfirmed"))?;
-        if stage.revision != expected_revision
-            || stage.start.holder != holder
-            || now < stage.start.created_ms
-            || now >= stage.start.expires_at_ms
-        {
-            return Err(refused("native stage owner, revision or deadline changed"));
+        if stage.start.holder != holder {
+            return Err(refused("native stage holder changed"));
+        }
+        if stage.revision != expected_revision {
+            return Err(ObjectError::PreconditionFailed(format!(
+                "native stage revision changed from {expected_revision} to {}", stage.revision
+            )));
+        }
+        if now < stage.start.created_ms || now >= stage.start.expires_at_ms {
+            return Err(ObjectError::PreconditionFailed(format!(
+                "native stage time {now} is outside [{}, {})",
+                stage.start.created_ms, stage.start.expires_at_ms,
+            )));
         }
         Ok(stage)
     }
@@ -889,21 +910,39 @@ impl NativeObjectState {
         after: ChunkManifest,
         catalog: &mut ChunkCatalog,
     ) -> Result<(), ObjectError> {
+        if let Some(publication) = self.prepare_publish(
+            id, expected_revision, holder, now, position, after, catalog, None,
+        )? {
+            catalog.install_publication(publication);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn prepare_publish(
+        &mut self,
+        id: u64,
+        expected_revision: u64,
+        holder: &str,
+        now: u64,
+        position: u64,
+        after: ChunkManifest,
+        catalog: &ChunkCatalog,
+        admission: Option<usize>,
+    ) -> Result<Option<PreparedChunkPublication>, ObjectError> {
         let stage = self.live_stage(id, expected_revision, holder, now)?;
         stage.check_publication(&after)?;
-        let before = Self::expected(&stage.start, catalog)?;
-        let outcome = ChunkOutcome::decide(before.map(|m| (*m).clone()), after)?;
         let object = stage.start.header()?.object_id();
+        let before = Self::expected(&stage.start, &object, catalog)?;
         let cost = stage.cost();
         let revision = self.next_revision(position)?;
         let size = self.budget(cost, 0)?;
-        catalog.apply(&outcome)?;
+        let publication = catalog.prepare_publication(&object, before.as_deref(), after, admission)?;
         self.stages.remove(&id);
         self.owners.remove(&object);
         self.last_position = position;
         self.revision = revision;
         self.body_bytes = size;
-        Ok(())
+        Ok(publication)
     }
     pub fn open_pin(
         &mut self,

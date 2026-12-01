@@ -238,6 +238,9 @@ impl ApiSocket {
         Ok(())
     }
     pub(super) fn set_nonblocking(&self, enabled: bool) -> io::Result<()> {
+        if self.nonblocking.load(Ordering::Acquire) == enabled {
+            return Ok(());
+        }
         self.socket.set_nonblocking(enabled)?;
         self.nonblocking.store(enabled, Ordering::Release);
         Ok(())
@@ -491,7 +494,7 @@ mod tests {
             stop: Box::new(move || stop.stop()),
             worker: Some(std::thread::spawn(move || server.serve())),
         };
-        let mut client = RemoteReplicaClient::connect(&endpoint, &options(&tls)).unwrap();
+        let mut client = RemoteReplicaClient::connect_for_native_control(&endpoint, &options(&tls)).unwrap();
         let root = client
             .log_call(LogOpRequest::storage_probe())
             .unwrap()
@@ -503,7 +506,7 @@ mod tests {
                 LogOpRequest::initialize_publication(3, 11, 1, 7, init).for_storage(root, init),
             )
             .unwrap();
-        let data = Arc::new((0..192 * 1024).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+        let data: Arc<[u8]> = (0..192 * 1024).map(|i| (i % 251) as u8).collect();
         let request = LogOpRequest::append_published(
             3,
             11,
@@ -518,7 +521,7 @@ mod tests {
         .for_storage(root, init);
         let frame = super::super::shared_log_append_request::SharedLogAppendRequest::new(
             request,
-            Arc::clone(&data),
+            &data,
         )
         .unwrap();
         let reply = client
@@ -537,7 +540,7 @@ mod tests {
                     .for_storage(root, init),
             )
             .unwrap();
-        assert_eq!(reply.data.as_slice(), data.as_slice());
+        assert_eq!(reply.data.as_slice(), data.as_ref());
     }
 
     #[test]

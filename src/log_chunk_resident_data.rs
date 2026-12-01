@@ -17,7 +17,15 @@ impl ResidentData {
                 .last()
                 .is_none_or(|block| block.len() == BLOCK_BYTES)
             {
-                let block = Vec::with_capacity(bytes.len().min(BLOCK_BYTES));
+                // Small tails keep their first allocation proportional to the write.
+                // A tail that already filled a block can append into its next block
+                // without first allocating and copying a short prefix.
+                let capacity = if self.blocks.is_empty() {
+                    bytes.len().min(BLOCK_BYTES)
+                } else {
+                    BLOCK_BYTES
+                };
+                let block = Vec::with_capacity(capacity);
                 self.capacity += block.capacity();
                 self.blocks.push(block);
             }
@@ -68,6 +76,19 @@ impl ResidentData {
             out.extend_from_slice(&block[start..start + count]);
             at += count;
         }
+    }
+
+    pub(super) fn crc_range(&self, start: usize, end: usize, mut crc: u32) -> u32 {
+        debug_assert!(start <= end && end <= self.len);
+        let mut at = start;
+        while at < end {
+            let block = &self.blocks[at / BLOCK_BYTES];
+            let start = at % BLOCK_BYTES;
+            let count = (end - at).min(block.len() - start);
+            crc = super::crc32c_update_stored(crc, &block[start..start + count]);
+            at += count;
+        }
+        crc
     }
     pub(super) fn truncate(&mut self, len: usize) {
         if len >= self.len {

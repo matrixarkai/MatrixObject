@@ -68,6 +68,32 @@ fn name_ok(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
+fn canonical_api_endpoint(endpoint: &str) -> Result<std::net::SocketAddr, ObjectError> {
+    use std::fmt::{self, Write};
+
+    struct MatchAddress<'a>(&'a str);
+    impl Write for MatchAddress<'_> {
+        fn write_str(&mut self, fragment: &str) -> fmt::Result {
+            self.0 = self.0.strip_prefix(fragment).ok_or(fmt::Error)?;
+            Ok(())
+        }
+    }
+
+    let addr = endpoint
+        .parse::<std::net::SocketAddr>()
+        .map_err(|_| invalid("chunk API endpoint must be an IP socket"))?;
+    let mut canonical = MatchAddress(endpoint);
+    if addr.port() == 0
+        || addr.ip().is_unspecified()
+        || addr.ip().is_multicast()
+        || matches!(addr.ip(), std::net::IpAddr::V6(ip) if ip.to_ipv4_mapped().is_some())
+        || write!(canonical, "{addr}").is_err()
+        || !canonical.0.is_empty()
+    {
+        return Err(invalid("invalid or duplicate chunk API endpoint"));
+    }
+    Ok(addr)
+}
 #[derive(Clone, Copy)]
 pub(super) struct VoterHealth {
     pub(super) online: bool,
@@ -236,16 +262,7 @@ impl ChunkGroupCatalog {
                 if !name_ok(member) || !names.insert(member.clone()) {
                     return Err(invalid("duplicate or invalid chunk member identity"));
                 }
-                let addr = endpoint
-                    .parse::<std::net::SocketAddr>()
-                    .map_err(|_| invalid("chunk API endpoint must be an IP socket"))?;
-                if addr.port() == 0
-                    || addr.ip().is_unspecified()
-                    || addr.ip().is_multicast()
-                    || addr.to_string() != *endpoint
-                    || matches!(addr.ip(),std::net::IpAddr::V6(ip) if ip.to_ipv4_mapped().is_some())
-                    || !endpoints.insert(addr)
-                {
+                if !endpoints.insert(canonical_api_endpoint(endpoint)?) {
                     return Err(invalid("invalid or duplicate chunk API endpoint"));
                 }
                 result
@@ -887,5 +904,32 @@ impl ChunkGroupConfig {
     pub(super) fn normalized_inventory(self) -> Result<Self, ObjectError> {
         let catalog = ChunkGroupCatalog::inventory(vec![self])?;
         Ok(catalog.groups.into_values().next().unwrap())
+    }
+
+    pub(super) fn validate_star_inventory(&self) -> Result<(), ObjectError> {
+        if !name_ok(&self.placement_id) || !name_ok(&self.failure_domain) {
+            return Err(invalid("invalid or duplicate chunk group name"));
+        }
+        let identity = self.identity.as_ref().unwrap();
+        identity.validate()?;
+        if self.api_endpoints.len() != identity.voters.len()
+            || self.member_ids.len() != identity.voters.len()
+        {
+            return Err(invalid("invalid chunk group membership"));
+        }
+        for (index, (member, endpoint)) in self.member_ids.iter().zip(&self.api_endpoints).enumerate() {
+            if !name_ok(member) || *member == self.placement_id || self.member_ids[..index].contains(member) {
+                return Err(invalid("duplicate or invalid chunk member identity"));
+            }
+            canonical_api_endpoint(endpoint)?;
+            // Canonical socket strings have exactly one representation per address.
+            if self.api_endpoints[..index].contains(endpoint) {
+                return Err(invalid("invalid or duplicate chunk API endpoint"));
+            }
+        }
+        if identity.node_id != identity.voters[0] {
+            return Err(ObjectError::Corruption("noncanonical chunk route inventory".into()));
+        }
+        Ok(())
     }
 }

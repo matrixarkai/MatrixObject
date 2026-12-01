@@ -8,7 +8,7 @@
 use super::log_op::{
     LogOpReply, LogOpRequest, FLAG_SEAL_SHA256, OP_APPEND, OP_IDENTITY, OP_READ, OP_SEAL, OP_TAIL, OP_TRUNCATE, OP_INITIALIZE, OP_FENCE, OP_STORAGE,
 };
-use crate::log_chunk::{LogChunk, LogError, RecordCache};
+use crate::log_chunk::{LogChunk, LogChunkOpenMode, LogError, RecordCache};
 use crate::ObjectError;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
@@ -32,15 +32,18 @@ pub const TAIL_BUDGET_MESSAGE: &str = "too many log chunk tails are open on this
 pub struct LogChunkStore {
     dir: PathBuf,
     chunks: BTreeMap<(u64, u64), LogChunk>,
-    /// When each open chunk was last used, for closing the least recently used sealed one.
+    /// Recency indexes for sealed handles only, ordered by age and by chunk.
     used: BTreeMap<(u64, u64), u64>,
+    sealed_by_age: BTreeSet<(u64, (u64, u64))>,
     tick: u64,
     max_sealed_open: usize,
     tail_budget: usize,
     /// Records of sealed chunks, shared by all of them.
     cache: RecordCache,
     /// Chunks with applied records that no sync has covered yet (deferred mode).
-    dirty: BTreeSet<(u64, u64)>,
+    // The group committer bounds the batch size. Keep the keys sorted for
+    // deterministic sync order and retain their backing storage between groups.
+    dirty: Vec<(u64, u64)>,
     /// Syncs completed, one per chunk per group.
     commits: u64,
     syncer: fn(&File) -> std::io::Result<()>,
@@ -55,8 +58,9 @@ pub struct LogChunkStore {
 /// What the committer fsyncs after it has released the replica lock.
 pub struct PendingSync {
     key: (u64, u64),
-    file: File,
+    file: Arc<File>,
     length: u64,
+    position: u64,
     syncer: fn(&File) -> std::io::Result<()>,
     // A dropped pending file must stop owning bytes before ownership is released.
     _directory_lock: Arc<File>,
@@ -180,11 +184,12 @@ impl LogChunkStore {
             directory_lock: None,
             chunks: BTreeMap::new(),
             used: BTreeMap::new(),
+            sealed_by_age: BTreeSet::new(),
             tick: 0,
             max_sealed_open: max_sealed_open.max(1),
             tail_budget,
             cache: RecordCache::new(cache_bytes),
-            dirty: BTreeSet::new(),
+            dirty: Vec::new(),
             commits: 0,
             syncer: sync_data,
             publication_writes: false,
@@ -198,6 +203,18 @@ impl LogChunkStore {
     /// membership or metadata lease authorization; the upper protocol must provide those.
     pub(crate) fn set_publication_writes(&mut self, enabled: bool) { self.publication_writes = enabled; }
     pub(crate) fn set_publication_payload_limit(&mut self, limit: usize) { self.publication_payload_limit = limit; }
+
+    pub(super) fn recover_native_authority_for_serving(&mut self) -> std::io::Result<()> {
+        if self.native_authority_present {
+            let recovery = self.native_authority().map(|_| ()).map_err(std::io::Error::other);
+            // A read-only node can still serve unrelated page requests if its
+            // native registry is damaged. Native operations will fail closed.
+            if self.publication_writes {
+                recovery?;
+            }
+        }
+        Ok(())
+    }
 
     fn native_authority(&mut self) -> Result<&mut super::native_storage_authority::NativeStorageAuthority,ObjectError> {
         self.claim_directory()?;
@@ -215,10 +232,7 @@ impl LogChunkStore {
     }
     /// Open chunks that can still change; each holds all of its bytes in memory.
     pub fn open_tails(&self) -> usize {
-        self.chunks
-            .values()
-            .filter(|chunk| chunk.sealed().is_none())
-            .count()
+        self.chunks.len() - self.open_sealed()
     }
     /// Bytes of sealed-chunk records held for reads. Never above the cache bound.
     #[cfg(test)]
@@ -231,30 +245,28 @@ impl LogChunkStore {
     }
     /// Open sealed chunks.
     pub fn open_sealed(&self) -> usize {
-        self.chunks
-            .values()
-            .filter(|chunk| chunk.sealed().is_some())
-            .count()
+        self.sealed_by_age.len()
+    }
+
+    fn touch_sealed(&mut self, key: (u64, u64)) {
+        self.tick += 1;
+        if let Some(previous) = self.used.insert(key, self.tick) {
+            self.sealed_by_age.remove(&(previous, key));
+        }
+        self.sealed_by_age.insert((self.tick, key));
     }
     /// Close the least recently used sealed chunk that has nothing waiting for a sync. An open
     /// tail, or any chunk with dirty state, is never closed. False when there was none to close.
     fn close_one_sealed(&mut self, keep: Option<(u64, u64)>) -> bool {
         let victim = self
-            .used
+            .sealed_by_age
             .iter()
-            .filter(|(key, _)| {
-                Some(**key) != keep
-                    && !self.dirty.contains(key)
-                    && self
-                        .chunks
-                        .get(key)
-                        .is_some_and(|chunk| chunk.sealed().is_some())
-            })
-            .min_by_key(|(_, used)| **used)
-            .map(|(key, _)| *key);
-        let Some(key) = victim else {
+            .find(|(_, key)| Some(*key) != keep && self.dirty.binary_search(key).is_err())
+            .copied();
+        let Some((age, key)) = victim else {
             return false;
         };
+        self.sealed_by_age.remove(&(age, key));
         self.chunks.remove(&key);
         self.used.remove(&key);
         true
@@ -307,12 +319,15 @@ impl LogChunkStore {
         &mut self,
         request: &LogOpRequest,
         create: bool,
+        initialization: Option<(PathBuf, bool)>,
     ) -> Result<Option<&mut LogChunk>, ObjectError> {
         let key = (request.volume, request.chunk);
         if !self.chunks.contains_key(&key) {
-            let path = self.path(request.volume, request.chunk);
+            let (path, fresh) = initialization
+                .unwrap_or_else(|| (self.path(request.volume, request.chunk), false));
             // A missing-chunk query neither caches a handle nor reserves storage.
-            if !create
+            if self.directory_lock.is_none()
+                && !create
                 && !path.try_exists().map_err(|error| {
                     ObjectError::Corruption(format!("log chunk lookup failed: {error}"))
                 })?
@@ -320,19 +335,29 @@ impl LogChunkStore {
                 return Ok(None);
             }
             self.claim_directory()?;
-            if !create
-                && !path.try_exists().map_err(|error| {
-                    ObjectError::Corruption(format!("owned log chunk lookup failed: {error}"))
-                })?
+            let mode = if fresh {
+                LogChunkOpenMode::CreateNew
+            } else if request.version == 5
+                && self.native_authority.as_ref().is_some_and(|authority| {
+                    authority.is_ready(request.volume, request.chunk)
+                })
             {
-                return Ok(None);
-            }
-            if request.version==5 && self.native_authority.as_ref().is_some_and(|a| a.is_ready(request.volume,request.chunk))
-                && path.metadata().map_err(|e| ObjectError::Corruption(e.to_string()))?.len()==0 {
-                return Err(ObjectError::Corruption("initialized native storage file is empty".into()));
-            }
-            let opened = LogChunk::open(&path, request.generation, LOG_CHUNK_LIMIT)
-                .map_err(to_object_error)?;
+                LogChunkOpenMode::Initialized
+            } else if create {
+                LogChunkOpenMode::Create
+            } else {
+                LogChunkOpenMode::Existing
+            };
+            let read_hint = (request.op == OP_READ && request.length != 0)
+                .then_some((request.offset, &mut self.cache));
+            let opened = match LogChunk::open_with_read_hint(
+                &path, request.generation, LOG_CHUNK_LIMIT, mode, read_hint,
+            ) {
+                Err(LogError::Io(error))
+                    if matches!(mode, LogChunkOpenMode::Existing | LogChunkOpenMode::Initialized)
+                        && error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                result => result.map_err(to_object_error)?,
+            };
             let sealed = opened.sealed().is_some();
             if !sealed && self.open_tails() >= self.tail_budget {
                 // a tail keeps all its bytes: the budget refuses, and nothing is closed for it
@@ -340,13 +365,12 @@ impl LogChunkStore {
             }
             self.chunks.insert(key, opened);
             if sealed {
-                self.tick += 1;
-                self.used.insert(key, self.tick);
+                self.touch_sealed(key);
                 self.trim_sealed(Some(key));
             }
+        } else if self.used.contains_key(&key) {
+            self.touch_sealed(key);
         }
-        self.tick += 1;
-        self.used.insert(key, self.tick);
         self.claim_directory()?;
         let chunk = self.chunks.get_mut(&key).expect("opened log chunk exists");
         if chunk.generation() != request.generation {
@@ -375,33 +399,45 @@ impl LogChunkStore {
 
     /// Hand out one handle per dirty chunk and forget that they were dirty. The caller syncs them
     /// with `sync_pending` WITHOUT the replica lock and then calls `note_synced`.
+    #[cfg(test)]
     pub fn take_pending_syncs(&mut self) -> Result<Vec<PendingSync>, ObjectError> {
-        let keys: Vec<(u64, u64)> = std::mem::take(&mut self.dirty).into_iter().collect();
-        let mut pending = Vec::with_capacity(keys.len());
-        for key in keys {
-            if let Some(chunk) = self.chunks.get(&key) {
-                let (file, length) = chunk.sync_handle().map_err(|error| {
-                    ObjectError::Corruption(format!("log chunk handle failed: {error}"))
-                })?;
+        let mut pending = Vec::new();
+        self.take_pending_syncs_into(&mut pending)?;
+        Ok(pending)
+    }
+
+    pub(super) fn take_pending_syncs_into(&mut self, pending: &mut Vec<PendingSync>) -> Result<(), ObjectError> {
+        pending.reserve(self.dirty.len());
+        self.drain_pending_syncs(|sync| pending.push(sync))
+    }
+
+    pub(super) fn drain_pending_syncs(
+        &mut self,
+        mut take: impl FnMut(PendingSync),
+    ) -> Result<(), ObjectError> {
+        for key in self.dirty.drain(..) {
+            if let Some(chunk) = self.chunks.get(&key).filter(|chunk| chunk.needs_sync()) {
+                let (file, length) = chunk.shared_sync_handle();
                 let ownership = self.directory_lock.as_ref().ok_or_else(|| {
                     ObjectError::Corruption("dirty log chunk has no directory owner".into())
                 })?;
-                pending.push(PendingSync {
+                take(PendingSync {
                     key,
                     file,
                     length,
+                    position: chunk.file_position(),
                     syncer: self.syncer,
                     _directory_lock: Arc::clone(ownership),
                 });
             }
         }
-        Ok(pending)
+        Ok(())
     }
 
     pub fn note_synced(&mut self, done: &[PendingSync]) {
         for one in done {
             if let Some(chunk) = self.chunks.get_mut(&one.key) {
-                chunk.note_durable(one.length);
+                chunk.note_synced_file(one.position, one.length);
                 self.commits += 1;
             }
         }
@@ -437,14 +473,17 @@ impl LogChunkStore {
         if request.version!=5 && self.native_authority.as_ref().is_some_and(|a| a.contains(request.volume,request.chunk)) {
             return Err(ObjectError::PreconditionFailed("native storage requires a physical incarnation".into()));
         }
+        let initialization_path = (request.version == 5 && request.initializes_chunk())
+            .then(|| self.path(request.volume, request.chunk));
+        let mut fresh = false;
         if request.version==5 {
-            let path=self.path(request.volume,request.chunk);
-            let exists=if request.op==OP_INITIALIZE { path.try_exists().map_err(|e| ObjectError::Corruption(e.to_string()))? } else { false };
+            let exists = initialization_path.as_deref().map(Path::try_exists).transpose()
+                .map_err(|e| ObjectError::Corruption(e.to_string()))?.unwrap_or(false);
             let authority=self.native_authority()?;
             authority.verify_incarnation(request.storage_incarnation().unwrap()).map_err(|e| ObjectError::PreconditionFailed(e.to_string()))?;
             let initialization=request.initialization_tag().ok_or_else(|| ObjectError::InvalidArgument("native request lacks initialization".into()))?;
-            if request.op==OP_INITIALIZE {
-                authority.begin(super::native_storage_authority::StorageOwner { volume:request.volume,chunk:request.chunk,generation:request.generation,epoch:request.epoch,initialization:initialization.to_vec(),state:1 },exists)
+            if request.initializes_chunk() {
+                fresh = authority.reserve((request.volume, request.chunk), request.generation, request.epoch, initialization, exists)
                     .map_err(|e| ObjectError::PreconditionFailed(e.to_string()))?;
             } else {
                 authority.authorize(request.volume,request.chunk,request.generation,initialization).map_err(|e| ObjectError::PreconditionFailed(e.to_string()))?;
@@ -452,19 +491,28 @@ impl LogChunkStore {
         }
         let key = (request.volume, request.chunk);
         let mut dirtied = false;
-        let mut reply = self.apply_inner(request, commit, &mut dirtied)?;
+        let reply = self.apply_inner(request, commit, &mut dirtied, initialization_path.map(|path| (path, fresh)));
+        if request.seals_chunk()
+            && !self.used.contains_key(&key)
+            && self.chunks.get(&key).is_some_and(|chunk| chunk.sealed().is_some())
+        {
+            self.touch_sealed(key);
+        }
+        let mut reply = reply?;
         if request.version==5 {
             let authority=self.native_authority()?;
-            if request.op==OP_INITIALIZE { authority.complete(request.volume,request.chunk).map_err(|e| ObjectError::Corruption(e.to_string()))?; }
+            if request.initializes_chunk() { authority.complete(request.volume,request.chunk).map_err(|e| ObjectError::Corruption(e.to_string()))?; }
             let root=authority.incarnation().map_err(|e| ObjectError::Corruption(e.to_string()))?;
             reply.storage_hi=u64::from_le_bytes(root[..8].try_into().unwrap());reply.storage_lo=u64::from_le_bytes(root[8..].try_into().unwrap());
         }
-        if request.op == OP_SEAL {
+        if request.seals_chunk() {
             self.trim_sealed(None);
         }
         if dirtied {
-            self.dirty.insert(key);
-        } else if matches!(request.op, OP_INITIALIZE | OP_SEAL) || (commit && request.is_mutation()) {
+            if let Err(index) = self.dirty.binary_search(&key) {
+                self.dirty.insert(index, key);
+            }
+        } else if request.op == OP_INITIALIZE || request.seals_chunk() || (commit && request.is_mutation()) {
             self.commits += 1;
         }
         Ok(reply)
@@ -475,14 +523,15 @@ impl LogChunkStore {
         request: &LogOpRequest,
         commit: bool,
         dirtied: &mut bool,
+        initialization: Option<(PathBuf, bool)>,
     ) -> Result<LogOpReply, ObjectError> {
         let key = (request.volume, request.chunk);
         let writes_enabled = self.publication_writes;
         let payload_limit = self.publication_payload_limit;
-        let completed_creation = request.version==5 && request.op==OP_INITIALIZE
+        let completed_creation = request.version==5 && request.initializes_chunk()
             && self.native_authority.as_ref().is_some_and(|a| a.is_ready(request.volume,request.chunk));
-        let create = request.is_mutation() && (request.version < 4 || request.op == OP_INITIALIZE);
-        let Some(chunk) = self.chunk(request, create)?
+        let create = request.is_mutation() && (request.version < 4 || request.initializes_chunk());
+        let Some(chunk) = self.chunk(request, create, initialization)?
         else {
             // a chunk this replica has never held: it is empty, and asking creates nothing
             if request.version == 5 || (request.version >= 4 && (request.is_mutation() || matches!(request.op,OP_READ|OP_IDENTITY))) {
@@ -504,7 +553,7 @@ impl LogChunkStore {
                 "publication-aware log protocol is required".into(),
             ));
         }
-        if request.version >= 4 && request.op != OP_INITIALIZE && (request.is_mutation() || matches!(request.op,OP_READ|OP_IDENTITY) || (request.version==5 && request.op==OP_TAIL)) {
+        if request.version >= 4 && !request.initializes_chunk() && (request.is_mutation() || matches!(request.op,OP_READ|OP_IDENTITY) || (request.version==5 && request.op==OP_TAIL)) {
             if chunk.publication_initialization() != request.initialization_tag() {
                 return Err(ObjectError::PreconditionFailed("publication initialization identity differs".into()));
             }
@@ -518,6 +567,17 @@ impl LogChunkStore {
                 chunk.fence_publication(request.epoch).map_err(to_object_error)?;
                 if commit { chunk.commit().map_err(to_object_error)?; } else { *dirtied=true; }
             }
+            OP_APPEND if request.initializes_chunk() && !(completed_creation && chunk.sealed().is_some()) => {
+                chunk.initialize_and_seal_publication(request.epoch,
+                    request.initialization_tag().expect("validated initialization"), &request.data,
+                    request.attempt_tag().expect("validated identified append")).map_err(to_object_error)?;
+            }
+            OP_APPEND if request.seals_chunk() => {
+                // A READY owner already persisted the sealed file's directory
+                // entry. An exact sealed retry only needs record verification.
+                chunk.append_and_seal_publication(request.epoch, request.offset, &request.data,
+                    request.attempt_tag().expect("validated identified append")).map_err(to_object_error)?;
+            }
             OP_APPEND => {
                 if request.version >= 4 {
                     chunk.append_published(request.epoch,request.offset,&request.data,request.attempt_tag().expect("validated identified append"),request.published_length)
@@ -529,7 +589,7 @@ impl LogChunkStore {
                 if commit {
                     chunk.commit().map_err(to_object_error)?;
                 } else {
-                    *dirtied = true;
+                    *dirtied = chunk.needs_sync();
                 }
             }
             OP_SEAL => {

@@ -25,6 +25,11 @@ pub const OP_FENCE: u32 = 8;
 pub const OP_STORAGE: u32 = 9;
 /// Seal: also record the SHA-256 of the sealed bytes.
 pub const FLAG_SEAL_SHA256: u32 = 1;
+pub(crate) const FLAG_APPEND_SEAL: u32 = 2;
+pub(crate) const FLAG_CREATE_SEALED: u32 = 4;
+// An opt-in storage probe keeps ordinary protocol-5 replies byte-compatible.
+const FLAG_PROBE_APPEND_SEAL: u32 = 2;
+const FLAG_PROBE_CREATE_SEALED: u32 = 4;
 /// One record, and one read, carry at most this many bytes.
 pub const MAX_OP_DATA: usize = crate::log_chunk::MAX_RECORD_DATA;
 /// Room for the bounded mutation reply and at least one conservatively sized data record.
@@ -144,6 +149,14 @@ impl LogOpRequest {
     pub fn storage_probe() -> Self {
         Self { version: 5, op: OP_STORAGE, ..Default::default() }
     }
+    /// Probe support for the combined final append and seal without mutating a chunk.
+    pub fn append_seal_storage_probe() -> Self {
+        Self { flags: FLAG_PROBE_APPEND_SEAL, ..Self::storage_probe() }
+    }
+    /// Probe support for creating a sealed chunk in one operation.
+    pub fn create_sealed_storage_probe() -> Self {
+        Self { flags: FLAG_PROBE_CREATE_SEALED, ..Self::storage_probe() }
+    }
     /// Bind a publication operation to its authoritative physical member. No fallback.
     pub fn for_storage(mut self, incarnation: [u8;16], initialization: [u8;16]) -> Self {
         self.version=5;
@@ -164,11 +177,18 @@ impl LogOpRequest {
             OP_APPEND | OP_SEAL | OP_TRUNCATE | OP_INITIALIZE | OP_FENCE
         )
     }
+    pub(crate) fn seals_chunk(&self) -> bool {
+        self.op == OP_SEAL || (self.op == OP_APPEND && matches!(self.flags, FLAG_APPEND_SEAL | FLAG_CREATE_SEALED))
+    }
+    pub(crate) fn initializes_chunk(&self) -> bool {
+        self.op == OP_INITIALIZE || (self.op == OP_APPEND && self.flags == FLAG_CREATE_SEALED)
+    }
     pub fn validate(&self) -> Result<(), ObjectError> {
         if self.version == 5 {
             if self.op == OP_STORAGE {
                 if self.volume != 0 || self.chunk != 0 || self.generation != 0 || self.epoch != 0
-                    || self.offset != 0 || self.length != 0 || self.flags != 0 || !self.data.is_empty()
+                    || self.offset != 0 || self.length != 0
+                    || !matches!(self.flags, 0 | FLAG_PROBE_APPEND_SEAL | FLAG_PROBE_CREATE_SEALED) || !self.data.is_empty()
                     || self.attempt_hi != 0 || self.attempt_lo != 0 || self.published_length != 0
                     || self.initialization_hi != 0 || self.initialization_lo != 0
                     || self.storage_hi != 0 || self.storage_lo != 0 {
@@ -217,7 +237,12 @@ impl LogOpRequest {
                         && !self.data.is_empty()
                         && self.data.len() <= MAX_OP_DATA
                         && self.length == 0
-                        && self.flags == 0
+                        && (self.flags == 0
+                            || (self.version == 5
+                                && (self.flags == FLAG_APPEND_SEAL
+                                    || (self.flags == FLAG_CREATE_SEALED && self.offset == 0))
+                                && self.offset.checked_add(self.data.len() as u64)
+                                    == Some(self.published_length)))
                         && (self.version < 4
                             || self
                                 .offset

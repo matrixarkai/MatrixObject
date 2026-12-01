@@ -383,10 +383,16 @@ impl SegmentedReplicaJournal {
             .take()
             .ok_or_else(|| invalid("replica group has no scalar context"))?;
         let metadata = replica_checkpoint_recovery::encode_scalars(context)?;
-        let mutations: Vec<_> = self.pending.iter().map(Pending::decided).collect();
+        // Enqueue caps each group at MAX_BATCH_EXTENTS. Pass only the queued
+        // mutations to the writer.
+        let mut mutations = [self.pending[0].decided(); MAX_BATCH_EXTENTS];
+        let mutations = &mut mutations[..self.pending.len()];
+        for (mutation, pending) in mutations.iter_mut().zip(&self.pending) {
+            *mutation = pending.decided();
+        }
         let record = self
             .log
-            .append_decided_batch_with_metadata(&mutations, &metadata)?;
+            .append_decided_batch_with_metadata(mutations, &metadata)?;
         if let Some(backing) = &self.backing {
             if let Err(error) = backing.fold(&record) {
                 *self

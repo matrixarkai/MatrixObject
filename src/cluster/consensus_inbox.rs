@@ -13,6 +13,8 @@ use std::time::Duration;
 pub(super) struct WorkerProgress(std::sync::Arc<WorkerObservation>);
 struct WorkerObservation {
     epoch: std::time::Instant,
+    #[cfg(test)]
+    trace_slow_phases: bool,
     phase_and_start: std::sync::atomic::AtomicU64,
     longest_work_phase: std::sync::atomic::AtomicU64,
     deliveries: super::peer_delivery::PeerDeliveryCounters,
@@ -36,6 +38,8 @@ impl WorkerProgress {
     pub(super) fn new() -> Self {
         Self(std::sync::Arc::new(WorkerObservation {
             epoch: std::time::Instant::now(),
+            #[cfg(test)]
+            trace_slow_phases: std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_WORKER").is_some(),
             phase_and_start: std::sync::atomic::AtomicU64::new(WorkerPhase::Starting as u64),
             longest_work_phase: std::sync::atomic::AtomicU64::new(0),
             deliveries: super::peer_delivery::PeerDeliveryCounters::default(),
@@ -53,6 +57,11 @@ impl WorkerProgress {
         if (1..=6).contains(&previous_phase) || previous_phase == WorkerPhase::ApplyOutcome as u64 {
             let duration = now.saturating_sub(previous >> 8);
             self.0.longest_work_phase.fetch_max((duration << 8) | previous_phase, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(test)]
+            if self.0.trace_slow_phases && duration >= 20 {
+                let end_ns = crate::cluster::consensus_checkpoint::checkpoint_clock_ns();
+                eprintln!("NATIVE_WORKER_STALL phase={previous_phase} duration_ms={duration} end_ns={end_ns}");
+            }
         }
     }
     pub(super) fn applying_outcome(&self) -> OutcomeObservation<'_> {
@@ -288,6 +297,7 @@ mod progress_tests {
     fn completed_work_stalls_remain_visible_after_idle_and_shorter_phases() {
         use std::sync::atomic::{AtomicU64, Ordering};
         let worker = WorkerProgress(std::sync::Arc::new(WorkerObservation {
+            trace_slow_phases: false,
             epoch: std::time::Instant::now() - Duration::from_secs(2),
             phase_and_start: AtomicU64::new(WorkerPhase::ApplyReady as u64),
             longest_work_phase: AtomicU64::new(0),

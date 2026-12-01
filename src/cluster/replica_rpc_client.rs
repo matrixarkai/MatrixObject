@@ -110,16 +110,20 @@ pub struct RemoteReplicaClient {
 
 // Owns an exclusive client borrow until its response is consumed or abandoned.
 // Abandoning an incomplete response closes the socket before it can be reused.
+const INLINE_LOG_REPLY_BYTES: usize = 256;
+
 pub(super) struct PendingReplicaReply<'a> {
     client: &'a mut RemoteReplicaClient,
     code: crate::cluster::wire::RequestCode,
     deadline: Instant,
     absolute_deadline: Option<Instant>,
-    request: Option<super::shared_log_append_request::PendingRequestFrame>,
+    request: Option<super::shared_log_append_request::PendingRequestFrame<'a>>,
     request_written: usize,
     header: [u8; HEADER_BYTES],
     header_read: usize,
-    payload: Option<(StatusCode, Vec<u8>)>,
+    payload: Option<(StatusCode, usize)>,
+    inline_payload: [u8; INLINE_LOG_REPLY_BYTES],
+    large_payload: Vec<u8>,
     payload_read: usize,
 }
 impl PendingReplicaReply<'_> {
@@ -231,20 +235,21 @@ impl PendingReplicaReply<'_> {
             })?;
             if self.header_read == HEADER_BYTES && self.payload.is_none() {
                 let (status, length) = self.client.reply_header(&self.header)?;
-                self.payload = Some((status, vec![0; length]));
+                self.payload = Some((status, length));
+                if length > self.inline_payload.len() {
+                    self.large_payload.resize(length, 0);
+                }
             }
-            if let Some((status, payload)) = &self.payload {
-                if self.payload_read == payload.len() {
-                    self.client.writer.set_nonblocking(false).map_err(|error| {
-                        transport_error(
-                            &self.client.endpoint,
-                            "restoring response socket",
-                            &error.to_string(),
-                        )
-                    })?;
+            if let Some((status, length)) = self.payload {
+                if self.payload_read == length {
+                    let payload = if length <= self.inline_payload.len() {
+                        &self.inline_payload[..length]
+                    } else {
+                        &self.large_payload[..]
+                    };
                     return self
                         .client
-                        .decode_reply(self.code, *status, payload)
+                        .decode_reply(self.code, status, payload)
                         .map(Some);
                 }
             }
@@ -254,7 +259,12 @@ impl PendingReplicaReply<'_> {
             let target = if self.header_read < HEADER_BYTES {
                 &mut self.header[self.header_read..]
             } else {
-                &mut self.payload.as_mut().unwrap().1[self.payload_read..]
+                let (_, length) = self.payload.unwrap();
+                if length <= self.inline_payload.len() {
+                    &mut self.inline_payload[self.payload_read..length]
+                } else {
+                    &mut self.large_payload[self.payload_read..]
+                }
             };
             let limit = target.len().min(budget);
             match self.client.reader.read(&mut target[..limit]) {
@@ -370,6 +380,23 @@ impl RemoteReplicaClient {
     /// an established socket with a PID on each end is the observable form of "these
     /// processes are talking to each other".
     pub fn connect(endpoint: &str, options: &ReplicaClientOptions) -> Result<Self, ObjectError> {
+        Self::connect_buffered(endpoint, options, None)
+    }
+
+    pub(in crate::cluster) fn connect_for_native_control(
+        endpoint: &str,
+        options: &ReplicaClientOptions,
+    ) -> Result<Self, ObjectError> {
+        // Staged write and storage control replies are small. Larger reads
+        // still work through BufReader's direct-read path.
+        Self::connect_buffered(endpoint, options, Some(512))
+    }
+
+    fn connect_buffered(
+        endpoint: &str,
+        options: &ReplicaClientOptions,
+        read_capacity: Option<usize>,
+    ) -> Result<Self, ObjectError> {
         let address = if options.deadline.is_some() || options.tls.is_some() {
             endpoint.parse::<SocketAddr>().map_err(|_| {
                 ObjectError::InvalidArgument(
@@ -417,7 +444,10 @@ impl RemoteReplicaClient {
             deadline: options.deadline,
             endpoint: endpoint.to_string(),
             peer: address,
-            reader: BufReader::new(stream),
+            reader: match read_capacity {
+                Some(capacity) => BufReader::with_capacity(capacity, stream),
+                None => BufReader::new(stream),
+            },
             writer,
             max_payload_bytes: options.max_payload_bytes,
             connection_usable: true,
@@ -2071,23 +2101,34 @@ impl RemoteReplicaClient {
             operation_deadline,
         )
     }
-    pub(super) fn begin_shared_log_before(
-        &mut self,
-        frame: super::shared_log_append_request::SharedLogAppendRequest,
+    pub(super) fn begin_shared_log_before<'a>(
+        &'a mut self,
+        frame: super::shared_log_append_request::SharedLogAppendRequest<'a>,
         operation_deadline: Option<Instant>,
-    ) -> Result<PendingReplicaReply<'_>, ObjectError> {
+    ) -> Result<PendingReplicaReply<'a>, ObjectError> {
         self.begin_request_frame(
             crate::cluster::wire::RequestCode::LogOp,
             super::shared_log_append_request::PendingRequestFrame::Shared(frame),
             operation_deadline,
         )
     }
-    fn begin_request_frame(
+    pub(super) fn begin_log_control(
         &mut self,
-        code: crate::cluster::wire::RequestCode,
-        frame: super::shared_log_append_request::PendingRequestFrame,
-        operation_deadline: Option<Instant>,
+        request: &super::log_op::LogOpRequest,
     ) -> Result<PendingReplicaReply<'_>, ObjectError> {
+        use super::shared_log_append_request::{LogControlFrame, PendingRequestFrame};
+        self.begin_request_frame(
+            crate::cluster::wire::RequestCode::LogOp,
+            PendingRequestFrame::LogControl(LogControlFrame::new(request)?),
+            None,
+        )
+    }
+    fn begin_request_frame<'a>(
+        &'a mut self,
+        code: crate::cluster::wire::RequestCode,
+        frame: super::shared_log_append_request::PendingRequestFrame<'a>,
+        operation_deadline: Option<Instant>,
+    ) -> Result<PendingReplicaReply<'a>, ObjectError> {
         if self.catalog.is_some() || !self.connection_usable {
             return Err(transport_error(
                 &self.endpoint,
@@ -2116,6 +2157,8 @@ impl RemoteReplicaClient {
             header: [0; HEADER_BYTES],
             header_read: 0,
             payload: None,
+            inline_payload: [0; INLINE_LOG_REPLY_BYTES],
+            large_payload: Vec::new(),
             payload_read: 0,
         })
     }
@@ -2129,10 +2172,23 @@ impl RemoteReplicaClient {
     }
 
     fn send_request(&mut self, request: &ReplicaRequest) -> Result<(), ObjectError> {
-        let frame = encode_request(request);
+        // Consecutive fan-out requests can share the nonblocking socket mode.
+        self.writer.set_nonblocking(false).map_err(|err| {
+            transport_error(&self.endpoint, "entering blocking request mode", &err.to_string())
+        })?;
+        match request {
+            ReplicaRequest::LogOp(op) if op.data.is_empty() => {
+                let frame = super::shared_log_append_request::LogControlFrame::new(op)?;
+                self.send_request_bytes(frame.as_bytes())
+            }
+            _ => self.send_request_bytes(&encode_request(request)),
+        }
+    }
+
+    fn send_request_bytes(&mut self, frame: &[u8]) -> Result<(), ObjectError> {
         write_before(
             &mut self.writer,
-            &frame,
+            frame,
             exchange_deadline(self.write_timeout, self.deadline)?,
         )
         .map_err(|err| transport_error(&self.endpoint, "sending a request", &err.to_string()))?;
@@ -2153,15 +2209,25 @@ impl RemoteReplicaClient {
             )
         })?;
         let (status, payload_len) = self.reply_header(&header)?;
+        if code == crate::cluster::wire::RequestCode::LogOp && payload_len <= INLINE_LOG_REPLY_BYTES {
+            let mut buffer = [0; INLINE_LOG_REPLY_BYTES];
+            let payload = &mut buffer[..payload_len];
+            self.read_reply_payload(payload, deadline)?;
+            return self.decode_reply(code, status, payload);
+        }
         let mut payload = vec![0u8; payload_len];
-        read_before(&mut self.reader, &mut payload, deadline).map_err(|err| {
+        self.read_reply_payload(&mut payload, deadline)?;
+        self.decode_reply_owned(code, status, payload)
+    }
+
+    fn read_reply_payload(&mut self, payload: &mut [u8], deadline: Instant) -> Result<(), ObjectError> {
+        read_before(&mut self.reader, payload, deadline).map_err(|err| {
             transport_error(
                 &self.endpoint,
                 "reading a response payload",
                 &err.to_string(),
             )
-        })?;
-        self.decode_reply_owned(code, status, payload)
+        })
     }
 
     fn reply_header(
@@ -2283,9 +2349,11 @@ fn read_before(
     deadline: Instant,
 ) -> std::io::Result<()> {
     while !bytes.is_empty() {
-        reader
-            .get_ref()
-            .set_read_timeout(Some(time_left(deadline)?))?;
+        let remaining = time_left(deadline)?;
+        // BufReader returns buffered bytes before it attempts another socket read.
+        if reader.buffer().is_empty() {
+            reader.get_ref().set_read_timeout(Some(remaining))?;
+        }
         let count = match reader.read(bytes) {
             Ok(count) => count,
             Err(error)
@@ -2676,6 +2744,38 @@ mod pending_tests {
         assert!(!client.connection_usable);
         let mut byte = [0];
         assert_eq!(server.read(&mut byte).unwrap(), 0);
+    }
+
+    #[test]
+    fn blocking_exchange_can_follow_reused_fanout_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = RemoteReplicaClient::connect(
+            &listener.local_addr().unwrap().to_string(),
+            &ReplicaClientOptions::default(),
+        ).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        server.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let worker = std::thread::spawn(move || {
+            let ping = encode_request(&ReplicaRequest::Ping);
+            let mut input = vec![0; ping.len()];
+            for _ in 0..3 {
+                server.read_exact(&mut input).unwrap();
+                assert_eq!(input, ping);
+                std::thread::sleep(Duration::from_millis(10));
+                server.write_all(&crate::cluster::message::encode_reply(
+                    &ReplicaReply::Pong { page_count: 7 },
+                )).unwrap();
+            }
+        });
+        for _ in 0..2 {
+            let reply = client.begin_standalone(&ReplicaRequest::Ping).unwrap().finish().unwrap();
+            assert!(matches!(reply, ReplicaReply::Pong { page_count: 7 }));
+        }
+        assert!(matches!(
+            client.call_one(&ReplicaRequest::Ping).unwrap(),
+            ReplicaReply::Pong { page_count: 7 }
+        ));
+        worker.join().unwrap();
     }
 
     #[test]

@@ -21,6 +21,7 @@ use crate::chunk_manifest::ChunkManifest;
 use crate::object_manifest::{catalog_full, catalog_image_too_large, frame, unframe, MAX_OBJECTS};
 use crate::{ObjectError, ObjectId};
 use prost::Message;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 /// The most objects a catalog may hold: the same ceiling as the page-mode catalog.
@@ -76,9 +77,12 @@ impl ChunkOutcome {
         if self.format_version != OUTCOME_FORMAT {
             return Err(invalid("unsupported chunk outcome version"));
         }
-        let after = self.after()?;
+        Self::validate_transition(self.before.as_ref(), self.after()?)
+    }
+
+    fn validate_transition(before: Option<&ChunkManifest>, after: &ChunkManifest) -> Result<(), ObjectError> {
         after.validate()?;
-        let expected = match &self.before {
+        let expected = match before {
             Some(before) => {
                 before.validate()?;
                 if before.bucket != after.bucket || before.key != after.key {
@@ -125,6 +129,13 @@ pub struct ChunkCatalog {
     revision: u64,
     /// The image bound; the default unless a test lowers it.
     image_limit: Option<usize>,
+}
+
+pub(crate) struct PreparedChunkPublication {
+    id: ObjectId,
+    manifest: ChunkManifest,
+    replaced: usize,
+    encoded: usize,
 }
 
 /// Two catalogs are equal when they hold the same manifests. The revision is bookkeeping (a decoded
@@ -186,12 +197,22 @@ impl ChunkCatalog {
     pub fn check(&self, outcome: &ChunkOutcome, admission: Option<usize>) -> Result<bool, ObjectError> {
         outcome.validate()?;
         let after = outcome.after()?;
-        let id = after.object_id();
-        let stored = self.objects.get(&id);
+        self.check_manifest(&after.object_id(), outcome.before.as_ref(), after, admission)
+            .map(|sizes| sizes.is_some())
+    }
+
+    fn check_manifest(
+        &self,
+        id: &ObjectId,
+        before: Option<&ChunkManifest>,
+        after: &ChunkManifest,
+        admission: Option<usize>,
+    ) -> Result<Option<(usize, usize)>, ObjectError> {
+        let stored = self.objects.get(id);
         if stored.is_some_and(|stored| **stored == *after) {
-            return Ok(false);
+            return Ok(None);
         }
-        if stored.map(|stored| stored.as_ref()) != outcome.before.as_ref() {
+        if stored.map(|stored| stored.as_ref()) != before {
             return Err(ObjectError::PreconditionFailed("chunk manifest prior state mismatch".into()));
         }
         if stored.is_none() {
@@ -205,26 +226,57 @@ impl ChunkCatalog {
             }
         }
         let replaced = stored.map_or(0, |stored| stored.encoded_len());
-        let grown = self.body_bytes - replaced + after.encoded_len();
+        let encoded = after.encoded_len();
+        let grown = self.body_bytes - replaced + encoded;
         if grown + IMAGE_HEADER_ALLOWANCE > self.image_limit() {
             return Err(catalog_image_too_large());
         }
-        Ok(true)
+        Ok(Some((replaced, encoded)))
     }
 
     /// Apply a committed outcome. Returns whether the catalog changed.
     pub fn apply(&mut self, outcome: &ChunkOutcome) -> Result<bool, ObjectError> {
-        if !self.check(outcome, None)? {
-            return Ok(false);
+        outcome.validate()?;
+        let after = outcome.after()?;
+        self.apply_manifest(after.object_id(), outcome.before.as_ref(), Cow::Borrowed(after))
+    }
+
+    pub(crate) fn prepare_publication(
+        &self,
+        id: &ObjectId,
+        before: Option<&ChunkManifest>,
+        after: ChunkManifest,
+        admission: Option<usize>,
+    ) -> Result<Option<PreparedChunkPublication>, ObjectError> {
+        ChunkOutcome::validate_transition(before, &after)?;
+        if id.bucket.as_str() != after.bucket || id.key.as_str() != after.key {
+            return Err(invalid("chunk publication does not match the catalog key"));
         }
-        let after = outcome.after()?.clone();
-        let id = after.object_id();
-        let replaced = self.objects.get(&id).map_or(0, |stored| stored.encoded_len());
-        let encoded = after.encoded_len();
+        Ok(self.check_manifest(id, before, &after, admission)?.map(|(replaced, encoded)| {
+            PreparedChunkPublication { id: id.clone(), manifest: after, replaced, encoded }
+        }))
+    }
+
+    pub(crate) fn install_publication(&mut self, publication: PreparedChunkPublication) {
+        let PreparedChunkPublication { id, manifest, replaced, encoded } = publication;
         self.body_bytes = self.body_bytes - replaced + encoded;
         self.framed_bytes = self.framed_bytes - entry_size(replaced) + entry_size(encoded);
-        self.objects.insert(id, Arc::new(after));
+        self.objects.insert(id, Arc::new(manifest));
         self.revision += 1;
+    }
+
+    fn apply_manifest(
+        &mut self,
+        id: ObjectId,
+        before: Option<&ChunkManifest>,
+        after: Cow<'_, ChunkManifest>,
+    ) -> Result<bool, ObjectError> {
+        let Some((replaced, encoded)) = self.check_manifest(&id, before, &after, None)? else {
+            return Ok(false);
+        };
+        self.install_publication(PreparedChunkPublication {
+            id, manifest: after.into_owned(), replaced, encoded,
+        });
         Ok(true)
     }
 

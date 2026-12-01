@@ -14,6 +14,59 @@ use std::time::{Duration, Instant};
 const HELPER: &str = "cluster::meta_server::native_object_path_tests::native_object_process_node";
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(target_os = "linux")]
+pub(crate) mod allocation_measurement {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNTS: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
+    }
+
+    struct MeasuredSystem;
+
+    #[global_allocator]
+    static ALLOCATOR: MeasuredSystem = MeasuredSystem;
+
+    fn record(size: usize) {
+        let _ = COUNTS.try_with(|counts| {
+            if let Some((calls, bytes)) = counts.get() {
+                counts.set(Some((calls + 1, bytes + size as u64)));
+            }
+        });
+    }
+
+    // SAFETY: every allocation uses System with the original pointer and layout.
+    unsafe impl GlobalAlloc for MeasuredSystem {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            record(layout.size());
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            record(layout.size());
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            record(size);
+            unsafe { System.realloc(ptr, layout, size) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    pub(crate) fn start() {
+        COUNTS.set(Some((0, 0)));
+    }
+
+    pub(crate) fn finish() -> (u64, u64) {
+        COUNTS.take().unwrap()
+    }
+}
+
 #[test]
 #[ignore = "owned child process entry"]
 fn native_object_process_node() {
@@ -100,7 +153,9 @@ fn native_object_process_node() {
             peers,
             directory,
             request_timeout: Duration::from_secs(3),
-            checkpoint_after_bytes: 1024,
+            checkpoint_after_bytes: std::env::var("MATRIXOBJECT_NATIVE_PROCESS_CHECKPOINT_BYTES")
+                .map(|value| value.parse().unwrap())
+                .unwrap_or(1024),
             bootstrap_voters: None,
             peer_tls: None,
             wal_zero_fill_bytes: None,
@@ -128,7 +183,12 @@ impl ServerProcess {
             .append(true)
             .open(&log)
             .unwrap();
-        let mut child = Command::new(std::env::current_exe().unwrap())
+        let executable = if role == "data" && id == 3 {
+            std::env::var_os("MATRIXOBJECT_NATIVE_LEGACY_TEST_BIN").map(PathBuf::from)
+        } else {
+            None
+        };
+        let mut child = Command::new(executable.unwrap_or_else(|| std::env::current_exe().unwrap()))
             .args([
                 "--exact",
                 HELPER,
@@ -205,10 +265,10 @@ pub(crate) struct Cluster {
 }
 impl Cluster {
     pub(crate) fn new() -> Self {
-        Self::with_append_gate(None)
+        Self::with_operation_gate(None)
     }
-    fn with_append_gate(
-        gate: Option<std::sync::Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>>,
+    fn with_operation_gate(
+        gate: Option<(u32, std::sync::Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>)>,
     ) -> Self {
         let root = std::env::temp_dir().join(format!(
             "native-object-processes-{}-{}",
@@ -232,7 +292,7 @@ impl Cluster {
                 "",
             ));
         }
-        let data = if let Some(gate) = gate {
+        let data = if let Some((operation, gate)) = gate {
             result.proxies = result
                 .data
                 .iter()
@@ -242,7 +302,7 @@ impl Cluster {
                         0,
                         false,
                         Some(std::sync::Arc::clone(&gate)),
-                        crate::cluster::log_op::OP_APPEND,
+                        operation,
                     )
                 })
                 .collect();
@@ -331,6 +391,284 @@ impl Drop for Cluster {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn cluster_write_bytes(cluster: &Cluster) -> (u64, u64) {
+    let sum = |nodes: &[ServerProcess]| {
+        nodes.iter().map(|node| {
+            std::fs::read_to_string(format!("/proc/{}/io", node.child.id()))
+                .unwrap()
+                .lines()
+                .find_map(|line| line.strip_prefix("write_bytes:"))
+                .expect("Linux process I/O accounting is incomplete")
+                .trim()
+                .parse::<u64>()
+                .unwrap()
+        }).sum()
+    };
+    (sum(&cluster.data), sum(&cluster.meta))
+}
+
+#[test]
+#[ignore = "release-mode publication benchmark with six journal-backed processes"]
+fn measure_native_publication_at_growing_catalogs() {
+    const SAMPLES: usize = 256;
+    let paired = std::env::var_os("MATRIXOBJECT_NATIVE_PAIRED_PUBLICATION").is_some();
+    let trace_checkpoints = std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_CHECKPOINTS").is_some();
+    let mut traced_publications = Vec::new();
+    #[cfg(target_os = "linux")]
+    let measure_allocations = std::env::var_os("MATRIXOBJECT_NATIVE_MEASURE_ALLOCATIONS").is_some();
+    let cluster = Cluster::new();
+    let mut client = cluster.client();
+    let body = [71; 4096];
+    let mut count = 0usize;
+    let catalogs: &[usize] = if std::env::var_os("MATRIXOBJECT_NATIVE_EXTENDED_CATALOG").is_some() {
+        &[128, 1024, 4096, 8192]
+    } else {
+        &[128, 1024, 4096]
+    };
+    for &corpus in catalogs {
+        let mut modes: [[Vec<u128>; 10]; 2] =
+            std::array::from_fn(|_| std::array::from_fn(|_| Vec::with_capacity(SAMPLES)));
+        #[cfg(target_os = "linux")]
+        let mut writes = [(0, 0); 2];
+        #[cfg(target_os = "linux")]
+        let mut allocations = [(0, 0); 2];
+        while count < corpus + SAMPLES {
+            #[cfg(target_os = "linux")]
+            let before = (count >= corpus).then(|| cluster_write_bytes(&cluster));
+            let mode = usize::from(paired && count >= corpus && (count - corpus) % 2 == 1);
+            let key = format!("sealed-object-{count:08}");
+            let attempt = (count as u128 + 1).to_le_bytes();
+            let mut nonce = [0; 32];
+            nonce[..16].copy_from_slice(&attempt);
+            let start = Instant::now();
+            let trace_start = (trace_checkpoints && count >= corpus)
+                .then(crate::cluster::consensus_checkpoint::checkpoint_clock_ns);
+            let mut stage = client.begin("bucket", &key, "writer", nonce, body.len() as u64, None, 120_000).unwrap();
+            let begun = Instant::now();
+            let owned = client.allocate(&mut stage, "native-group", body.len() as u64).unwrap();
+            let allocated = Instant::now();
+            #[cfg(target_os = "linux")]
+            if measure_allocations && count >= corpus {
+                allocation_measurement::start();
+            }
+            let [connect, initialize, capability, append] = client
+                .measure_sealed_chunk_write(&stage, &owned, &body, attempt, mode == 0)
+                .unwrap();
+            #[cfg(target_os = "linux")]
+            if measure_allocations && count >= corpus {
+                let (calls, bytes) = allocation_measurement::finish();
+                allocations[mode].0 += calls;
+                allocations[mode].1 += bytes;
+            }
+            let written = Instant::now();
+            let published = client.publish(&stage, false).unwrap();
+            let finished = Instant::now();
+            if let Some(start_ns) = trace_start {
+                traced_publications.push((
+                    count,
+                    start_ns,
+                    crate::cluster::consensus_checkpoint::checkpoint_clock_ns(),
+                    (finished - start).as_nanos(),
+                ));
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(before) = before {
+                let after = cluster_write_bytes(&cluster);
+                writes[mode].0 += after.0 - before.0;
+                writes[mode].1 += after.1 - before.1;
+            }
+            assert_eq!(published.manifest.length, body.len() as u64);
+            assert_eq!(published.manifest.extents.len(), 1);
+            if count >= corpus {
+                let timings = [
+                    begun - start, allocated - begun, written - allocated,
+                    finished - written, finished - start, connect, initialize, capability, append,
+                ];
+                for (samples, elapsed) in modes[mode].iter_mut().zip(timings) {
+                    samples.push(elapsed.as_nanos());
+                }
+            }
+            count += 1;
+            if count % 256 == 0 {
+                eprintln!("NATIVE_PUBLICATION_PROGRESS objects={count}");
+            }
+        }
+        for index in corpus..corpus + SAMPLES {
+            let key = format!("sealed-object-{index:08}");
+            let start = Instant::now();
+            let pin = client.pin("bucket", &key, 120_000).unwrap();
+            let read = client.read_range(&pin, 0, body.len()).unwrap();
+            client.close_pin(&pin).unwrap();
+            let mode = usize::from(paired && (index - corpus) % 2 == 1);
+            modes[mode][9].push(start.elapsed().as_nanos());
+            assert_eq!(read, body);
+        }
+        for (mode, samples) in modes.into_iter().enumerate().take(if paired { 2 } else { 1 }) {
+            let mode_name = if mode == 0 { "one_flush" } else { "separate" };
+            let expected = if paired { SAMPLES / 2 } else { SAMPLES };
+            #[cfg(target_os = "linux")]
+            if measure_allocations {
+                eprintln!("NATIVE_PUBLICATION_ALLOCATIONS corpus={corpus} mode={mode_name} samples={expected} calls={} requested_bytes={}",
+                    allocations[mode].0, allocations[mode].1);
+            }
+            #[cfg(target_os = "linux")]
+            eprintln!("NATIVE_PUBLICATION_IO corpus={corpus} mode={mode_name} data_write_bytes={} metadata_write_bytes={} logical_bytes={}",
+                writes[mode].0, writes[mode].1, expected * body.len());
+            for (phase, mut samples) in [
+                "begin", "allocate", "write", "seal_and_publish", "total",
+                "write_route_and_connect", "write_initialize", "write_capability", "write_append",
+                "pin_read_close",
+            ].into_iter().zip(samples) {
+                assert_eq!(samples.len(), expected);
+                samples.sort_unstable();
+                let percentile = |p: usize| samples[(expected * p).div_ceil(100) - 1];
+                eprintln!("NATIVE_PUBLICATION_CORPUS corpus={corpus} mode={mode_name} phase={phase} samples={expected} p50_ns={} p95_ns={} p99_ns={} max_ns={}",
+                    percentile(50), percentile(95), percentile(99), samples[expected - 1]);
+            }
+        }
+    }
+    if trace_checkpoints {
+        for node in cluster.meta.iter().chain(&cluster.data) {
+            let log = std::fs::read_to_string(node.root.join("process.stderr")).unwrap();
+            for event in log.lines().filter_map(|line| line.strip_prefix("NATIVE_CHECKPOINT ")) {
+                let fields: Vec<_> = event.split_ascii_whitespace().collect();
+                let start: u128 = fields[3].parse().unwrap();
+                let end: u128 = fields[4].parse().unwrap();
+                let overlap: Vec<_> = traced_publications.iter()
+                    .filter(|&&(_, from, to, _)| from < end && start < to)
+                    .map(|&(object, _, _, duration)| (object, duration))
+                    .collect();
+                eprintln!("NATIVE_CHECKPOINT_OVERLAP node={} event={event} elapsed_ns={} object_and_publication_ns={overlap:?}",
+                    node.id, end.saturating_sub(start));
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "release-mode publication benchmark with two independent six-process clusters"]
+fn measure_native_publication_at_interleaved_catalogs() {
+    let large_corpus = std::env::var("MATRIXOBJECT_NATIVE_TEST_LARGE_CORPUS")
+        .map(|value| value.parse().unwrap())
+        .unwrap_or(8192);
+    let sizes = [128, large_corpus];
+    const PAIRS: usize = 256;
+    const BODY_BYTES: usize = 4096;
+    let trace_worker = std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_WORKER").is_some();
+    const PHASES: [&str; 8] = [
+        "total", "begin", "allocate", "write", "publish",
+        "publish_route", "publish_verify", "publish_commit",
+    ];
+    let publish = |client: &mut NativeObjectClient, index: usize| {
+        let body = [71; BODY_BYTES];
+        let key = format!("paired-object-{index:08}");
+        let attempt = (index as u128 + 1).to_le_bytes();
+        let mut nonce = [0; 32];
+        nonce[..16].copy_from_slice(&attempt);
+        let start = Instant::now();
+        let mut stage = client.begin("bucket", &key, "writer", nonce, body.len() as u64, None, 120_000).unwrap();
+        let begun = Instant::now();
+        let owned = client.allocate(&mut stage, "native-group", body.len() as u64).unwrap();
+        let writing = Instant::now();
+        client.write_sealed_chunk(&stage, &owned, &body, attempt).unwrap();
+        let written = Instant::now();
+        let (published, [route, verify, commit]) = client.measure_publish(&stage).unwrap();
+        let finished = Instant::now();
+        assert_eq!(published.manifest.length, body.len() as u64);
+        assert_eq!(published.manifest.extents.len(), 1);
+        [finished - start, begun - start, writing - begun, written - writing,
+            finished - written, route, verify, commit]
+            .map(|duration| duration.as_nanos() as i128)
+    };
+
+    let large = Cluster::new();
+    let mut large_client = large.client();
+    for index in 0..sizes[1] {
+        publish(&mut large_client, index);
+        if (index + 1) % 1024 == 0 {
+            eprintln!("NATIVE_INTERLEAVED_PREFILL objects={}", index + 1);
+        }
+    }
+    let small = Cluster::new();
+    let mut small_client = small.client();
+    for index in 0..sizes[0] {
+        publish(&mut small_client, index);
+    }
+    let clients = [&mut small_client, &mut large_client];
+    let mut samples = [[[0; PAIRS]; PHASES.len()]; 3];
+    let mut wall_spans = [[(0, 0); PAIRS]; 2];
+    #[cfg(target_os = "linux")]
+    let writes_before = [&small, &large].map(cluster_write_bytes);
+    #[cfg(target_os = "linux")]
+    let mut allocations = [(0, 0); 2];
+    for pair in 0..PAIRS {
+        for cohort in [pair % 2, 1 - pair % 2] {
+            if trace_worker {
+                wall_spans[cohort][pair].0 = crate::cluster::consensus_checkpoint::checkpoint_clock_ns();
+            }
+            #[cfg(target_os = "linux")]
+            allocation_measurement::start();
+            let timings = publish(clients[cohort], sizes[cohort] + pair);
+            if trace_worker {
+                wall_spans[cohort][pair].1 = crate::cluster::consensus_checkpoint::checkpoint_clock_ns();
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let (calls, bytes) = allocation_measurement::finish();
+                allocations[cohort].0 += calls;
+                allocations[cohort].1 += bytes;
+            }
+            for (phase, elapsed) in timings.into_iter().enumerate() {
+                samples[cohort][phase][pair] = elapsed;
+            }
+        }
+        for phase in 0..PHASES.len() {
+            samples[2][phase][pair] = samples[1][phase][pair] - samples[0][phase][pair];
+        }
+    }
+    #[cfg(target_os = "linux")]
+    for (cohort, cluster) in [&small, &large].into_iter().enumerate() {
+        let (data, metadata) = cluster_write_bytes(cluster);
+        let (data_before, metadata_before) = writes_before[cohort];
+        let (calls, bytes) = allocations[cohort];
+        eprintln!("NATIVE_INTERLEAVED_COST corpus={} samples={PAIRS} allocation_calls={calls} allocation_bytes={bytes} data_write_bytes={} metadata_write_bytes={} logical_bytes={}",
+            sizes[cohort], data - data_before, metadata - metadata_before, PAIRS * BODY_BYTES);
+    }
+    for (cohort, (corpus, by_phase)) in sizes.into_iter().zip(&samples[..2]).enumerate() {
+        let mut slowest: [usize; PAIRS] = std::array::from_fn(|index| index);
+        slowest.sort_unstable_by_key(|&pair| std::cmp::Reverse(by_phase[0][pair]));
+        for &pair in &slowest[..5] {
+            let [total, begin, allocate, write, publish, route, verify, commit] =
+                by_phase.map(|times| times[pair]);
+            eprintln!("NATIVE_INTERLEAVED_TAIL corpus={corpus} pair={pair} total_ns={total} begin_ns={begin} allocate_ns={allocate} write_ns={write} publish_ns={publish} publish_route_ns={route} publish_verify_ns={verify} publish_commit_ns={commit}");
+            if trace_worker {
+                let (start, end) = wall_spans[cohort][pair];
+                eprintln!("NATIVE_INTERLEAVED_TAIL_SPAN corpus={corpus} pair={pair} start_ns={start} end_ns={end}");
+            }
+        }
+    }
+    let labels = [sizes[0].to_string(), sizes[1].to_string(), format!("{}_minus_{}", sizes[1], sizes[0])];
+    for (cohort, by_phase) in labels.into_iter().zip(samples) {
+        for (phase, mut times) in PHASES.into_iter().zip(by_phase) {
+            times.sort_unstable();
+            let percentile = |p: usize| times[(PAIRS * p).div_ceil(100) - 1];
+            eprintln!("NATIVE_INTERLEAVED cohort={cohort} phase={phase} samples={PAIRS} p50_ns={} p95_ns={} p99_ns={} max_ns={}",
+                percentile(50), percentile(95), percentile(99), times[PAIRS - 1]);
+        }
+    }
+    if trace_worker {
+        for (corpus, cluster) in sizes.into_iter().zip([&small, &large]) {
+            for node in &cluster.meta {
+                let log = std::fs::read_to_string(node.root.join("process.stderr")).unwrap();
+                for event in log.lines().filter(|line| line.starts_with("NATIVE_WORKER_STALL ")) {
+                    eprintln!("NATIVE_INTERLEAVED_VOTER corpus={corpus} node={} {event}", node.id);
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn native_object_stages_pins_and_data_only_appends_survive_six_process_restarts() {
     let mut cluster = Cluster::new();
@@ -411,6 +749,10 @@ fn native_object_stages_pins_and_data_only_appends_survive_six_process_restarts(
     );
     assert_eq!(writer.pending_identity(), Some(identity));
     cluster.data[2].restart();
+    assert!(matches!(
+        writer.append(&[81; 4096], identity),
+        Err(NativeObjectError::Unknown(ref error)) if error.to_string().contains("pending append bytes changed")
+    ));
     assert_eq!(
         writer.append(&body, identity).unwrap(),
         expected.len() as u64 + body.len() as u64
@@ -625,6 +967,8 @@ fn native_stage_prefixes_are_sealed_before_more_chunks_are_written() {
     assert_eq!(client.metadata_position().unwrap(), before);
     let pin = client.pin("bucket", "bounded-stage", 120_000).unwrap();
     assert_eq!(client.length(&pin).unwrap(), expected.len() as u64);
+    let crossing = chunk_bytes - 2;
+    assert_eq!(client.read_range(&pin, crossing as u64, 4).unwrap(), expected[crossing..crossing + 4]);
     assert_eq!(
         client.read_range(&pin, 0, expected.len()).unwrap(),
         expected
@@ -636,7 +980,9 @@ fn native_stage_prefixes_are_sealed_before_more_chunks_are_written() {
 #[test]
 fn native_staged_write_reaches_every_member_before_waiting_for_any_acknowledgment() {
     let gate = std::sync::Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
-    let cluster = Cluster::with_append_gate(Some(std::sync::Arc::clone(&gate)));
+    let cluster = Cluster::with_operation_gate(Some((
+        crate::cluster::log_op::OP_APPEND, std::sync::Arc::clone(&gate),
+    )));
     let mut client = cluster.client();
     let body = vec![53; 8192];
     let mut stage = client
@@ -698,6 +1044,52 @@ fn native_staged_write_reaches_every_member_before_waiting_for_any_acknowledgmen
     );
     client.close_pin(&pin).unwrap();
     println!("NATIVE_STAGE_FANOUT_EVIDENCE metadata=3 data=3 required_acks=3 prefix_metadata_commits=0 sealed_retry=passed foreign_attempt=refused exact_bytes=8196");
+}
+
+#[test]
+fn native_allocation_and_publication_fan_out_before_waiting_for_replies() {
+    use crate::cluster::log_op::{OP_INITIALIZE, OP_SEAL, OP_STORAGE, OP_TAIL};
+    use std::sync::{Arc, Condvar, Mutex};
+    for operation in [OP_STORAGE, OP_INITIALIZE, OP_TAIL, OP_SEAL] {
+        let gate = Arc::new((Mutex::new(0), Condvar::new()));
+        let cluster = Cluster::with_operation_gate(Some((operation, Arc::clone(&gate))));
+        let mut client = cluster.client();
+        let body = [19; 4096];
+        let mut stage = client.begin("bucket", "parallel-publication", "writer",
+            [1; 32], body.len() as u64, None, 120_000).unwrap();
+        let owned = client.allocate(&mut stage, "native-group", body.len() as u64).unwrap();
+        if operation == OP_STORAGE {
+            assert_eq!(*gate.0.lock().unwrap(), 3);
+            continue;
+        }
+        client.write_chunk(&stage, &owned, &body, [2; 16]).unwrap();
+        let published = client.publish(&stage, false).unwrap();
+        assert_eq!(published.manifest.length, body.len() as u64);
+        assert_eq!(*gate.0.lock().unwrap(), 3);
+    }
+}
+
+#[test]
+#[ignore = "requires a protocol-5 test binary predating combined append and seal"]
+fn native_sealed_publication_falls_back_with_one_legacy_replica() {
+    use crate::cluster::log_op::OP_SEAL;
+    use std::sync::{Arc, Condvar, Mutex};
+
+    assert!(std::env::var_os("MATRIXOBJECT_NATIVE_LEGACY_TEST_BIN").is_some());
+    let gate = Arc::new((Mutex::new(0), Condvar::new()));
+    let cluster = Cluster::with_operation_gate(Some((OP_SEAL, Arc::clone(&gate))));
+    let mut client = cluster.client();
+    let body = [61; 4096];
+    let mut stage = client
+        .begin("bucket", "mixed-replicas", "writer", [1; 32], body.len() as u64, None, 120_000)
+        .unwrap();
+    let owned = client.allocate(&mut stage, "native-group", body.len() as u64).unwrap();
+    client.write_sealed_chunk(&stage, &owned, &body, [2; 16]).unwrap();
+    assert_eq!(*gate.0.lock().unwrap(), 3, "all replicas must take the separate seal path");
+    client.publish(&stage, false).unwrap();
+    let pin = client.pin("bucket", "mixed-replicas", 120_000).unwrap();
+    assert_eq!(client.read_range(&pin, 0, body.len()).unwrap(), body);
+    client.close_pin(&pin).unwrap();
 }
 
 #[test]

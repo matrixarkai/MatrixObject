@@ -5,18 +5,21 @@ use std::io::{self, IoSlice, Write};
 
 pub(super) fn write_record_parts(
     writer: &mut impl Write,
-    mut header: &[u8],
-    mut data: &[u8],
+    header: &[u8],
+    data: &[u8],
 ) -> io::Result<()> {
-    while !header.is_empty() || !data.is_empty() {
-        let parts = [IoSlice::new(header), IoSlice::new(data)];
-        match writer.write_vectored(&parts) {
+    write_parts(writer, &mut [IoSlice::new(header), IoSlice::new(data)])
+}
+
+pub(super) fn write_parts(
+    writer: &mut impl Write,
+    mut parts: &mut [IoSlice<'_>],
+) -> io::Result<()> {
+    IoSlice::advance_slices(&mut parts, 0);
+    while !parts.is_empty() {
+        match writer.write_vectored(parts) {
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-            Ok(written) => {
-                let header_bytes = written.min(header.len());
-                header = &header[header_bytes..];
-                data = &data[written - header_bytes..];
-            }
+            Ok(written) => IoSlice::advance_slices(&mut parts, written),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
         }
@@ -189,7 +192,8 @@ mod tests {
         chunk.file = std::fs::OpenOptions::new()
             .write(true)
             .open("/dev/full")
-            .unwrap();
+            .unwrap()
+            .into();
         assert!(chunk.append(1, 0, b"abc").is_err());
         assert!(chunk.failed);
         assert_eq!(chunk.length(), 0);

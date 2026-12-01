@@ -31,8 +31,10 @@
 //! Any write or sync failure makes this handle unavailable until it is reopened and recovered.
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
-use std::io::{self, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::io;
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 use std::sync::Arc;
 
 #[path = "log_chunk_resident_data.rs"]
@@ -157,6 +159,38 @@ pub(crate) fn crc32c_update_stored(crc: u32, data: &[u8]) -> u32 {
     crc32c_update(crc, data)
 }
 
+fn crc32c_update_pair(record: u32, total: u32, data: &[u8]) -> (u32, u32) {
+    if record == total {
+        let crc = crc32c_update_stored(record, data);
+        return (crc, crc);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if data.len() >= 8 && std::arch::is_x86_feature_detected!("sse4.2") {
+        // SAFETY: runtime detection establishes the instruction set before entry.
+        return unsafe { crc32c_update_pair_sse42(record, total, data) };
+    }
+    (crc32c_update(record, data), crc32c_update(total, data))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.2")]
+unsafe fn crc32c_update_pair_sse42(record: u32, total: u32, data: &[u8]) -> (u32, u32) {
+    use std::arch::x86_64::{_mm_crc32_u64, _mm_crc32_u8};
+    let (mut record, mut total) = (u64::from(!record), u64::from(!total));
+    let mut words = data.chunks_exact(8);
+    for word in &mut words {
+        let word = u64::from_le_bytes(word.try_into().unwrap());
+        record = _mm_crc32_u64(record, word);
+        total = _mm_crc32_u64(total, word);
+    }
+    let (mut record, mut total) = (record as u32, total as u32);
+    for &byte in words.remainder() {
+        record = _mm_crc32_u8(record, byte);
+        total = _mm_crc32_u8(total, byte);
+    }
+    (!record, !total)
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse4.2")]
 unsafe fn crc32c_update_sse42(crc: u32, data: &[u8]) -> u32 {
@@ -234,7 +268,7 @@ impl Header {
         } else {
             36
         };
-        let crc = crc32c(&out[..crc_at]);
+        let crc = crc32c_stored_record(&out[..crc_at]);
         out[crc_at..crc_at + 4].copy_from_slice(&crc.to_le_bytes());
         out
     }
@@ -313,15 +347,47 @@ impl Header {
 
 /// Where the bytes `[logical, logical + len)` of the chunk sit in the file: the start of one
 /// record's data. A truncate can only cut a record short, so the visible bytes are a prefix of it;
-/// `record_len` and `data_crc` still describe the whole record, which is what a read checks.
+/// The stored record length and `data_crc` still describe the whole record, which a read checks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Extent {
     logical: u64,
     file_pos: u64,
     len: u32,
-    record_len: u32,
+    record_size: u32,
     data_crc: u32,
-    header_len: u8,
+    prefix_crc: u32,
+}
+impl Extent {
+    // Record lengths fit in 24 bits. The high byte holds the header length
+    // so adding the prefix checksum does not grow the resident extent index.
+    const RECORD_LEN_MASK: u32 = (1 << 24) - 1;
+
+    fn new(header: &Header, file_pos: u64, prefix_crc: u32) -> Self {
+        const { assert!(MAX_RECORD_DATA <= Extent::RECORD_LEN_MASK as usize) };
+        Self {
+            logical: header.offset,
+            file_pos,
+            len: header.length,
+            record_size: header.length | ((header.encoded_len() as u32) << 24),
+            data_crc: header.data_crc,
+            prefix_crc,
+        }
+    }
+    fn record_len(&self) -> u32 {
+        self.record_size & Self::RECORD_LEN_MASK
+    }
+    fn header_len(&self) -> u8 {
+        (self.record_size >> 24) as u8
+    }
+}
+
+type RecordKey = (Arc<Path>, u64);
+
+struct CachedRecord {
+    key: RecordKey,
+    data: Arc<Vec<u8>>,
+    older: Option<usize>,
+    newer: Option<usize>,
 }
 
 /// The records of sealed chunks that were read lately, shared by every chunk of one node and
@@ -330,18 +396,20 @@ struct Extent {
 pub struct RecordCache {
     cap_bytes: usize,
     bytes: usize,
-    tick: u64,
-    entries: HashMap<(Arc<Path>, u64), (Arc<Vec<u8>>, u64)>,
-    order: BTreeMap<u64, (Arc<Path>, u64)>,
+    entries: HashMap<RecordKey, usize>,
+    records: Vec<CachedRecord>,
+    oldest: Option<usize>,
+    newest: Option<usize>,
 }
 impl RecordCache {
     pub fn new(cap_bytes: usize) -> Self {
         Self {
             cap_bytes,
             bytes: 0,
-            tick: 0,
             entries: HashMap::new(),
-            order: BTreeMap::new(),
+            records: Vec::new(),
+            oldest: None,
+            newest: None,
         }
     }
     pub fn cap_bytes(&self) -> usize {
@@ -358,35 +426,81 @@ impl RecordCache {
         self.entries.is_empty()
     }
     fn get(&mut self, path: &Arc<Path>, file_pos: u64) -> Option<Arc<Vec<u8>>> {
-        self.tick += 1;
-        let tick = self.tick;
-        let key = (Arc::clone(path), file_pos);
-        let (data, used) = self.entries.get_mut(&key)?;
-        self.order.remove(used);
-        *used = tick;
-        self.order.insert(tick, key);
-        Some(Arc::clone(data))
+        let slot = *self.entries.get(&(Arc::clone(path), file_pos))?;
+        if self.newest != Some(slot) {
+            self.unlink(slot);
+            self.link_newest(slot);
+        }
+        Some(Arc::clone(&self.records[slot].data))
     }
     fn insert(&mut self, path: &Arc<Path>, file_pos: u64, data: Arc<Vec<u8>>) {
         if data.len() > self.cap_bytes {
             return;
         }
-        while self.bytes + data.len() > self.cap_bytes {
-            let Some((_, oldest)) = self.order.pop_first() else {
-                break;
-            };
-            if let Some((evicted, _)) = self.entries.remove(&oldest) {
-                self.bytes -= evicted.len();
+        let key = (Arc::clone(path), file_pos);
+        if let Some(&slot) = self.entries.get(&key) {
+            self.remove(slot);
+        }
+        while self.bytes > self.cap_bytes - data.len() {
+            self.remove(self.oldest.expect("cached bytes have an oldest record"));
+        }
+        let slot = self.records.len();
+        self.bytes += data.len();
+        self.entries.insert(key.clone(), slot);
+        self.records.push(CachedRecord {
+            key,
+            data,
+            older: None,
+            newer: None,
+        });
+        self.link_newest(slot);
+    }
+
+    fn unlink(&mut self, slot: usize) {
+        let CachedRecord { older, newer, .. } = self.records[slot];
+        if let Some(older) = older {
+            self.records[older].newer = newer;
+        } else {
+            self.oldest = newer;
+        }
+        if let Some(newer) = newer {
+            self.records[newer].older = older;
+        } else {
+            self.newest = older;
+        }
+    }
+
+    fn link_newest(&mut self, slot: usize) {
+        self.records[slot].older = self.newest;
+        self.records[slot].newer = None;
+        if let Some(newest) = self.newest {
+            self.records[newest].newer = Some(slot);
+        } else {
+            self.oldest = Some(slot);
+        }
+        self.newest = Some(slot);
+    }
+
+    fn remove(&mut self, slot: usize) {
+        self.unlink(slot);
+        let evicted = self.records.swap_remove(slot);
+        self.entries.remove(&evicted.key);
+        self.bytes -= evicted.data.len();
+        if let Some(moved) = self.records.get(slot) {
+            // The last slot moved. Repoint its neighbors and the hash entry.
+            let (older, newer) = (moved.older, moved.newer);
+            *self.entries.get_mut(&moved.key).unwrap() = slot;
+            if let Some(older) = older {
+                self.records[older].newer = Some(slot);
+            } else {
+                self.oldest = Some(slot);
+            }
+            if let Some(newer) = newer {
+                self.records[newer].older = Some(slot);
+            } else {
+                self.newest = Some(slot);
             }
         }
-        self.tick += 1;
-        let key = (Arc::clone(path), file_pos);
-        self.bytes += data.len();
-        if let Some((old, used)) = self.entries.insert(key.clone(), (data, self.tick)) {
-            self.bytes -= old.len();
-            self.order.remove(&used);
-        }
-        self.order.insert(self.tick, key);
     }
 }
 
@@ -423,10 +537,9 @@ struct PendingRecord {
 }
 
 pub struct LogChunk {
-    file: File,
+    file: Arc<File>,
     failed: bool,
-    path: PathBuf,
-    shared_path: Arc<Path>,
+    path: Arc<Path>,
     generation: u32,
     max_length: u64,
     /// The bytes of the chunk, held only while the chunk can still change: an open tail. A sealed
@@ -439,12 +552,15 @@ pub struct LogChunk {
     /// Sticky across truncation: old append APIs cannot downgrade a publication-aware file.
     publication_mode: bool,
     initialization_tag: Option<[u8; 16]>,
+    initialization_synced: bool,
     /// CRC-32C of the whole chunk, kept running.
     crc: u32,
     epoch: u64,
     sealed: Option<Sealed>,
     /// Bytes of the file that hold whole, valid records.
     file_len: u64,
+    /// Physical log prefix covered by a completed sync, including control records.
+    synced_file_len: u64,
     /// The length that has been synced.
     durable_length: u64,
     pending: BTreeMap<u64, PendingRecord>,
@@ -453,26 +569,51 @@ pub struct LogChunk {
     max_pending_bytes: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LogChunkOpenMode {
+    Create,
+    CreateNew,
+    Existing,
+    Initialized,
+}
+
 impl LogChunk {
     /// Open or create the chunk file and replay it. The length, the epoch and whether the chunk is
     /// sealed come from the records alone. A torn final record is cut off (and the cut is made
     /// durable) before this returns.
     pub fn open(path: &Path, generation: u32, max_length: u64) -> Result<Self, LogError> {
+        Self::open_with_read_hint(path, generation, max_length, LogChunkOpenMode::Create, None)
+    }
+
+    pub(crate) fn open_with_read_hint(
+        path: &Path,
+        generation: u32,
+        max_length: u64,
+        mode: LogChunkOpenMode,
+        read_hint: Option<(u64, &mut RecordCache)>,
+    ) -> Result<Self, LogError> {
         if max_length == 0 || max_length > 512 * 1024 * 1024 {
             return Err(LogError::Bounds("chunk limit"));
         }
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .append(true)
-            .create(true)
+            .create(mode == LogChunkOpenMode::Create)
+            .create_new(mode == LogChunkOpenMode::CreateNew)
             .truncate(false)
             .open(path)?;
-        let file_len = file.metadata()?.len();
+        let file_len = if mode == LogChunkOpenMode::CreateNew {
+            0
+        } else {
+            file.metadata()?.len()
+        };
+        if mode == LogChunkOpenMode::Initialized && file_len == 0 {
+            return Err(corrupt("initialized native storage file is empty"));
+        }
         let mut chunk = Self {
-            file: file.try_clone()?,
+            file: Arc::new(file),
             failed: false,
-            path: path.to_path_buf(),
-            shared_path: Arc::from(path),
+            path: Arc::from(path),
             generation,
             max_length,
             data: ResidentData::default(),
@@ -481,10 +622,12 @@ impl LogChunk {
             published_length: 0,
             publication_mode: false,
             initialization_tag: None,
+            initialization_synced: false,
             crc: 0,
             epoch: 0,
             sealed: None,
             file_len: 0,
+            synced_file_len: 0,
             durable_length: 0,
             pending: BTreeMap::new(),
             pending_bytes: 0,
@@ -492,14 +635,29 @@ impl LogChunk {
             max_pending_bytes: DEFAULT_REORDER_BYTES,
         };
         let mut offset = 0u64;
-        let mut piece = vec![0u8; REPLAY_PIECE];
+        let mut piece = Vec::new();
+        let mut prefetched = None;
+        let mut replay_sha = None;
+        if file_len > REPLAY_PIECE as u64 {
+            // A SHA seal has a legacy-width header and 32 digest bytes.
+            // The footer is only a hint. Replay still validates every record.
+            let mut footer_header = [0; LOG_HEADER_LEN];
+            let footer_offset = file_len - (LOG_HEADER_LEN + 32) as u64;
+            if read_exact_at(&chunk.file, &mut footer_header, footer_offset).is_ok()
+                && Header::decode(&footer_header).is_some_and(|header| {
+                    header.kind == KIND_SEAL && header.flags & FLAG_SEAL_SHA256 != 0
+                })
+            {
+                replay_sha = Some(ring::digest::Context::new(&ring::digest::SHA256));
+            }
+        }
         while offset < file_len {
             let remaining = file_len - offset;
             let mut header_bytes = [0u8; PUBLISHED_LOG_HEADER_LEN];
             if remaining < LOG_HEADER_LEN as u64 {
                 // A header cut short: only the beginning of one may be left.
                 let mut tail = vec![0u8; remaining as usize];
-                read_exact_at(&file, &mut tail, offset)?;
+                read_exact_at(&chunk.file, &mut tail, offset)?;
                 let prefix = tail.len().min(MAGIC.len());
                 if tail[..prefix] != MAGIC[..prefix]
                     && tail[..prefix] != IDENTIFIED_MAGIC[..prefix]
@@ -510,7 +668,7 @@ impl LogChunk {
                 }
                 break;
             }
-            read_exact_at(&file, &mut header_bytes[..LOG_HEADER_LEN], offset)?;
+            read_exact_at(&chunk.file, &mut header_bytes[..LOG_HEADER_LEN], offset)?;
             let header_len = if &header_bytes[..4] == PUBLISHED_MAGIC {
                 PUBLISHED_LOG_HEADER_LEN
             } else if &header_bytes[..4] == IDENTIFIED_MAGIC {
@@ -522,7 +680,7 @@ impl LogChunk {
             let available = remaining.min(header_len as u64) as usize;
             if available > LOG_HEADER_LEN {
                 read_exact_at(
-                    &file,
+                    &chunk.file,
                     &mut header_bytes[LOG_HEADER_LEN..available],
                     offset + LOG_HEADER_LEN as u64,
                 )?;
@@ -573,15 +731,35 @@ impl LogChunk {
                     chunk.epoch = header.epoch;
                 }
                 KIND_APPEND => {
-                    // checked a piece at a time: a record is never held whole
+                    // Bound replay scratch space to one piece, even for large records.
+                    let needed = REPLAY_PIECE.min(header.length as usize);
+                    let prefetch = read_hint.as_ref().is_some_and(|(wanted, cache)| {
+                        header.offset <= *wanted
+                            && *wanted - header.offset < u64::from(header.length)
+                            && needed == header.length as usize
+                            && needed <= cache.cap_bytes()
+                            && !cache.entries.contains_key(&(Arc::clone(&chunk.path), data_pos))
+                    });
+                    let buffer = if prefetch {
+                        let (_, buffer) = prefetched.insert((data_pos, vec![0; needed]));
+                        buffer
+                    } else {
+                        if piece.len() < needed {
+                            piece.resize(needed.next_power_of_two(), 0);
+                        }
+                        &mut piece
+                    };
                     let mut record_crc = 0u32;
                     let mut total_crc = chunk.crc;
                     let mut done = 0usize;
                     while done < header.length as usize {
-                        let count = piece.len().min(header.length as usize - done);
-                        read_exact_at(&file, &mut piece[..count], data_pos + done as u64)?;
-                        record_crc = crc32c_update_stored(record_crc, &piece[..count]);
-                        total_crc = crc32c_update_stored(total_crc, &piece[..count]);
+                        let count = buffer.len().min(header.length as usize - done);
+                        read_exact_at(&chunk.file, &mut buffer[..count], data_pos + done as u64)?;
+                        (record_crc, total_crc) =
+                            crc32c_update_pair(record_crc, total_crc, &buffer[..count]);
+                        if let Some(context) = &mut replay_sha {
+                            context.update(&buffer[..count]);
+                        }
                         done += count;
                     }
                     if record_crc != header.data_crc {
@@ -593,18 +771,26 @@ impl LogChunk {
                 }
                 _ => {
                     let mut seal_data = vec![0u8; header.length as usize];
-                    read_exact_at(&file, &mut seal_data, data_pos)?;
-                    chunk.replay_record(&header, &seal_data)?;
+                    read_exact_at(&chunk.file, &mut seal_data, data_pos)?;
+                    let digest = if header.kind == KIND_SEAL {
+                        replay_sha.take().map(ring::digest::Context::finish)
+                    } else {
+                        if header.offset != chunk.length {
+                            // A growing hash cannot undo a removed suffix.
+                            replay_sha = None;
+                        }
+                        None
+                    };
+                    chunk.replay_record(&header, &seal_data, digest)?;
                 }
             }
             offset = end;
         }
         if offset != file_len {
-            file.set_len(offset)?;
-            file.sync_all()?;
+            chunk.file.set_len(offset)?;
+            chunk.file.sync_all()?;
+            chunk.synced_file_len = offset;
         }
-        file.seek(SeekFrom::Start(offset))?;
-        chunk.file = file;
         chunk.file_len = offset;
         chunk.durable_length = chunk.length;
         if chunk.sealed.is_none() {
@@ -612,6 +798,15 @@ impl LogChunk {
             let mut data = ResidentData::default();
             chunk.stream_logical(0, chunk.length, |bytes| data.extend_from_slice(bytes))?;
             chunk.data = data;
+        } else if let (Some((wanted, cache)), Some((file_pos, data))) = (read_hint, prefetched) {
+            // Only publish verified bytes after replay confirms the chunk is immutable
+            // and the requested offset still refers to this record after any truncation.
+            let index = chunk.extents.partition_point(|extent| {
+                extent.logical + u64::from(extent.len) <= wanted
+            });
+            if chunk.extents.get(index).is_some_and(|extent| extent.file_pos == file_pos) {
+                cache.insert(&chunk.path, file_pos, Arc::new(data));
+            }
         }
         Ok(chunk)
     }
@@ -651,17 +846,24 @@ impl LogChunk {
     }
 
     /// Drop every byte at and above `length` from the extents (a truncate).
-    fn cut_extents(&mut self, length: u64) {
-        while let Some(last) = self.extents.last_mut() {
-            if last.logical >= length {
-                self.extents.pop();
-            } else {
-                if last.logical + u64::from(last.len) > length {
-                    last.len = (length - last.logical) as u32;
-                }
-                break;
-            }
+    fn cut_extents(&mut self, retained: usize, length: u64) {
+        self.extents.truncate(retained);
+        if let Some(last) = self.extents.last_mut() {
+            last.len = last.len.min((length - last.logical) as u32);
         }
+    }
+
+    /// The CRC at a record boundary is already available. For a cut inside a
+    /// record, resume from its prefix and checksum only the retained fragment.
+    /// The same search finds the number of extents to keep.
+    fn truncate_boundary(&self, length: u64) -> (usize, u64, u32) {
+        if length == self.length {
+            return (self.extents.len(), length, self.crc);
+        }
+        let index = self.extents.partition_point(|extent| extent.logical <= length);
+        let extent = &self.extents[index - 1];
+        let retained = index - usize::from(extent.logical == length);
+        (retained, extent.logical, extent.prefix_crc)
     }
 
     /// One append record whose data has been checked as it was read; `total_crc` is the running
@@ -688,14 +890,7 @@ impl LogChunk {
         let end = length + u64::from(header.length);
         let published = self.next_publication(header).map_err(corrupt)?;
         self.publication_mode |= header.published_length.is_some();
-        self.extents.push(Extent {
-            logical: length,
-            file_pos: data_pos,
-            len: header.length,
-            record_len: header.length,
-            data_crc: header.data_crc,
-            header_len: header.encoded_len() as u8,
-        });
+        self.extents.push(Extent::new(header, data_pos, self.crc));
         self.length = end;
         self.published_length = published;
         self.crc = total_crc;
@@ -718,7 +913,12 @@ impl LogChunk {
         }
     }
 
-    fn replay_record(&mut self, header: &Header, data: &[u8]) -> Result<(), LogError> {
+    fn replay_record(
+        &mut self,
+        header: &Header,
+        data: &[u8],
+        replay_digest: Option<ring::digest::Digest>,
+    ) -> Result<(), LogError> {
         if header.epoch < self.epoch {
             return Err(corrupt("log chunk epoch goes backwards"));
         }
@@ -734,11 +934,15 @@ impl LogChunk {
                 if self.publication_mode && !self.is_publication_boundary(header.offset)? {
                     return Err(corrupt("log chunk truncation cuts an object publication"));
                 }
-                self.cut_extents(header.offset);
+                let (retained, start, mut crc) = self.truncate_boundary(header.offset);
+                if start != header.offset {
+                    self.stream_logical(start, header.offset, |bytes| {
+                        crc = crc32c_update_stored(crc, bytes);
+                    })?;
+                }
+                self.cut_extents(retained, header.offset);
                 self.length = header.offset;
                 self.published_length = header.offset;
-                let mut crc = 0u32;
-                self.stream_logical(0, header.offset, |bytes| crc = crc32c_update(crc, bytes))?;
                 self.crc = crc;
             }
             _ => {
@@ -751,11 +955,15 @@ impl LogChunk {
                 let sha256 = if header.flags & FLAG_SEAL_SHA256 != 0 {
                     let recorded: [u8; 32] =
                         data.try_into().map_err(|_| corrupt("seal digest size"))?;
-                    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
-                    self.stream_logical(0, length, |bytes| context.update(bytes))?;
-                    let mut actual = [0u8; 32];
-                    actual.copy_from_slice(context.finish().as_ref());
-                    if recorded != actual {
+                    let actual = match replay_digest {
+                        Some(digest) => digest,
+                        None => {
+                            let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+                            self.stream_logical(0, length, |bytes| context.update(bytes))?;
+                            context.finish()
+                        }
+                    };
+                    if recorded.as_slice() != actual.as_ref() {
                         return Err(corrupt("log chunk seal digest does not match its bytes"));
                     }
                     Some(recorded)
@@ -858,10 +1066,26 @@ impl LogChunk {
     pub fn sync_handle(&self) -> io::Result<(File, u64)> {
         Ok((self.file.try_clone()?, self.length()))
     }
+    pub(crate) fn shared_sync_handle(&self) -> (Arc<File>, u64) {
+        (Arc::clone(&self.file), self.length())
+    }
     /// Record that a sync of a handle taken when the chunk was `length` long has finished. A
     /// truncate in between can only have lowered the length, so the value is clamped to it.
     pub fn note_durable(&mut self, length: u64) {
         self.durable_length = self.durable_length.max(length.min(self.length()));
+    }
+
+    pub(crate) fn file_position(&self) -> u64 {
+        self.file_len
+    }
+
+    pub(crate) fn needs_sync(&self) -> bool {
+        self.synced_file_len != self.file_len
+    }
+
+    pub(crate) fn note_synced_file(&mut self, position: u64, length: u64) {
+        self.synced_file_len = self.synced_file_len.max(position.min(self.file_len));
+        self.note_durable(length);
     }
     pub fn epoch(&self) -> u64 {
         self.epoch
@@ -890,6 +1114,7 @@ impl LogChunk {
             self.data.copy_into(start as usize, end as usize, out);
             return Ok(());
         }
+        let mut scratch = Vec::new();
         let first = self
             .extents
             .partition_point(|extent| extent.logical + u64::from(extent.len) <= start);
@@ -897,28 +1122,97 @@ impl LogChunk {
             if extent.logical >= end {
                 break;
             }
-            let record = match cache.get(&self.shared_path, extent.file_pos) {
+            let from = (start.max(extent.logical) - extent.logical) as usize;
+            let upto = (end.min(extent.logical + u64::from(extent.len)) - extent.logical) as usize;
+            if extent.record_len() as usize > cache.cap_bytes() {
+                let original_len = out.len();
+                if let Err(error) = self.read_uncached_record(extent, from..upto, &mut scratch, out) {
+                    // Do not expose some bytes from a record that failed verification.
+                    out.truncate(original_len);
+                    return Err(error);
+                }
+                continue;
+            }
+            let record = match cache.get(&self.path, extent.file_pos) {
                 Some(record) => record,
                 None => {
-                    let mut bytes = vec![0u8; extent.record_len as usize];
+                    let mut bytes = vec![0u8; extent.record_len() as usize];
                     read_exact_at(&self.file, &mut bytes, extent.file_pos)?;
-                    if crc32c_stored_record(&bytes) != extent.data_crc {
-                        return Err(corrupt(format!(
-                            "log chunk record at {} has damaged data",
-                            extent.file_pos - u64::from(extent.header_len)
-                        )));
-                    }
+                    Self::check_record_crc(extent, crc32c_stored_record(&bytes))?;
                     let record: Arc<Vec<u8>> = Arc::new(bytes);
-                    cache.insert(&self.shared_path, extent.file_pos, Arc::clone(&record));
+                    cache.insert(&self.path, extent.file_pos, Arc::clone(&record));
                     record
                 }
             };
-            let from = start.max(extent.logical) - extent.logical;
-            let upto = end.min(extent.logical + u64::from(extent.len)) - extent.logical;
-            out.extend_from_slice(&record[from as usize..upto as usize]);
+            out.extend_from_slice(&record[from..upto]);
         }
         Ok(())
     }
+
+    fn read_uncached_record(
+        &self,
+        extent: &Extent,
+        range: std::ops::Range<usize>,
+        scratch: &mut Vec<u8>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), LogError> {
+        let record_len = extent.record_len() as usize;
+        if range.start == 0 && range.end == record_len {
+            let start = out.len();
+            out.resize(start + record_len, 0);
+            let bytes = &mut out[start..];
+            read_exact_at(&self.file, bytes, extent.file_pos)?;
+            return Self::check_record_crc(extent, crc32c_stored_record(bytes));
+        }
+        let piece = record_len.min(REPLAY_PIECE);
+        if scratch.len() < piece {
+            scratch.resize(piece.next_power_of_two(), 0);
+        }
+        let mut crc = 0;
+        for offset in (0..record_len).step_by(piece) {
+            let end = (offset + piece).min(record_len);
+            let bytes = &mut scratch[..end - offset];
+            read_exact_at(&self.file, bytes, extent.file_pos + offset as u64)?;
+            crc = crc32c_update_stored(crc, bytes);
+            let from = range.start.max(offset);
+            let upto = range.end.min(end);
+            if from < upto {
+                out.extend_from_slice(&bytes[from - offset..upto - offset]);
+            }
+        }
+        Self::check_record_crc(extent, crc)
+    }
+
+    fn check_record_crc(extent: &Extent, crc: u32) -> Result<(), LogError> {
+        if crc != extent.data_crc {
+            return Err(corrupt(format!(
+                "log chunk record at {} has damaged data",
+                extent.file_pos - u64::from(extent.header_len())
+            )));
+        }
+        Ok(())
+    }
+
+    fn sealed_tail_matches(&self, offset: u64, data: &[u8]) -> Result<bool, LogError> {
+        let Some(extent) = self.extents.last().filter(|extent| {
+            extent.logical == offset && extent.record_len() as usize == data.len()
+        }) else {
+            return Ok(false);
+        };
+        let mut scratch = [0; 4096];
+        let mut crc = 0;
+        let mut matches = true;
+        for (index, expected) in data.chunks(scratch.len()).enumerate() {
+            let position = extent.file_pos + (index * scratch.len()) as u64;
+            let bytes = &mut scratch[..expected.len()];
+            read_exact_at(&self.file, bytes, position)?;
+            crc = crc32c_update_stored(crc, bytes);
+            matches &= bytes == expected;
+        }
+        Self::check_record_crc(extent, crc)?;
+        Ok(matches)
+    }
+
     /// `read_into` with no cache: the bytes `[offset, offset+length)` as a new vector.
     pub fn read_vec(&self, offset: u64, length: usize) -> Result<Vec<u8>, LogError> {
         let mut out = Vec::new();
@@ -951,6 +1245,7 @@ impl LogChunk {
             self.failed = true;
             return Err(error.into());
         }
+        self.synced_file_len = self.file_len;
         Ok(())
     }
 
@@ -964,6 +1259,16 @@ impl LogChunk {
         Ok(())
     }
     fn write_record(&mut self, header: Header, data: &[u8]) -> Result<(), LogError> {
+        self.write_record_with_boundaries(header, data, None, None)
+    }
+
+    fn write_record_with_boundaries(
+        &mut self,
+        header: Header,
+        data: &[u8],
+        prefix: Option<Header>,
+        footer: Option<Header>,
+    ) -> Result<(), LogError> {
         let header_len = header.encoded_len();
         let encoded = header.encode();
         // Borrow the header and caller payload for one vectored write in the normal case.
@@ -971,13 +1276,26 @@ impl LogChunk {
         self.check_available()?;
         // Append mode places every write at EOF even if a cloned sync handle moved
         // the shared cursor. Recovery trims an incomplete suffix before this handle is used.
-        if let Err(error) =
-            record_write::write_record_parts(&mut self.file, &encoded[..header_len], data)
-        {
+        let mut file = self.file.as_ref();
+        let result = if let Some(footer) = footer {
+            let prefix_len = prefix.as_ref().map_or(0, Header::encoded_len);
+            let prefix = prefix.as_ref().map(Header::encode);
+            let footer_len = footer.encoded_len();
+            let footer = footer.encode();
+            record_write::write_parts(&mut file, &mut [
+                io::IoSlice::new(prefix.as_ref().map_or(&[], |bytes| &bytes[..prefix_len])),
+                io::IoSlice::new(&encoded[..header_len]),
+                io::IoSlice::new(data),
+                io::IoSlice::new(&footer[..footer_len]),
+            ]).map(|()| prefix_len + footer_len)
+        } else {
+            record_write::write_record_parts(&mut file, &encoded[..header_len], data).map(|()| 0)
+        };
+        let boundary_len = result.map_err(|error| {
             self.failed = true;
-            return Err(error.into());
-        }
-        self.file_len += (header_len + data.len()) as u64;
+            error
+        })?;
+        self.file_len += (header_len + data.len() + boundary_len) as u64;
         Ok(())
     }
 
@@ -1039,7 +1357,7 @@ impl LogChunk {
         else {
             return Ok(None);
         };
-        if extent.len != extent.record_len
+        if extent.len != extent.record_len()
             || (require_durable && extent.logical + u64::from(extent.len) > self.durable_length)
         {
             return Ok(None);
@@ -1056,7 +1374,7 @@ impl LogChunk {
     }
 
     fn indexed_header(&self, extent: &Extent) -> Result<Header, LogError> {
-        let length = usize::from(extent.header_len);
+        let length = usize::from(extent.header_len());
         if !matches!(
             length,
             LOG_HEADER_LEN | IDENTIFIED_LOG_HEADER_LEN | PUBLISHED_LOG_HEADER_LEN
@@ -1074,7 +1392,7 @@ impl LogChunk {
         if header.kind != KIND_APPEND
             || header.generation != self.generation
             || header.offset != extent.logical
-            || header.length != extent.record_len
+            || header.length != extent.record_len()
             || header.data_crc != extent.data_crc
             || header.encoded_len() != length
         {
@@ -1112,14 +1430,29 @@ impl LogChunk {
     /// control record before returning; it must never be used to qualify a missing member
     /// of an existing replica group. Such a member requires validated history transfer.
     pub fn initialize_publication(&mut self, epoch: u64, tag: [u8; 16]) -> Result<(), LogError> {
+        if let Some(header) = self.publication_initialization_header(epoch, tag)? {
+            self.write_record(header, &[])?;
+            self.sync_initialization()?;
+            self.initialization_tag = Some(tag);
+            self.publication_mode = true;
+            self.epoch = epoch;
+            Ok(())
+        } else {
+            self.sync_initialization()
+        }
+    }
+    fn publication_initialization_header(
+        &self,
+        epoch: u64,
+        tag: [u8; 16],
+    ) -> Result<Option<Header>, LogError> {
         self.check_epoch(epoch)?;
         if epoch == 0 {
             return Err(LogError::Bounds("publication initialization epoch"));
         }
         if let Some(existing) = self.initialization_tag {
             if existing == tag && epoch == self.epoch {
-                self.sync_initialization()?;
-                return Ok(());
+                return Ok(None);
             }
             return Err(LogError::Overlap);
         }
@@ -1132,7 +1465,7 @@ impl LogChunk {
                 "publication initialization needs a fresh file",
             ));
         }
-        let header = Header {
+        Ok(Some(Header {
             kind: KIND_INITIALIZE,
             flags: 0,
             generation: self.generation,
@@ -1142,13 +1475,28 @@ impl LogChunk {
             data_crc: 0,
             attempt_tag: Some(tag),
             published_length: Some(0),
-        };
-        self.write_record(header, &[])?;
-        self.sync_initialization()?;
-        self.initialization_tag = Some(tag);
-        self.publication_mode = true;
-        self.epoch = epoch;
-        Ok(())
+        }))
+    }
+    /// Create and seal in one file flush. The caller must durably reserve this
+    /// file's ownership before calling and mark it ready only after success.
+    pub(crate) fn initialize_and_seal_publication(
+        &mut self,
+        epoch: u64,
+        initialization: [u8; 16],
+        data: &[u8],
+        attempt: [u8; 16],
+    ) -> Result<(), LogError> {
+        if data.is_empty() || data.len() > MAX_RECORD_DATA || data.len() as u64 > self.max_length {
+            return Err(LogError::Bounds("initial publication record size"));
+        }
+        if let Some(header) = self.publication_initialization_header(epoch, initialization)? {
+            self.apply_new(epoch, data, Some(attempt), Some(data.len() as u64), true, Some(header))?;
+            self.initialization_tag = Some(initialization);
+        } else {
+            self.append_and_seal_publication(epoch, 0, data, attempt)?;
+        }
+        // Sealing has already flushed the file. This persists its directory entry.
+        self.sync_initialization_directory()
     }
     /// The durable initialization identity recovered from the file. Authoritative replica
     /// qualification, metadata incarnation and writer ownership remain the caller's duty.
@@ -1183,7 +1531,12 @@ impl LogChunk {
         Ok(length)
     }
     fn sync_initialization(&mut self) -> Result<(), LogError> {
-        self.sync()?;
+        if !self.initialization_synced || self.needs_sync() {
+            self.sync()?;
+        }
+        self.sync_initialization_directory()
+    }
+    fn sync_initialization_directory(&mut self) -> Result<(), LogError> {
         // Follow the journal creation contract: Unix must persist the new directory entry.
         #[cfg(unix)]
         if let Err(error) = File::open(
@@ -1197,6 +1550,7 @@ impl LogChunk {
             self.failed = true;
             return Err(error.into());
         }
+        self.initialization_synced = true;
         Ok(())
     }
     fn require_publication_initialization(&self) -> Result<(), LogError> {
@@ -1263,7 +1617,7 @@ impl LogChunk {
             if self.extents[first..]
                 .iter()
                 .take_while(|extent| extent.logical < end)
-                .any(|extent| usize::from(extent.header_len) == IDENTIFIED_LOG_HEADER_LEN)
+                .any(|extent| usize::from(extent.header_len()) == IDENTIFIED_LOG_HEADER_LEN)
             {
                 return Err(LogError::Overlap);
             }
@@ -1299,7 +1653,7 @@ impl LogChunk {
         if !self.data.matches(offset as usize, &data[..overlap]) {
             return Err(LogError::Overlap);
         }
-        self.apply_new(epoch, &data[overlap..], attempt_tag, published_length)?;
+        self.apply_new(epoch, &data[overlap..], attempt_tag, published_length, false, None)?;
         self.drain_pending(epoch)?;
         Ok(self.length())
     }
@@ -1377,6 +1731,8 @@ impl LogChunk {
                     &data[overlap..],
                     pending.attempt_tag,
                     pending.published_length,
+                    false,
+                    None,
                 )?;
             }
         }
@@ -1388,8 +1744,11 @@ impl LogChunk {
         data: &[u8],
         attempt_tag: Option<[u8; 16]>,
         published_length: Option<u64>,
+        seal: bool,
+        prefix: Option<Header>,
     ) -> Result<(), LogError> {
         let offset = self.length();
+        let (data_crc, total_crc) = crc32c_update_pair(0, self.crc, data);
         let header = Header {
             kind: KIND_APPEND,
             flags: 0,
@@ -1397,27 +1756,28 @@ impl LogChunk {
             epoch,
             offset,
             length: data.len() as u32,
-            data_crc: crc32c_stored_record(data),
+            data_crc,
             attempt_tag,
             published_length,
         };
         let published = self.next_publication(&header).map_err(LogError::Bounds)?;
-        let data_pos = self.file_len + header.encoded_len() as u64;
-        self.write_record(header, data)?;
-        self.extents.push(Extent {
-            logical: offset,
-            file_pos: data_pos,
-            len: data.len() as u32,
-            record_len: data.len() as u32,
-            data_crc: header.data_crc,
-            header_len: header.encoded_len() as u8,
-        });
-        self.data.extend_from_slice(data);
-        self.length += data.len() as u64;
+        let data_pos = self.file_len
+            + (prefix.as_ref().map_or(0, Header::encoded_len) + header.encoded_len()) as u64;
+        let end = offset + data.len() as u64;
+        let footer = seal.then(|| self.seal_header(epoch, end, total_crc, false));
+        self.write_record_with_boundaries(header, data, prefix, footer)?;
+        self.extents.push(Extent::new(&header, data_pos, self.crc));
+        if !seal {
+            self.data.extend_from_slice(data);
+        }
+        self.length = end;
         self.published_length = published;
         self.publication_mode |= published_length.is_some();
-        self.crc = crc32c_update_stored(self.crc, data);
+        self.crc = total_crc;
         self.epoch = epoch;
+        if seal {
+            self.finish_seal(epoch, None)?;
+        }
         Ok(())
     }
 
@@ -1467,11 +1827,12 @@ impl LogChunk {
             published_length: None,
         };
         self.write_record(header, &[])?;
+        let (retained, start, crc) = self.truncate_boundary(length);
+        self.crc = self.data.crc_range(start as usize, length as usize, crc);
         self.data.truncate(length as usize);
-        self.cut_extents(length);
+        self.cut_extents(retained, length);
         self.length = length;
         self.published_length = length;
-        self.crc = self.data.chunks().fold(0, crc32c_update);
         self.epoch = epoch;
         self.pending.clear();
         self.pending_bytes = 0;
@@ -1488,6 +1849,47 @@ impl LogChunk {
     /// to a complete request. Like the legacy seal this operation syncs before returning.
     pub fn seal_publication(&mut self, epoch: u64, with_sha256: bool) -> Result<Sealed, LogError> {
         self.seal_record(epoch, with_sha256, true)
+    }
+    /// Append the final complete record and seal it with a single durability flush.
+    pub(crate) fn append_and_seal_publication(
+        &mut self,
+        epoch: u64,
+        offset: u64,
+        data: &[u8],
+        attempt: [u8; 16],
+    ) -> Result<(), LogError> {
+        self.check_epoch(epoch)?;
+        self.require_publication_initialization()?;
+        let end = offset.checked_add(data.len() as u64).ok_or(LogError::Bounds("offset"))?;
+        if self.sealed.is_some() {
+            let identity = AppendRecordIdentity {
+                offset,
+                length: data.len().try_into().map_err(|_| LogError::Bounds("record size"))?,
+                attempt_tag: Some(attempt),
+            };
+            if epoch != self.epoch || end != self.length || !self.durable_record_observation(offset)?.is_some_and(|record| {
+                record.identity == identity && record.published_length == Some(end)
+            }) || !self.sealed_tail_matches(offset, data)? {
+                return Err(LogError::Overlap);
+            }
+            return Ok(());
+        }
+        if !self.pending.is_empty() || (offset != self.length && end != self.length) {
+            return Err(LogError::SealMismatch);
+        }
+        if offset == self.length {
+            if data.is_empty() || data.len() > MAX_RECORD_DATA {
+                return Err(LogError::Bounds("record size"));
+            }
+            if end > self.max_length {
+                return Err(LogError::Bounds("chunk full"));
+            }
+            self.apply_new(epoch, data, Some(attempt), Some(end), true, None)?;
+        } else {
+            self.append_published(epoch, offset, data, attempt, end)?;
+            self.seal_publication(epoch, false)?;
+        }
+        Ok(())
     }
     fn seal_record(
         &mut self,
@@ -1511,18 +1913,26 @@ impl LogChunk {
             return Err(LogError::SealMismatch);
         }
         let digest = with_sha256.then(|| self.data.sha256());
-        let header = Header {
+        let header = self.seal_header(epoch, self.length(), self.crc, with_sha256);
+        self.write_record(header, digest.as_ref().map(|d| d.as_slice()).unwrap_or(&[]))?;
+        self.finish_seal(epoch, digest)
+    }
+
+    fn seal_header(&self, epoch: u64, length: u64, crc: u32, with_sha256: bool) -> Header {
+        Header {
             kind: KIND_SEAL,
             flags: if with_sha256 { FLAG_SEAL_SHA256 } else { 0 },
             generation: self.generation,
             epoch,
-            offset: self.length(),
+            offset: length,
             length: if with_sha256 { 32 } else { 0 },
-            data_crc: self.crc,
+            data_crc: crc,
             attempt_tag: None,
             published_length: None,
-        };
-        self.write_record(header, digest.as_ref().map(|d| d.as_slice()).unwrap_or(&[]))?;
+        }
+    }
+
+    fn finish_seal(&mut self, epoch: u64, digest: Option<[u8; 32]>) -> Result<Sealed, LogError> {
         self.sync()?;
         self.durable_length = self.length();
         self.epoch = epoch;
