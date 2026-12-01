@@ -551,12 +551,13 @@ fn measure_native_publication_at_growing_catalogs() {
 fn measure_native_publication_at_interleaved_catalogs() {
     const SIZES: [usize; 2] = [128, 8192];
     const PAIRS: usize = 256;
+    const BODY_BYTES: usize = 4096;
     const PHASES: [&str; 8] = [
         "total", "begin", "allocate", "write", "publish",
         "publish_route", "publish_verify", "publish_commit",
     ];
     let publish = |client: &mut NativeObjectClient, index: usize| {
-        let body = [71; 4096];
+        let body = [71; BODY_BYTES];
         let key = format!("paired-object-{index:08}");
         let attempt = (index as u128 + 1).to_le_bytes();
         let mut nonce = [0; 32];
@@ -592,9 +593,21 @@ fn measure_native_publication_at_interleaved_catalogs() {
     }
     let clients = [&mut small_client, &mut large_client];
     let mut samples = [[[0; PAIRS]; PHASES.len()]; 3];
+    #[cfg(target_os = "linux")]
+    let writes_before = [&small, &large].map(cluster_write_bytes);
+    #[cfg(target_os = "linux")]
+    let mut allocations = [(0, 0); 2];
     for pair in 0..PAIRS {
         for cohort in [pair % 2, 1 - pair % 2] {
+            #[cfg(target_os = "linux")]
+            allocation_measurement::start();
             let timings = publish(clients[cohort], SIZES[cohort] + pair);
+            #[cfg(target_os = "linux")]
+            {
+                let (calls, bytes) = allocation_measurement::finish();
+                allocations[cohort].0 += calls;
+                allocations[cohort].1 += bytes;
+            }
             for (phase, elapsed) in timings.into_iter().enumerate() {
                 samples[cohort][phase][pair] = elapsed;
             }
@@ -602,6 +615,14 @@ fn measure_native_publication_at_interleaved_catalogs() {
         for phase in 0..PHASES.len() {
             samples[2][phase][pair] = samples[1][phase][pair] - samples[0][phase][pair];
         }
+    }
+    #[cfg(target_os = "linux")]
+    for (cohort, cluster) in [&small, &large].into_iter().enumerate() {
+        let (data, metadata) = cluster_write_bytes(cluster);
+        let (data_before, metadata_before) = writes_before[cohort];
+        let (calls, bytes) = allocations[cohort];
+        eprintln!("NATIVE_INTERLEAVED_COST corpus={} samples={PAIRS} allocation_calls={calls} allocation_bytes={bytes} data_write_bytes={} metadata_write_bytes={} logical_bytes={}",
+            SIZES[cohort], data - data_before, metadata - metadata_before, PAIRS * BODY_BYTES);
     }
     for (corpus, by_phase) in SIZES.into_iter().zip(&samples[..2]) {
         let mut slowest: [usize; PAIRS] = std::array::from_fn(|index| index);

@@ -452,6 +452,22 @@ the remaining six requests. The same harness measured zero allocation
 requests for borrowed validation and 34 requests for catalog normalization
 using the shared endpoint check.
 
+The paired benchmark at `da5ed37b` also counted allocations across the
+whole client publication and disk writes across each six-process cohort.
+The 256 one-flush publications per cohort used a 64 MiB metadata
+checkpoint threshold. The allocation scope includes begin, allocation,
+replica write, and final publication.
+
+| Starting objects | Client requests / bytes per object | Total write amplification | Publication p50 / p95 / p99 (ms) |
+| ---: | ---: | ---: | ---: |
+| 128 | 231 / 16,230 | 28.262× | 102.57 / 127.52 / 215.44 |
+| 8,192 | 231 / 16,266 | 28.234× | 103.50 / 163.53 / 303.40 |
+
+The large cohort again stalled at pair 172. That publication took 1,381.70
+ms, including 1,282.48 ms in the metadata commit RPC. Four other
+large-corpus outliers spent 182–256 ms in replica writes. Allocation and
+amplification held steady in this run while tail latency rose.
+
 At 4,096 objects, the write phase had a p95/p99 of 34.19/81.08 ms with one
 flush and 37.05/42.18 ms with separate requests. The combined creation RPC
 itself reached 80.53 ms at p99, while route and connection setup and capability
