@@ -198,6 +198,10 @@ The call counts and byte totals stayed constant across all three catalog
 windows. The smaller buffer is used for native storage control and staged
 writes. Long-lived tail writer and pinned reader connections retain the
 default buffer.
+Storing small fan-out replies inline removed six allocation requests per
+staged write in both modes. One-flush writes then measured 127 requests and
+12,393 requested bytes, and separate writes measured 133 requests and 12,773
+bytes at each catalog size.
 
 The paired WSL ext4 run reported the following end-to-end latencies in
 milliseconds. Each latency cell lists one-flush / separate publication.

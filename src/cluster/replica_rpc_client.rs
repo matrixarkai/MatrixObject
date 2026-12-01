@@ -119,7 +119,9 @@ pub(super) struct PendingReplicaReply<'a> {
     request_written: usize,
     header: [u8; HEADER_BYTES],
     header_read: usize,
-    payload: Option<(StatusCode, Vec<u8>)>,
+    payload: Option<(StatusCode, usize)>,
+    inline_payload: [u8; 256],
+    large_payload: Vec<u8>,
     payload_read: usize,
 }
 impl PendingReplicaReply<'_> {
@@ -231,13 +233,21 @@ impl PendingReplicaReply<'_> {
             })?;
             if self.header_read == HEADER_BYTES && self.payload.is_none() {
                 let (status, length) = self.client.reply_header(&self.header)?;
-                self.payload = Some((status, vec![0; length]));
+                self.payload = Some((status, length));
+                if length > self.inline_payload.len() {
+                    self.large_payload.resize(length, 0);
+                }
             }
-            if let Some((status, payload)) = &self.payload {
-                if self.payload_read == payload.len() {
+            if let Some((status, length)) = self.payload {
+                if self.payload_read == length {
+                    let payload = if length <= self.inline_payload.len() {
+                        &self.inline_payload[..length]
+                    } else {
+                        &self.large_payload[..]
+                    };
                     return self
                         .client
-                        .decode_reply(self.code, *status, payload)
+                        .decode_reply(self.code, status, payload)
                         .map(Some);
                 }
             }
@@ -247,7 +257,12 @@ impl PendingReplicaReply<'_> {
             let target = if self.header_read < HEADER_BYTES {
                 &mut self.header[self.header_read..]
             } else {
-                &mut self.payload.as_mut().unwrap().1[self.payload_read..]
+                let (_, length) = self.payload.unwrap();
+                if length <= self.inline_payload.len() {
+                    &mut self.inline_payload[self.payload_read..length]
+                } else {
+                    &mut self.large_payload[self.payload_read..]
+                }
             };
             let limit = target.len().min(budget);
             match self.client.reader.read(&mut target[..limit]) {
@@ -2129,6 +2144,8 @@ impl RemoteReplicaClient {
             header: [0; HEADER_BYTES],
             header_read: 0,
             payload: None,
+            inline_payload: [0; 256],
+            large_payload: Vec::new(),
             payload_read: 0,
         })
     }
