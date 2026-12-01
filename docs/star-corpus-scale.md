@@ -496,6 +496,16 @@ The test-only variables `MATRIXOBJECT_NATIVE_TEST_LARGE_CORPUS` and
 `MATRIXOBJECT_NATIVE_TEST_LOG_CACHE_BYTES` reproduce these reduced
 boundary experiments.
 
+A diagnostic repeat put both fixture clusters on Linux tmpfs, retained
+the default 8 MiB log cache, and traced WAL opens and syncs. The large
+cohort again stalled at pair 172. Its metadata commit RPC took 391.08 ms
+and its voters spent 377–389 ms in Raft Ready handling. All three voters
+opened their first read-only WAL handle during that publication as the
+resident cache first evicted history. The longest WAL sync within 50 ms
+of the first open took 0.068 ms. The stall persists without a disk-backed
+fixture and is concentrated around the initial eviction. The trace does
+not measure the eviction loop and the in-memory log compaction separately.
+
 At 4,096 objects, the write phase had a p95/p99 of 34.19/81.08 ms with one
 flush and 37.05/42.18 ms with separate requests. The combined creation RPC
 itself reached 80.53 ms at p99, while route and connection setup and capability
