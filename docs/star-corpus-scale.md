@@ -261,6 +261,14 @@ publication above its mode's p95 overlapped a traced foreground checkpoint
 span. The trace does not cover background checkpoint encoding or I/O, and
 overlap does not establish how much time a caller spent waiting for a voter.
 
+For a newly appended record that is sealed in the same operation, the
+replica writes the caller's bytes directly to the log and seals with the
+rolling CRC. This removes a temporary resident copy of the final record.
+For a fresh 4 KiB object across three replicas, that is 12 KiB of payload
+allocation removed by construction. The record layout, flush, and
+published-prefix checks are unchanged. The end-to-end latency impact has
+yet to be measured.
+
 At 4,096 objects, the write phase had a p95/p99 of 34.19/81.08 ms with one
 flush and 37.05/42.18 ms with separate requests. The combined creation RPC
 itself reached 80.53 ms at p99, while route and connection setup and capability

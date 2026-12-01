@@ -1627,7 +1627,7 @@ impl LogChunk {
         if !self.data.matches(offset as usize, &data[..overlap]) {
             return Err(LogError::Overlap);
         }
-        self.apply_new(epoch, &data[overlap..], attempt_tag, published_length)?;
+        self.apply_new(epoch, &data[overlap..], attempt_tag, published_length, true)?;
         self.drain_pending(epoch)?;
         Ok(self.length())
     }
@@ -1705,6 +1705,7 @@ impl LogChunk {
                     &data[overlap..],
                     pending.attempt_tag,
                     pending.published_length,
+                    true,
                 )?;
             }
         }
@@ -1716,6 +1717,7 @@ impl LogChunk {
         data: &[u8],
         attempt_tag: Option<[u8; 16]>,
         published_length: Option<u64>,
+        retain_payload: bool,
     ) -> Result<(), LogError> {
         let offset = self.length();
         let (data_crc, total_crc) = crc32c_update_pair(0, self.crc, data);
@@ -1734,7 +1736,9 @@ impl LogChunk {
         let data_pos = self.file_len + header.encoded_len() as u64;
         self.write_record(header, data)?;
         self.extents.push(Extent::new(&header, data_pos, self.crc));
-        self.data.extend_from_slice(data);
+        if retain_payload {
+            self.data.extend_from_slice(data);
+        }
         self.length += data.len() as u64;
         self.published_length = published;
         self.publication_mode |= published_length.is_some();
@@ -1839,8 +1843,24 @@ impl LogChunk {
         if !self.pending.is_empty() || (offset != self.length && end != self.length) {
             return Err(LogError::SealMismatch);
         }
-        self.append_published(epoch, offset, data, attempt, end)?;
-        self.seal_publication(epoch, false)?;
+        if offset == self.length {
+            if data.is_empty() || data.len() > MAX_RECORD_DATA {
+                return Err(LogError::Bounds("record size"));
+            }
+            if end > self.max_length {
+                return Err(LogError::Bounds("chunk full"));
+            }
+            // The seal uses the rolling CRC and drops the resident payload.
+            // Keep this record on disk only and fail closed if sealing fails.
+            self.apply_new(epoch, data, Some(attempt), Some(end), false)?;
+            if let Err(error) = self.seal_publication(epoch, false) {
+                self.failed = true;
+                return Err(error);
+            }
+        } else {
+            self.append_published(epoch, offset, data, attempt, end)?;
+            self.seal_publication(epoch, false)?;
+        }
         Ok(())
     }
     fn seal_record(
