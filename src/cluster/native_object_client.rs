@@ -273,9 +273,9 @@ impl NativeObjectClient {
         }
         let group = self.group(group_id)?;
         let mut clients = [
-            RemoteReplicaClient::connect(&group.api_endpoints[0], &self.replica)?,
-            RemoteReplicaClient::connect(&group.api_endpoints[1], &self.replica)?,
-            RemoteReplicaClient::connect(&group.api_endpoints[2], &self.replica)?,
+            RemoteReplicaClient::connect_for_native_control(&group.api_endpoints[0], &self.replica)?,
+            RemoteReplicaClient::connect_for_native_control(&group.api_endpoints[1], &self.replica)?,
+            RemoteReplicaClient::connect_for_native_control(&group.api_endpoints[2], &self.replica)?,
         ];
         let request = super::message::ReplicaRequest::LogOp(LogOpRequest::storage_probe());
         let frame = std::sync::Arc::new(super::message::encode_request(&request));
@@ -432,7 +432,7 @@ impl NativeObjectClient {
                 .as_slice()
                 .try_into()
                 .map_err(|_| invalid("invalid storage initialization"))?;
-            clients[i] = Some(RemoteReplicaClient::connect(endpoint, &self.replica)?);
+            clients[i] = Some(RemoteReplicaClient::connect_for_native_control(endpoint, &self.replica)?);
             identities[i] = (root, init);
             requests[i] = Some(
                 LogOpRequest::initialize_publication(
@@ -502,7 +502,7 @@ impl NativeObjectClient {
         }
         for (slot, endpoint) in clients.iter_mut().zip(&group.api_endpoints) {
             if slot.is_none() {
-                *slot = Some(RemoteReplicaClient::connect(endpoint, &self.replica)?);
+                *slot = Some(RemoteReplicaClient::connect_for_native_control(endpoint, &self.replica)?);
             }
         }
         let mut initializations = std::array::from_fn(|_| None);
@@ -684,7 +684,7 @@ impl NativeObjectClient {
                 .as_slice()
                 .try_into()
                 .unwrap();
-            let client = RemoteReplicaClient::connect(endpoint, &self.replica)?;
+            let client = RemoteReplicaClient::connect_for_native_control(endpoint, &self.replica)?;
             members.push((client, root, init, None));
         }
         let mut probes = std::array::from_fn(|_| None);

@@ -494,7 +494,7 @@ mod tests {
             stop: Box::new(move || stop.stop()),
             worker: Some(std::thread::spawn(move || server.serve())),
         };
-        let mut client = RemoteReplicaClient::connect(&endpoint, &options(&tls)).unwrap();
+        let mut client = RemoteReplicaClient::connect_for_native_control(&endpoint, &options(&tls)).unwrap();
         let root = client
             .log_call(LogOpRequest::storage_probe())
             .unwrap()

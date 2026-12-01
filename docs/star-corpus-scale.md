@@ -184,6 +184,12 @@ the begin, allocate, publish, and read phases are outside this measurement.
 Across all three catalog windows, the measured client staged write made
 133 allocation requests totaling 35,781 bytes per object with one flush,
 versus 139 requests totaling 36,248 bytes with separate requests.
+Reducing the three staged-write connection buffers from 8 KiB to 512 bytes
+reduced those totals to 12,741 and 13,208 requested bytes, respectively.
+The call counts and byte totals stayed constant across all three catalog
+windows. The smaller buffer is used for native storage control and staged
+writes. Long-lived tail writer and pinned reader connections retain the
+default buffer.
 
 The paired WSL ext4 run reported the following end-to-end latencies in
 milliseconds. Each latency cell lists one-flush / separate publication.

@@ -363,6 +363,23 @@ impl RemoteReplicaClient {
     /// an established socket with a PID on each end is the observable form of "these
     /// processes are talking to each other".
     pub fn connect(endpoint: &str, options: &ReplicaClientOptions) -> Result<Self, ObjectError> {
+        Self::connect_buffered(endpoint, options, None)
+    }
+
+    pub(in crate::cluster) fn connect_for_native_control(
+        endpoint: &str,
+        options: &ReplicaClientOptions,
+    ) -> Result<Self, ObjectError> {
+        // Staged write and storage control replies are small. Larger reads
+        // still work through BufReader's direct-read path.
+        Self::connect_buffered(endpoint, options, Some(512))
+    }
+
+    fn connect_buffered(
+        endpoint: &str,
+        options: &ReplicaClientOptions,
+        read_capacity: Option<usize>,
+    ) -> Result<Self, ObjectError> {
         let address = if options.deadline.is_some() || options.tls.is_some() {
             endpoint.parse::<SocketAddr>().map_err(|_| {
                 ObjectError::InvalidArgument(
@@ -410,7 +427,10 @@ impl RemoteReplicaClient {
             deadline: options.deadline,
             endpoint: endpoint.to_string(),
             peer: address,
-            reader: BufReader::new(stream),
+            reader: match read_capacity {
+                Some(capacity) => BufReader::with_capacity(capacity, stream),
+                None => BufReader::new(stream),
+            },
             writer,
             max_payload_bytes: options.max_payload_bytes,
             connection_usable: true,
