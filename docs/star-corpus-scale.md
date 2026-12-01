@@ -332,6 +332,12 @@ from 66.56 to 114.31 ms. The client-side commit timing includes transport,
 consensus, and reply handling. The earlier 501.65 ms final-publication
 stall did not recur in this run.
 
+Native publication now borrows the prior manifest and moves the replacement
+into the catalog. This removes deep manifest copies during preparation and
+apply. Replay, generation, and image-size checks use the same catalog rules
+as other publication paths. The client allocation counts above do not
+measure these metadata-server savings.
+
 ```sh
 MATRIXOBJECT_NATIVE_PROCESS_CHECKPOINT_BYTES=67108864 cargo test --locked --release \
   --all-features --lib measure_native_publication_at_interleaved_catalogs \

@@ -3,7 +3,7 @@
 //! Durable ownership of unpublished native chunks and protection of captured generations.
 //! Storage durability and metadata lease admission are checked by the command layer before
 //! these deterministic transitions are committed. No operation here performs storage IO.
-use crate::chunk_catalog::{ChunkCatalog, ChunkOutcome};
+use crate::chunk_catalog::ChunkCatalog;
 use crate::chunk_manifest::{
     ChunkAttributes, ChunkExtent, ChunkManifest, CHUNK_FLAG_SEALED, CHUNK_FLAG_TAIL,
     CHUNK_KIND_LOG, MAX_CHUNK_EXTENTS,
@@ -899,12 +899,11 @@ impl NativeObjectState {
         let stage = self.live_stage(id, expected_revision, holder, now)?;
         stage.check_publication(&after)?;
         let before = Self::expected(&stage.start, catalog)?;
-        let outcome = ChunkOutcome::decide(before.map(|m| (*m).clone()), after)?;
         let object = stage.start.header()?.object_id();
         let cost = stage.cost();
         let revision = self.next_revision(position)?;
         let size = self.budget(cost, 0)?;
-        catalog.apply(&outcome)?;
+        catalog.apply_publication(before.as_deref(), after)?;
         self.stages.remove(&id);
         self.owners.remove(&object);
         self.last_position = position;
