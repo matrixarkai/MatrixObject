@@ -29,7 +29,9 @@ impl ChunkGroupRoute {
             .group
             .as_ref()
             .ok_or_else(|| invalid("chunk route inventory missing"))?;
-        if group.clone().normalized_inventory()? != *group {
+        if group.identity.as_ref().is_some_and(|identity| identity.is_standalone_star()) {
+            group.validate_star_inventory()?;
+        } else if group.clone().normalized_inventory()? != *group {
             return Err(invalid("noncanonical chunk route inventory"));
         }
         let identity = group.identity.as_ref().unwrap();
