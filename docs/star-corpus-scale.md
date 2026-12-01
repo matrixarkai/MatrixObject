@@ -636,6 +636,24 @@ including their metadata commit phase. The sequential measurements
 establish the observed write savings and leave the latency difference
 between modes unresolved.
 
+A subsequent release run alternated combined and separate writes in
+the same sampling window at each corpus size. For each mode, half of
+the pairs ran the small cohort first and half ran the large cohort first.
+Each row contains 256 publications from a single WSL ext4 run.
+
+| Mode | Starting objects | Publication p50 (ms) | p95 (ms) | p99 (ms) | Max (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Combined | 128 | 39.63 | 54.40 | 69.06 | 71.90 |
+| Combined | 16,384 | 39.47 | 56.91 | 67.96 | 96.14 |
+| Separate | 128 | 45.61 | 59.54 | 68.88 | 79.97 |
+| Separate | 16,384 | 46.87 | 61.93 | 78.78 | 107.61 |
+
+Combined publication kept p99 within 1.10 ms across the two corpus
+sizes, with a higher maximum in the large cohort. Both cohorts averaged
+217 allocation calls over the two modes. The process write counters
+cover the mixed window, so the mode-specific write comparison is the
+sequential run above.
+
 At 4,096 objects, the write phase had a p95/p99 of 34.19/81.08 ms with one
 flush and 37.05/42.18 ms with separate requests. The combined creation RPC
 itself reached 80.53 ms at p99, while route and connection setup and capability
