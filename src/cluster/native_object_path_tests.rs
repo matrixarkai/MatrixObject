@@ -552,6 +552,7 @@ fn measure_native_publication_at_interleaved_catalogs() {
     const SIZES: [usize; 2] = [128, 8192];
     const PAIRS: usize = 256;
     const BODY_BYTES: usize = 4096;
+    let trace_worker = std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_WORKER").is_some();
     const PHASES: [&str; 8] = [
         "total", "begin", "allocate", "write", "publish",
         "publish_route", "publish_verify", "publish_commit",
@@ -593,15 +594,22 @@ fn measure_native_publication_at_interleaved_catalogs() {
     }
     let clients = [&mut small_client, &mut large_client];
     let mut samples = [[[0; PAIRS]; PHASES.len()]; 3];
+    let mut wall_spans = [[(0, 0); PAIRS]; 2];
     #[cfg(target_os = "linux")]
     let writes_before = [&small, &large].map(cluster_write_bytes);
     #[cfg(target_os = "linux")]
     let mut allocations = [(0, 0); 2];
     for pair in 0..PAIRS {
         for cohort in [pair % 2, 1 - pair % 2] {
+            if trace_worker {
+                wall_spans[cohort][pair].0 = crate::cluster::consensus_checkpoint::checkpoint_clock_ns();
+            }
             #[cfg(target_os = "linux")]
             allocation_measurement::start();
             let timings = publish(clients[cohort], SIZES[cohort] + pair);
+            if trace_worker {
+                wall_spans[cohort][pair].1 = crate::cluster::consensus_checkpoint::checkpoint_clock_ns();
+            }
             #[cfg(target_os = "linux")]
             {
                 let (calls, bytes) = allocation_measurement::finish();
@@ -624,13 +632,17 @@ fn measure_native_publication_at_interleaved_catalogs() {
         eprintln!("NATIVE_INTERLEAVED_COST corpus={} samples={PAIRS} allocation_calls={calls} allocation_bytes={bytes} data_write_bytes={} metadata_write_bytes={} logical_bytes={}",
             SIZES[cohort], data - data_before, metadata - metadata_before, PAIRS * BODY_BYTES);
     }
-    for (corpus, by_phase) in SIZES.into_iter().zip(&samples[..2]) {
+    for (cohort, (corpus, by_phase)) in SIZES.into_iter().zip(&samples[..2]).enumerate() {
         let mut slowest: [usize; PAIRS] = std::array::from_fn(|index| index);
         slowest.sort_unstable_by_key(|&pair| std::cmp::Reverse(by_phase[0][pair]));
         for &pair in &slowest[..5] {
             let [total, begin, allocate, write, publish, route, verify, commit] =
                 by_phase.map(|times| times[pair]);
             eprintln!("NATIVE_INTERLEAVED_TAIL corpus={corpus} pair={pair} total_ns={total} begin_ns={begin} allocate_ns={allocate} write_ns={write} publish_ns={publish} publish_route_ns={route} publish_verify_ns={verify} publish_commit_ns={commit}");
+            if trace_worker {
+                let (start, end) = wall_spans[cohort][pair];
+                eprintln!("NATIVE_INTERLEAVED_TAIL_SPAN corpus={corpus} pair={pair} start_ns={start} end_ns={end}");
+            }
         }
     }
     for (cohort, by_phase) in ["128", "8192", "8192_minus_128"].into_iter().zip(samples) {
@@ -639,6 +651,16 @@ fn measure_native_publication_at_interleaved_catalogs() {
             let percentile = |p: usize| times[(PAIRS * p).div_ceil(100) - 1];
             eprintln!("NATIVE_INTERLEAVED cohort={cohort} phase={phase} samples={PAIRS} p50_ns={} p95_ns={} p99_ns={} max_ns={}",
                 percentile(50), percentile(95), percentile(99), times[PAIRS - 1]);
+        }
+    }
+    if trace_worker {
+        for (corpus, cluster) in SIZES.into_iter().zip([&small, &large]) {
+            for node in &cluster.meta {
+                let log = std::fs::read_to_string(node.root.join("process.stderr")).unwrap();
+                for event in log.lines().filter(|line| line.starts_with("NATIVE_WORKER_STALL ")) {
+                    eprintln!("NATIVE_INTERLEAVED_VOTER corpus={corpus} node={} {event}", node.id);
+                }
+            }
         }
     }
 }

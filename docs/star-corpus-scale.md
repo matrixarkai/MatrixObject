@@ -468,6 +468,14 @@ ms, including 1,282.48 ms in the metadata commit RPC. Four other
 large-corpus outliers spent 182–256 ms in replica writes. Allocation and
 amplification held steady in this run while tail latency rose.
 
+Set `MATRIXOBJECT_NATIVE_TRACE_WORKER=1` on the paired benchmark to record
+wall-clock spans for the five slowest client requests and voter work
+phases lasting at least 20 ms. The test logs Raft Ready handling as phase 3,
+checkpoint publication as phase 5, request handling as phase 6, and
+application outcome handling as phase 9. A matching span identifies where
+the worker spent time. File sync and scheduler delays can both appear
+in the Raft Ready phase.
+
 At 4,096 objects, the write phase had a p95/p99 of 34.19/81.08 ms with one
 flush and 37.05/42.18 ms with separate requests. The combined creation RPC
 itself reached 80.53 ms at p99, while route and connection setup and capability
