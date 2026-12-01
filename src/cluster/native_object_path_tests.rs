@@ -14,6 +14,59 @@ use std::time::{Duration, Instant};
 const HELPER: &str = "cluster::meta_server::native_object_path_tests::native_object_process_node";
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(target_os = "linux")]
+mod allocation_measurement {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNTS: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
+    }
+
+    struct MeasuredSystem;
+
+    #[global_allocator]
+    static ALLOCATOR: MeasuredSystem = MeasuredSystem;
+
+    fn record(size: usize) {
+        let _ = COUNTS.try_with(|counts| {
+            if let Some((calls, bytes)) = counts.get() {
+                counts.set(Some((calls + 1, bytes + size as u64)));
+            }
+        });
+    }
+
+    // SAFETY: every allocation uses System with the original pointer and layout.
+    unsafe impl GlobalAlloc for MeasuredSystem {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            record(layout.size());
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            record(layout.size());
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            record(size);
+            unsafe { System.realloc(ptr, layout, size) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    pub(super) fn start() {
+        COUNTS.set(Some((0, 0)));
+    }
+
+    pub(super) fn finish() -> (u64, u64) {
+        COUNTS.take().unwrap()
+    }
+}
+
 #[test]
 #[ignore = "owned child process entry"]
 fn native_object_process_node() {
@@ -360,6 +413,8 @@ fn cluster_write_bytes(cluster: &Cluster) -> (u64, u64) {
 fn measure_native_publication_at_growing_catalogs() {
     const SAMPLES: usize = 256;
     let paired = std::env::var_os("MATRIXOBJECT_NATIVE_PAIRED_PUBLICATION").is_some();
+    #[cfg(target_os = "linux")]
+    let measure_allocations = std::env::var_os("MATRIXOBJECT_NATIVE_MEASURE_ALLOCATIONS").is_some();
     let cluster = Cluster::new();
     let mut client = cluster.client();
     let body = [71; 4096];
@@ -369,6 +424,8 @@ fn measure_native_publication_at_growing_catalogs() {
             std::array::from_fn(|_| std::array::from_fn(|_| Vec::with_capacity(SAMPLES)));
         #[cfg(target_os = "linux")]
         let mut writes = [(0, 0); 2];
+        #[cfg(target_os = "linux")]
+        let mut allocations = [(0, 0); 2];
         while count < corpus + SAMPLES {
             #[cfg(target_os = "linux")]
             let before = (count >= corpus).then(|| cluster_write_bytes(&cluster));
@@ -382,9 +439,19 @@ fn measure_native_publication_at_growing_catalogs() {
             let begun = Instant::now();
             let owned = client.allocate(&mut stage, "native-group", body.len() as u64).unwrap();
             let allocated = Instant::now();
+            #[cfg(target_os = "linux")]
+            if measure_allocations && count >= corpus {
+                allocation_measurement::start();
+            }
             let [connect, initialize, capability, append] = client
                 .measure_sealed_chunk_write(&stage, &owned, &body, attempt, mode == 0)
                 .unwrap();
+            #[cfg(target_os = "linux")]
+            if measure_allocations && count >= corpus {
+                let (calls, bytes) = allocation_measurement::finish();
+                allocations[mode].0 += calls;
+                allocations[mode].1 += bytes;
+            }
             let written = Instant::now();
             let published = client.publish(&stage, false).unwrap();
             let finished = Instant::now();
@@ -423,6 +490,11 @@ fn measure_native_publication_at_growing_catalogs() {
         for (mode, samples) in modes.into_iter().enumerate().take(if paired { 2 } else { 1 }) {
             let mode_name = if mode == 0 { "one_flush" } else { "separate" };
             let expected = if paired { SAMPLES / 2 } else { SAMPLES };
+            #[cfg(target_os = "linux")]
+            if measure_allocations {
+                eprintln!("NATIVE_PUBLICATION_ALLOCATIONS corpus={corpus} mode={mode_name} samples={expected} calls={} requested_bytes={}",
+                    allocations[mode].0, allocations[mode].1);
+            }
             #[cfg(target_os = "linux")]
             eprintln!("NATIVE_PUBLICATION_IO corpus={corpus} mode={mode_name} data_write_bytes={} metadata_write_bytes={} logical_bytes={}",
                 writes[mode].0, writes[mode].1, expected * body.len());

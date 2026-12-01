@@ -176,6 +176,15 @@ The I/O counters are sampled around each publication, so asynchronous
 metadata-voter work can be charged to the next publication or fall between
 samples. The data replicas acknowledge their writes before publication returns.
 
+On Linux, also set `MATRIXOBJECT_NATIVE_MEASURE_ALLOCATIONS=1` to count
+allocation and reallocation requests on the benchmark thread during the
+staged write. The byte count sums requested sizes, including the new size
+of each reallocation. Replica and metadata processes, other threads, and
+the begin, allocate, publish, and read phases are outside this measurement.
+Across all three catalog windows, the measured client staged write made
+133 allocation requests totaling 35,781 bytes per object with one flush,
+versus 139 requests totaling 36,248 bytes with separate requests.
+
 The paired WSL ext4 run reported the following end-to-end latencies in
 milliseconds. Each latency cell lists one-flush / separate publication.
 
