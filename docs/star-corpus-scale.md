@@ -564,6 +564,21 @@ replica write phase, and both baseline cohorts saw slower writes. This
 variation limits how much of the between-run latency difference can be
 attributed to the code changes.
 
+The same release binaries completed a second run on the same runner,
+this time with the baseline first.
+
+| Revision | Starting objects | p50 (ms) | p95 (ms) | p99 (ms) | Max (ms) | Client calls / bytes per object | Total write amplification |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline | 128 | 71.52 | 87.33 | 92.92 | 98.31 | 231 / 16,230 | 27.949× |
+| Baseline | 8,192 | 71.12 | 88.88 | 95.33 | 103.29 | 231 / 16,266 | 27.961× |
+| Merged | 128 | 37.89 | 80.53 | 88.09 | 93.08 | 226 / 15,644 | 27.926× |
+| Merged | 8,192 | 36.47 | 79.83 | 89.04 | 95.09 | 226 / 15,680 | 27.953× |
+
+The merged build's p99 varied across runs but stayed within 7 ms between
+the two corpus sizes in each run. The allocation savings repeated exactly.
+Write amplification stayed within 0.03× across corpus sizes on the merged
+build, and the difference versus baseline varied across runs.
+
 At 4,096 objects, the write phase had a p95/p99 of 34.19/81.08 ms with one
 flush and 37.05/42.18 ms with separate requests. The combined creation RPC
 itself reached 80.53 ms at p99, while route and connection setup and capability
