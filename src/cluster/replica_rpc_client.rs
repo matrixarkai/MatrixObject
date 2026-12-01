@@ -2349,9 +2349,11 @@ fn read_before(
     deadline: Instant,
 ) -> std::io::Result<()> {
     while !bytes.is_empty() {
-        reader
-            .get_ref()
-            .set_read_timeout(Some(time_left(deadline)?))?;
+        let remaining = time_left(deadline)?;
+        // BufReader returns buffered bytes before it attempts another socket read.
+        if reader.buffer().is_empty() {
+            reader.get_ref().set_read_timeout(Some(remaining))?;
+        }
         let count = match reader.read(bytes) {
             Ok(count) => count,
             Err(error)
