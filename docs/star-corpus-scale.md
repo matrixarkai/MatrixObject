@@ -311,6 +311,15 @@ so this result controls for test order and reduces host drift across
 samples while leaving process-specific noise and checkpoint interference
 to be measured separately.
 
+A repeat recorded each phase of the five slowest publications per cohort.
+End-to-end p95 was 61.16 ms at 128 objects and 62.86 ms at 8,192.
+The largest sample at 8,192 took 546.15 ms, including 501.65 ms in
+final publication and 35.48 ms in replica write. Final publication
+includes group routing, replica verification, and metadata commit.
+Its large-corpus p99 was 9.32 ms. The second-slowest sample spent
+84.48 ms of its 100.41 ms in replica write. The two outliers show
+different sources of delay within the same window.
+
 ```sh
 MATRIXOBJECT_NATIVE_PROCESS_CHECKPOINT_BYTES=67108864 cargo test --locked --release \
   --all-features --lib measure_native_publication_at_interleaved_catalogs \
