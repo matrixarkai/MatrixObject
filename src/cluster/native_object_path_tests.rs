@@ -413,6 +413,8 @@ fn cluster_write_bytes(cluster: &Cluster) -> (u64, u64) {
 fn measure_native_publication_at_growing_catalogs() {
     const SAMPLES: usize = 256;
     let paired = std::env::var_os("MATRIXOBJECT_NATIVE_PAIRED_PUBLICATION").is_some();
+    let trace_checkpoints = std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_CHECKPOINTS").is_some();
+    let mut traced_publications = Vec::new();
     #[cfg(target_os = "linux")]
     let measure_allocations = std::env::var_os("MATRIXOBJECT_NATIVE_MEASURE_ALLOCATIONS").is_some();
     let cluster = Cluster::new();
@@ -440,6 +442,8 @@ fn measure_native_publication_at_growing_catalogs() {
             let mut nonce = [0; 32];
             nonce[..16].copy_from_slice(&attempt);
             let start = Instant::now();
+            let trace_start = (trace_checkpoints && count >= corpus)
+                .then(crate::cluster::consensus_checkpoint::checkpoint_clock_ns);
             let mut stage = client.begin("bucket", &key, "writer", nonce, body.len() as u64, None, 120_000).unwrap();
             let begun = Instant::now();
             let owned = client.allocate(&mut stage, "native-group", body.len() as u64).unwrap();
@@ -460,6 +464,14 @@ fn measure_native_publication_at_growing_catalogs() {
             let written = Instant::now();
             let published = client.publish(&stage, false).unwrap();
             let finished = Instant::now();
+            if let Some(start_ns) = trace_start {
+                traced_publications.push((
+                    count,
+                    start_ns,
+                    crate::cluster::consensus_checkpoint::checkpoint_clock_ns(),
+                    (finished - start).as_nanos(),
+                ));
+            }
             #[cfg(target_os = "linux")]
             if let Some(before) = before {
                 let after = cluster_write_bytes(&cluster);
@@ -513,6 +525,22 @@ fn measure_native_publication_at_growing_catalogs() {
                 let percentile = |p: usize| samples[(expected * p).div_ceil(100) - 1];
                 eprintln!("NATIVE_PUBLICATION_CORPUS corpus={corpus} mode={mode_name} phase={phase} samples={expected} p50_ns={} p95_ns={} p99_ns={} max_ns={}",
                     percentile(50), percentile(95), percentile(99), samples[expected - 1]);
+            }
+        }
+    }
+    if trace_checkpoints {
+        for node in cluster.meta.iter().chain(&cluster.data) {
+            let log = std::fs::read_to_string(node.root.join("process.stderr")).unwrap();
+            for event in log.lines().filter_map(|line| line.strip_prefix("NATIVE_CHECKPOINT ")) {
+                let fields: Vec<_> = event.split_ascii_whitespace().collect();
+                let start: u128 = fields[3].parse().unwrap();
+                let end: u128 = fields[4].parse().unwrap();
+                let overlap: Vec<_> = traced_publications.iter()
+                    .filter(|&&(_, from, to, _)| from < end && start < to)
+                    .map(|&(object, _, _, duration)| (object, duration))
+                    .collect();
+                eprintln!("NATIVE_CHECKPOINT_OVERLAP node={} event={event} elapsed_ns={} object_and_publication_ns={overlap:?}",
+                    node.id, end.saturating_sub(start));
             }
         }
     }

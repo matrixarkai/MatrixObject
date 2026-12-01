@@ -248,6 +248,19 @@ catalog size. Replica writes remained 18.16×. The runs did not correlate
 individual latency samples with checkpoint activity, so the gap cannot be
 assigned to checkpoints alone.
 
+A traced repeat at the 1 MiB threshold used
+`MATRIXOBJECT_NATIVE_TRACE_CHECKPOINTS=1` to match foreground checkpoint
+spans on all three metadata voters to timed publications. Across 12
+checkpoints, foreground snapshot capture took 0.025–3.980 ms and installation
+took 9.78–32.28 ms. The pinned MatrixRaft runtime rewrites and syncs the WAL
+on the consensus worker during installation. In the 4,096-object window,
+three installs overlapped three distinct publications. The two one-flush
+samples took 85.86 and 93.44 ms, below that mode's 98.07 ms p95. The
+separate-request sample took 108.00 ms, below its 117.42 ms p95. No timed
+publication above its mode's p95 overlapped a traced foreground checkpoint
+span. The trace does not cover background checkpoint encoding or I/O, and
+overlap does not establish how much time a caller spent waiting for a voter.
+
 At 4,096 objects, the write phase had a p95/p99 of 34.19/81.08 ms with one
 flush and 37.05/42.18 ms with separate requests. The combined creation RPC
 itself reached 80.53 ms at p99, while route and connection setup and capability

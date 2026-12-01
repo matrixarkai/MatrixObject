@@ -173,6 +173,26 @@ fn heap_releases() -> u64 {
 type CaptureWorker = std::thread::JoinHandle<
     Result<Option<(matrixraft::peer_runtime::PreparedCheckpoint, u64)>, RaftError>,
 >;
+#[cfg(test)]
+fn trace_checkpoint<T>(kind: u32, index: u64, phase: &str, action: impl FnOnce() -> T) -> T {
+    if std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_CHECKPOINTS").is_none() {
+        return action();
+    }
+    let start = checkpoint_clock_ns();
+    let result = action();
+    let end = checkpoint_clock_ns();
+    eprintln!("NATIVE_CHECKPOINT {kind} {index} {phase} {start} {end}");
+    result
+}
+
+#[cfg(test)]
+pub(super) fn checkpoint_clock_ns() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+}
+
 pub(super) struct Policy {
     worker: Option<(CaptureWorker, u64)>,
     kind: u32,
@@ -244,7 +264,13 @@ impl Policy {
             {
                 Some((prepared, length)) => {
                     let index = prepared.position().index;
-                    if peer.install_checkpoint(&prepared)? {
+                    #[cfg(test)]
+                    let installed = trace_checkpoint(self.kind, index, "install", || {
+                        peer.install_checkpoint(&prepared)
+                    });
+                    #[cfg(not(test))]
+                    let installed = peer.install_checkpoint(&prepared);
+                    if installed? {
                         self.checkpoint = index;
                         // Rewriting an ever larger snapshot after only a small
                         // WAL increment amplifies writes. Amortize the next
@@ -275,6 +301,11 @@ impl Policy {
         }
         // Export an immutable snapshot on the application thread. Encoding,
         // validation, checksum scans and payload sync run on one worker.
+        #[cfg(test)]
+        let capture = trace_checkpoint(self.kind, index, "snapshot", || {
+            snapshot(ticket.position())
+        })?;
+        #[cfg(not(test))]
         let capture = snapshot(ticket.position())?;
         let worker = std::thread::Builder::new()
             .name("node-checkpoint".into())
