@@ -269,7 +269,27 @@ allocation removed by construction. The record layout, flush, and
 published-prefix checks are unchanged. A Linux syscall trace shows one
 vectored write for the final record header, payload, and seal footer,
 followed by one file sync. The initialization record has its own write.
-The end-to-end latency impact has yet to be measured.
+
+An extended run with this write path used a 64 MiB metadata checkpoint
+threshold and 128 samples per mode at each size. Both modes used 121
+client allocation requests and 12,311 requested bytes per staged write
+at all four sizes. This includes the removal of three member-name
+allocations since the earlier 124-request measurement. Latencies below
+are in milliseconds and each cell lists one-flush / separate publication.
+
+| Starting objects | p50 | p95 | p99 | Total write amplification |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 | 54.93 / 66.40 | 69.53 / 88.28 | 88.85 / 118.68 | 27.91× / 33.92× |
+| 1,024 | 55.73 / 66.44 | 65.56 / 74.95 | 71.35 / 77.84 | 27.93× / 33.89× |
+| 4,096 | 54.08 / 64.85 | 64.63 / 74.66 | 74.43 / 76.74 | 27.88× / 33.97× |
+| 8,192 | 38.44 / 44.37 | 49.72 / 57.32 | 58.15 / 63.00 | 28.05× / 34.13× |
+
+Data writes ranged from 18.14× to 18.16× with one flush and were
+24.16× with separate requests. Both modes became faster in the final
+window. The largest one-flush sample there was 105.93 ms. The sequential
+sweep cannot distinguish a corpus effect from changing host conditions
+across windows. The paired comparison switches the entire publication
+path, so it does not isolate the latency effect of the vectored write.
 
 At 4,096 objects, the write phase had a p95/p99 of 34.19/81.08 ms with one
 flush and 37.05/42.18 ms with separate requests. The combined creation RPC
