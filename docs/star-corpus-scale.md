@@ -382,6 +382,25 @@ per operation.
 This isolates native outcome validation and application. It excludes
 batch rollback, the Raft journal, checkpoint overlap, and network latency.
 
+Two further interleaved runs compared the revision before the catalog-root
+change (`37e7cfb9`) with the current outcome path (`a874701a`). Both
+used the 64 MiB metadata checkpoint threshold and 256 pairs.
+
+| Revision | Starting objects | Publication p95 / p99 (ms) | Maximum commit RPC (ms) |
+| --- | ---: | ---: | ---: |
+| Before | 128 | 51.21 / 56.06 | 8.41 |
+| Before | 8,192 | 50.00 / 60.46 | 488.84 |
+| After | 128 | 64.99 / 77.39 | 11.09 |
+| After | 8,192 | 65.40 / 100.18 | 19.49 |
+
+The baseline's 488.84 ms commit repeated at pair 172, where prior runs
+also saw a commit or final-publication stall. The current run did not
+reproduce it. Its three slowest large-corpus requests each spent over
+75 ms in the replica write phase. Metadata voter file-read counters
+stayed constant during sampling in the current run. The runs were
+sequential across revisions, so the change in maximum commit time is
+observational. The earlier stall's cause is still unconfirmed.
+
 ```sh
 cargo test --locked --release --all-features --lib \
   measure_native_publication_apply_allocations -- --ignored --nocapture
