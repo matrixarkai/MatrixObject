@@ -172,6 +172,12 @@ fn two_extents_of_one_object_never_name_the_same_page() {
     // runs of one chunk that touch without overlapping are fine, in either order
     let touching = paged_manifest(vec![paged("group-a", 9, 3, 0, PAGE), paged("group-a", 9, 0, PAGE, 2 * PAGE)]);
     touching.validate().unwrap();
+    let out_of_order = paged_manifest(vec![
+        paged("group-a", 9, 0, 0, PAGE),
+        paged("group-a", 10, 0, PAGE, PAGE),
+        paged("group-a", 9, 0, 2 * PAGE, PAGE),
+    ]);
+    assert!(refused(&out_of_order).contains("overlap the same pages"));
 }
 
 #[test]
