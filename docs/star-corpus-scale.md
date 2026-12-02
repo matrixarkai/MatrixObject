@@ -669,6 +669,21 @@ Both cohorts averaged 217 allocation calls per publication across the
 two modes. Mixed-window write amplification was 30.939× at 128 and
 30.967× at 32,768. The process counters aggregate both modes.
 
+A follow-up used the same prefilled clusters for four windows of 128
+publications per cohort, in the order combined, separate, separate,
+combined. Each window sampled the process write counters independently.
+
+| Mode | Starting objects | Samples | Allocation calls per publication | Total write amplification |
+| --- | ---: | ---: | ---: | ---: |
+| Combined | 128 | 256 | 217 | 27.945× |
+| Combined | 32,768 | 256 | 217 | 27.969× |
+| Separate | 128 | 256 | 217 | 33.938× |
+| Separate | 32,768 | 256 | 217 | 33.930× |
+
+Combined creation saved 6 MiB of replica writes at each corpus size.
+At 32,768 objects, total write amplification fell by 17.6%. The
+alternating run above provides the latency comparison.
+
 At 4,096 objects, the write phase had a p95/p99 of 34.19/81.08 ms with one
 flush and 37.05/42.18 ms with separate requests. The combined creation RPC
 itself reached 80.53 ms at p99, while route and connection setup and capability
