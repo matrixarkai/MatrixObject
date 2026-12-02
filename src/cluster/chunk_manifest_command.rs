@@ -48,13 +48,28 @@ pub(super) fn prepare<'a>(
 
 /// Apply a committed outcome. Returns whether the catalog changed.
 pub(super) fn apply(service: &mut MatrixMetaService, outcome: &ChunkOutcome) -> Result<bool, ObjectError> {
-    reject_initialized(outcome)?;
-    crate::native_object_outcome::reject_legacy_write(service, &outcome.object_id()?)?;
+    check_legacy_write(service, outcome)?;
     let changed = service.chunk_catalog.apply(outcome)?;
     if changed {
         service.invalidate_snapshot_export_cache();
     }
     Ok(changed)
+}
+
+/// Install the decoded manifest directly when applying a committed log entry.
+#[cfg(feature = "metadata-consensus")]
+pub(super) fn apply_owned(service: &mut MatrixMetaService, outcome: ChunkOutcome) -> Result<bool, ObjectError> {
+    check_legacy_write(service, &outcome)?;
+    let changed = service.chunk_catalog.apply_owned(outcome)?;
+    if changed {
+        service.invalidate_snapshot_export_cache();
+    }
+    Ok(changed)
+}
+
+fn check_legacy_write(service: &MatrixMetaService, outcome: &ChunkOutcome) -> Result<(), ObjectError> {
+    reject_initialized(outcome)?;
+    crate::native_object_outcome::reject_legacy_write(service, &outcome.object_id()?)
 }
 
 // Initialized objects need the staged publication and read-pin protocol. Older publication

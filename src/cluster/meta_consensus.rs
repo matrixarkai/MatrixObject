@@ -894,7 +894,7 @@ fn apply_committed(
         if !entry.chunk_outcome.is_empty() {
             // The leader proved this applies when it prepared it, so a failure here is a defect.
             crate::chunk_catalog::ChunkOutcome::from_bytes(&entry.chunk_outcome)
-                .and_then(|outcome| super::chunk_manifest_command::apply(service, &outcome))
+                .and_then(|outcome| super::chunk_manifest_command::apply_owned(service, outcome))
                 .map_err(storage)?;
         }
         if !entry.outcome.is_empty() {
