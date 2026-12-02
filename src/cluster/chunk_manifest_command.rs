@@ -20,9 +20,9 @@ use crate::ObjectId;
 use crate::{MatrixMetaService, ObjectError};
 
 /// What the leader decides for one publication.
-pub(super) enum Decision {
+pub(super) enum Decision<'a> {
     /// The catalog changes: the outcome is proposed, and the reply is the manifest it publishes.
-    Change(ChunkOutcome, ChunkManifest),
+    Change(&'a ChunkOutcome, ChunkManifest),
     /// The catalog already holds this manifest, so this is a replay: nothing is proposed.
     Unchanged(ChunkManifest),
 }
@@ -32,12 +32,15 @@ pub(super) enum Decision {
 /// This runs every check [`apply`] runs (the generation it was decided from, the manifest's own
 /// validity, the object and image bounds) and, on top of them, the leader's admission limit on new
 /// objects, which a voter never applies to a committed entry.
-pub(super) fn prepare(service: &MatrixMetaService, outcome: &ChunkOutcome) -> Result<Decision, ObjectError> {
+pub(super) fn prepare<'a>(
+    service: &MatrixMetaService,
+    outcome: &'a ChunkOutcome,
+) -> Result<Decision<'a>, ObjectError> {
     reject_initialized(outcome)?;
     crate::native_object_outcome::reject_legacy_write(service, &outcome.object_id()?)?;
     let after = outcome.after()?.clone();
     if service.chunk_catalog.check(outcome, Some(crate::object_manifest::admission_cap()))? {
-        Ok(Decision::Change(outcome.clone(), after))
+        Ok(Decision::Change(outcome, after))
     } else {
         Ok(Decision::Unchanged(after))
     }

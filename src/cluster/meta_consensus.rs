@@ -1089,7 +1089,7 @@ fn propose_chunk_manifest_batch(
         // A replay or a refusal proposes an entry with nothing in it, so its reply waits behind the
         // commit of the prefix it was decided against, as a catalog report's does.
         let payload = Entry {
-            chunk_outcome: match &outcome {
+            chunk_outcome: match outcome {
                 Some(outcome) => outcome.to_bytes().map_err(storage)?,
                 None => Vec::new(),
             },
@@ -1108,7 +1108,7 @@ fn propose_chunk_manifest_batch(
                 .try_send(Err(refused("chunk manifest proposal exceeds byte limit")));
             continue;
         }
-        if let Some(outcome) = &outcome {
+        if let Some(outcome) = outcome {
             #[cfg(test)]
             let injected = CHUNK_APPLY_FAULT.with(|fault| fault.get()) == Some(payloads.len());
             #[cfg(not(test))]
