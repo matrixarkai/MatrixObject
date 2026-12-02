@@ -654,6 +654,21 @@ sizes, with a higher maximum in the large cohort. Both cohorts averaged
 cover the mixed window, so the mode-specific write comparison is the
 sequential run above.
 
+The same alternating fixture completed at 32,768 starting objects
+with 256 publications per mode and corpus size. This run used WSL
+ext4 and a 64 MiB metadata checkpoint threshold.
+
+| Mode | Starting objects | Publication p50 (ms) | p95 (ms) | p99 (ms) | Max (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Combined | 128 | 45.24 | 94.14 | 105.51 | 123.76 |
+| Combined | 32,768 | 45.08 | 91.28 | 108.72 | 122.35 |
+| Separate | 128 | 51.32 | 108.29 | 134.62 | 370.53 |
+| Separate | 32,768 | 52.94 | 108.77 | 135.31 | 145.67 |
+
+Both cohorts averaged 217 allocation calls per publication across the
+two modes. Mixed-window write amplification was 30.939× at 128 and
+30.967× at 32,768. The process counters aggregate both modes.
+
 At 4,096 objects, the write phase had a p95/p99 of 34.19/81.08 ms with one
 flush and 37.05/42.18 ms with separate requests. The combined creation RPC
 itself reached 80.53 ms at p99, while route and connection setup and capability
