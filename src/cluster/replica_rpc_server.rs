@@ -503,11 +503,21 @@ impl ReplicaNodeServer {
         stage_id: u64,
         check: super::native_object_commands::NativeRetirementCheck,
     ) -> Result<(), ObjectError> {
+        Self::apply_native_retirement(&self.replica, self.heartbeat.as_ref(), stage_id, check)
+    }
+
+    #[cfg(feature = "metadata-consensus")]
+    fn apply_native_retirement(
+        replica: &Mutex<NodeReplica>,
+        heartbeat: Option<&ReplicaHeartbeatOptions>,
+        stage_id: u64,
+        check: super::native_object_commands::NativeRetirementCheck,
+    ) -> Result<(), ObjectError> {
         use super::native_object_commands::{NativeObjectRead, NativeObjectRequest};
         use super::native_storage_authority::{StorageOwner, RETIRED};
         use super::{MetaClientOptions, RemoteMetaClient};
 
-        let options = self.heartbeat.as_ref().ok_or_else(|| {
+        let options = heartbeat.ok_or_else(|| {
             ObjectError::PreconditionFailed("native retirement requires configured metadata".into())
         })?;
         let identity = options.expected_metadata_identity.as_ref().ok_or_else(|| {
@@ -535,6 +545,7 @@ impl ReplicaNodeServer {
             identity,
             &MetaClientOptions {
                 tls: Some(tls),
+                deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(3)),
                 ..Default::default()
             },
         )?;
@@ -553,10 +564,9 @@ impl ReplicaNodeServer {
             initialization: member.initialization,
             state: RETIRED,
         };
-        let mut replica = self
-            .replica
-            .lock()
+        let mut replica = replica.lock()
             .map_err(|_| ObjectError::Corruption("replica state locked".into()))?;
+        check_replica_health(&mut replica)?;
         replica
             .log_chunks
             .as_mut()
@@ -626,6 +636,8 @@ impl ReplicaNodeServer {
             let stop = Arc::clone(&self.stop);
             let options = self.options.clone();
             let group_commit = group_commit.clone();
+            #[cfg(feature = "metadata-consensus")]
+            let retirement_metadata = self.heartbeat.clone();
             #[cfg(feature = "chunk-consensus")]
             let consensus = self.consensus.clone();
             handles.push(std::thread::spawn(move || {
@@ -638,6 +650,8 @@ impl ReplicaNodeServer {
                     executors,
                     dispatch,
                     group_commit,
+                    #[cfg(feature = "metadata-consensus")]
+                    retirement_metadata,
                     #[cfg(feature = "chunk-consensus")]
                     consensus,
                 );
@@ -705,6 +719,8 @@ fn accept_loop(
     executors: usize,
     dispatch: super::connections::Dispatch,
     group_commit: Option<Arc<star_group_commit::Committer>>,
+    #[cfg(feature = "metadata-consensus")]
+    retirement_metadata: Option<ReplicaHeartbeatOptions>,
     #[cfg(feature = "chunk-consensus")] consensus: Option<Arc<consensus::ChunkConsensus>>,
 ) {
     let responders = (0..executors)
@@ -717,6 +733,8 @@ fn accept_loop(
                     &counters,
                     &options,
                     group_commit.as_ref(),
+                    #[cfg(feature = "metadata-consensus")]
+                    retirement_metadata.as_ref(),
                     #[cfg(feature = "chunk-consensus")]
                     consensus.as_deref(),
                 )
@@ -746,6 +764,8 @@ fn frame_response(
     counters: &Arc<NodeCounters>,
     options: &ReplicaNodeOptions,
     group_commit: Option<&Arc<star_group_commit::Committer>>,
+    #[cfg(feature = "metadata-consensus")]
+    retirement_metadata: Option<&ReplicaHeartbeatOptions>,
     #[cfg(feature = "chunk-consensus")] consensus: Option<&consensus::ChunkConsensus>,
 ) -> super::connections::Response {
     let wire_bytes = payload.len();
@@ -768,13 +788,27 @@ fn frame_response(
             Ok(request) => {
                 if options.tls.is_none()
                     && matches!(&request, ReplicaRequest::LogOp(op)
-                        if op.op == super::log_op::OP_RETIREMENT_STATUS)
+                        if matches!(op.op, super::log_op::OP_RETIREMENT_STATUS | super::log_op::OP_RETIREMENT_APPLY))
                 {
                     counters.failures.fetch_add(1, Ordering::Relaxed);
                     return super::connections::Response::Immediate(encode_failure(
                         StatusCode::PreconditionFailed,
-                        "retirement status requires authenticated replica transport",
+                        "retirement requires authenticated replica transport",
                     ));
+                }
+                if let ReplicaRequest::LogOp(op) = &request {
+                    if op.op == super::log_op::OP_RETIREMENT_APPLY {
+                        #[cfg(feature = "metadata-consensus")]
+                        let result = apply_retirement_rpc(replica, retirement_metadata, op)
+                            .map(|()| ReplicaReply::LogOp(op.retirement_reply(options.max_payload_bytes)));
+                        #[cfg(not(feature = "metadata-consensus"))]
+                        let result = Err(ObjectError::PreconditionFailed(
+                            "native retirement requires metadata consensus".into(),
+                        ));
+                        return super::connections::Response::Immediate(encode_frame_result(
+                            result, counters, options.max_payload_bytes,
+                        ));
+                    }
                 }
                 if options.journal_deferred_completion {
                     if let Some(committer) =
@@ -891,6 +925,37 @@ fn frame_response(
             }
         },
     })
+}
+
+#[cfg(feature = "metadata-consensus")]
+fn apply_retirement_rpc(
+    replica: &Mutex<NodeReplica>,
+    heartbeat: Option<&ReplicaHeartbeatOptions>,
+    op: &super::log_op::LogOpRequest,
+) -> Result<(), ObjectError> {
+    let options = heartbeat.ok_or_else(|| {
+        ObjectError::PreconditionFailed("native retirement requires configured metadata".into())
+    })?;
+    let invalid = |_| ObjectError::InvalidArgument("invalid retirement allocation coordinates".into());
+    let volume = u32::try_from(op.volume).map_err(invalid)?;
+    let chunk = u32::try_from(op.chunk).map_err(invalid)?;
+    let allocation_id = (u64::from(volume) << 32) | u64::from(chunk);
+    ReplicaNodeServer::apply_native_retirement(
+        replica,
+        Some(options),
+        op.retirement_stage,
+        super::native_object_commands::NativeRetirementCheck {
+            retirement_position: op.retirement_position,
+            allocation_id,
+            chunk_generation: op.generation,
+            writer_epoch: op.epoch,
+            member: Some(crate::initialized_log_manifest::InitializedReplica {
+                member_id: options.node_id.clone(),
+                storage_incarnation: op.storage_incarnation().unwrap().to_vec(),
+                initialization: op.initialization_tag().unwrap().to_vec(),
+            }),
+        },
+    )
 }
 
 fn encode_frame_result(

@@ -3,7 +3,7 @@
 use super::*;
 use crate::cluster::{
     ChunkGroupCatalog, ChunkGroupConfig, ChunkGroupIdentity, MetaClientOptions, MetaRaftOptions,
-    RemoteMetaClient, ReplicaClientOptions, ReplicaNodeOptions, ReplicaNodeServer,
+    RemoteMetaClient, RemoteReplicaClient, ReplicaClientOptions, ReplicaNodeOptions, ReplicaNodeServer,
 };
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -246,8 +246,10 @@ fn authenticated_retirement_removes_only_the_confirmed_allocation() {
         checks[0].retirement_position
     );
     assert!(client.next_native_retirement(cursor).unwrap().is_none());
-    for (replica, check) in replicas.iter_mut().zip(&checks).take(2) {
+    for (replica, check) in replicas.iter_mut().zip(&checks) {
         configure(replica, check);
+    }
+    for (replica, check) in replicas.iter_mut().zip(&checks).take(2) {
         replica.retire_native_allocation(2, check.clone()).unwrap();
     }
     assert!(!paths[0].exists() && !paths[1].exists() && paths[2].exists());
@@ -256,7 +258,7 @@ fn authenticated_retirement_removes_only_the_confirmed_allocation() {
         let worker = std::thread::spawn(move || replica.serve().unwrap());
         (stop, worker)
     };
-    let mut servers: Vec<_> = replicas.into_iter().map(serve_replica).collect();
+    let servers: Vec<_> = replicas.into_iter().map(serve_replica).collect();
     let replica_options = ReplicaClientOptions {
         tls: Some(tls.clone()),
         ..Default::default()
@@ -275,13 +277,14 @@ fn authenticated_retirement_removes_only_the_confirmed_allocation() {
     ));
     assert!(client.native_object(verify()).is_err());
 
-    let (last_stop, last_worker) = servers.pop().unwrap();
-    last_stop.stop();
-    last_worker.join().unwrap();
-    let mut last = bind_replica(&replica_endpoints[2], &directories[2]);
-    configure(&mut last, &checks[2]);
-    last.retire_native_allocation(2, checks[2].clone()).unwrap();
-    servers.push(serve_replica(last));
+    let mut last = RemoteReplicaClient::connect(&replica_endpoints[2], &replica_options).unwrap();
+    let mut stale = checks[2].clone();
+    stale.writer_epoch += 1;
+    assert!(last.retire_native_allocation(2, &stale).is_err());
+    assert!(paths[2].exists());
+    last.retire_native_allocation(2, &checks[2]).unwrap();
+    last.retire_native_allocation(2, &checks[2]).unwrap();
+    drop(last);
     client
         .verify_native_retirement_members(&discovered, &replica_options)
         .unwrap();

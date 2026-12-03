@@ -529,15 +529,7 @@ impl LogChunkStore {
                     state: super::native_storage_authority::RETIRED,
                 };
                 self.verify_native_retirement(request.storage_incarnation().unwrap(), &owner)?;
-                return Ok(LogOpReply {
-                    publication_supported: true,
-                    publication_protocol: 5,
-                    publication_payload_limit: self.publication_payload_limit as u64,
-                    storage_hi: request.storage_hi,
-                    storage_lo: request.storage_lo,
-                    retirement_confirmed: true,
-                    ..Default::default()
-                });
+                return Ok(request.retirement_reply(self.publication_payload_limit));
             }
             #[cfg(not(feature = "metadata-consensus"))]
             return Err(ObjectError::PreconditionFailed(
