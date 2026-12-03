@@ -120,6 +120,14 @@ pub struct NativeObjectClient {
     replica: ReplicaClientOptions,
     chunk_bytes: u64,
     origin: std::sync::Arc<()>,
+    admitted_write_route: Option<AdmittedWriteRoute>,
+}
+
+struct AdmittedWriteRoute {
+    stage_id: u64,
+    allocation_id: u64,
+    group: String,
+    endpoints: [String; 3],
 }
 impl NativeObjectClient {
     pub fn new(meta: RemoteMetaClient, replica: ReplicaClientOptions) -> Self {
@@ -128,6 +136,7 @@ impl NativeObjectClient {
             replica,
             chunk_bytes: 64 * 1024 * 1024,
             origin: std::sync::Arc::new(()),
+            admitted_write_route: None,
         }
     }
     pub fn with_chunk_bytes(mut self, bytes: u64) -> Result<Self, ObjectError> {
@@ -295,7 +304,10 @@ impl NativeObjectClient {
             collect_member_replies(&mut pending, &mut replies);
         }
         let mut replicas = Vec::with_capacity(3);
-        for ((client, result), member_id) in clients.into_iter().zip(replies).zip(group.member_ids) {
+        let mut endpoints = std::array::from_fn(|_| String::new());
+        for (index, ((client, result), member_id)) in
+            clients.into_iter().zip(replies).zip(group.member_ids).enumerate()
+        {
             let probe = member_log_reply(result.unwrap(), &client)?;
             let root = probe
                 .storage_incarnation()
@@ -308,6 +320,7 @@ impl NativeObjectClient {
                 storage_incarnation: root.to_vec(),
                 ..Default::default()
             });
+            endpoints[index] = client.into_endpoint();
         }
         let offset = stage
             .chunks
@@ -355,6 +368,12 @@ impl NativeObjectClient {
             .ok_or_else(|| invalid("native extension omitted its allocation"))?;
         stage.revision = reply.stage_revision;
         stage.chunks.push(owned.clone());
+        self.admitted_write_route = Some(AdmittedWriteRoute {
+            stage_id: stage.start.stage_id,
+            allocation_id: owned.allocation_id,
+            group: group.placement_id,
+            endpoints,
+        });
         Ok(owned)
     }
     pub fn write_chunk(
@@ -418,7 +437,14 @@ impl NativeObjectClient {
         let create_sealed = seal && data.len() <= super::log_op::MAX_OP_DATA;
         let seal = seal || extent.object_offset.checked_add(extent.length)
             .ok_or_else(|| invalid("stage range overflow"))? < stage.start.target_length;
-        let group = self.group(&extent.group)?;
+        // Admission has already checked this fixed route. Reuse it once for
+        // the matching allocation, while still probing each storage incarnation.
+        let endpoints = match self.admitted_write_route.take() {
+            Some(route) if route.stage_id == stage.start.stage_id
+                && route.allocation_id == owned.allocation_id
+                && route.group == extent.group => route.endpoints,
+            _ => self.group(&extent.group)?.api_endpoints.try_into().unwrap(),
+        };
         let mut clients: [Option<RemoteReplicaClient>; 3] = std::array::from_fn(|_| None);
         let mut requests: [Option<LogOpRequest>; 3] = std::array::from_fn(|_| None);
         let mut identities = [([0; 16], [0; 16]); 3];
@@ -426,7 +452,7 @@ impl NativeObjectClient {
         let mut sealed = [false; 3];
         let mut expected_crc = None;
         let mut expected_digest = None;
-        for (i, endpoint) in group.api_endpoints.iter().enumerate() {
+        for (i, endpoint) in endpoints.iter().enumerate() {
             let root: [u8; 16] = binding.replicas[i]
                 .storage_incarnation
                 .as_slice()
@@ -483,7 +509,7 @@ impl NativeObjectClient {
             let creating = started.map(|_| Instant::now());
             let tag = identity.record_tag(extent.volume_id, extent.chunk_id, binding.chunk_generation,
                 0, extent.object_offset, data.len() as u32)?;
-            append_to_members(&append_target, &group, &self.replica, &mut clients, data, 0, tag,
+            append_to_members(&append_target, &endpoints, &self.replica, &mut clients, data, 0, tag,
                 extent.length, Some((super::log_op::FLAG_CREATE_SEALED, crate::log_chunk::crc32c(data))), None)?;
             #[cfg(test)]
             if let Some(timings) = timings.take() {
@@ -492,7 +518,7 @@ impl NativeObjectClient {
             }
             return Ok(());
         }
-        for (slot, endpoint) in clients.iter_mut().zip(&group.api_endpoints) {
+        for (slot, endpoint) in clients.iter_mut().zip(&endpoints) {
             if slot.is_none() {
                 *slot = Some(RemoteReplicaClient::connect_for_native_control(endpoint, &self.replica)?);
             }
@@ -555,7 +581,7 @@ impl NativeObjectClient {
             if shared_writes {
                 append_to_members(
                     &append_target,
-                    &group,
+                    &endpoints,
                     &self.replica,
                     &mut clients,
                     body,
@@ -1434,7 +1460,7 @@ impl NativeTailWriter {
             )?;
             if let Err(error) = append_to_members(
                 &append_target,
-                &self.group,
+                &self.group.api_endpoints,
                 &self.options,
                 &mut self.clients,
                 bytes,
@@ -1487,7 +1513,7 @@ impl From<&PhysicalMemberBinding> for AppendTarget {
 // same payload and owns only its member-specific metadata.
 fn append_to_members(
     binding: &AppendTarget,
-    group: &ChunkGroupConfig,
+    endpoints: &[String],
     options: &ReplicaClientOptions,
     clients: &mut [Option<RemoteReplicaClient>],
     data: &[u8],
@@ -1500,7 +1526,7 @@ fn append_to_members(
     let mut errors: [Option<NativeObjectError>; 3] = std::array::from_fn(|_| None);
     for (member, client) in clients.iter_mut().enumerate() {
         if client.is_none() {
-            match RemoteReplicaClient::connect(&group.api_endpoints[member], options) {
+            match RemoteReplicaClient::connect(&endpoints[member], options) {
                 Ok(connected) => *client = Some(connected),
                 Err(error) => errors[member] = Some(NativeObjectError::Unknown(error)),
             }
@@ -1912,7 +1938,7 @@ mod shared_write_tests {
                 let tag = (index as u128 + 1).to_le_bytes();
                 for samples in [&mut append_samples, &mut retry_samples] {
                     let start = Instant::now();
-                    append_to_members(&AppendTarget::from(&binding), &group, &options, &mut clients, &data,
+                    append_to_members(&AppendTarget::from(&binding), &group.api_endpoints, &options, &mut clients, &data,
                         offset, tag, offset + BYTES as u64, None, None).unwrap();
                     samples.push(start.elapsed().as_nanos());
                 }
@@ -1945,7 +1971,7 @@ mod shared_write_tests {
                 let offset = (SAMPLES * BYTES + index * LARGE_BYTES) as u64;
                 let tag = (SAMPLES as u128 + index as u128 + 1).to_le_bytes();
                 let start = Instant::now();
-                append_to_members(&AppendTarget::from(&binding), &group, &options, &mut clients, &large_data,
+                append_to_members(&AppendTarget::from(&binding), &group.api_endpoints, &options, &mut clients, &large_data,
                     offset, tag, offset + LARGE_BYTES as u64, None, None).unwrap();
                 large_samples.push(start.elapsed().as_nanos());
             }
