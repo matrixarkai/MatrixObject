@@ -410,6 +410,17 @@ impl MetaConsensus {
             return Ok(reply);
         }
         let progress = RequestProgress::new(read_only(&request));
+        #[cfg(test)]
+        let progress = {
+            let mut progress = progress;
+            if matches!(&request, MetaRequest::NativeObject(command)
+                if command.read.as_ref().is_some_and(|read| read.kind == 4))
+                && std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_METADATA_READS").is_some()
+            {
+                progress.enable_read_trace();
+            }
+            progress
+        };
         let (reply, rx) = mpsc::sync_channel(1);
         let deadline = Instant::now() + self.timeout;
         self.requests
@@ -423,7 +434,12 @@ impl MetaConsensus {
         if let Some(wake) = &self.wake {
             wake.notify();
         }
-        progress.wait_observed(&rx, self.timeout, "metadata", Some(&self.progress))
+        let result = progress.wait_observed(&rx, self.timeout, "metadata", Some(&self.progress));
+        #[cfg(test)]
+        if result.is_ok() {
+            progress.report_read_trace();
+        }
+        result
     }
 }
 impl Drop for MetaConsensus {
@@ -590,6 +606,10 @@ fn run(
                 result => {
                     let (_, requests) = pending_read.take().unwrap();
                     for request in requests {
+                        #[cfg(test)]
+                        if matches!(result, Ok(true)) {
+                            request.progress.read_confirmed();
+                        }
                         if matches!(
                             &request.request,
                             MetaRequest::ExpireRootNodeHeartbeats { .. }

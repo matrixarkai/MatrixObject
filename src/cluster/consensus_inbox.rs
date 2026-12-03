@@ -95,6 +95,15 @@ impl Drop for OutcomeObservation<'_> {
 pub(super) struct RequestProgress {
     phase: std::sync::Arc<std::sync::atomic::AtomicU8>,
     read_only: bool,
+    #[cfg(all(test, feature = "metadata-consensus"))]
+    read_trace: Option<std::sync::Arc<ReadTrace>>,
+}
+#[cfg(all(test, feature = "metadata-consensus"))]
+struct ReadTrace {
+    started: std::time::Instant,
+    wall_start: u128,
+    admitted_ns: std::sync::atomic::AtomicU64,
+    confirmed_ns: std::sync::atomic::AtomicU64,
 }
 #[derive(Clone, Copy)]
 pub(super) enum RequestPhase {
@@ -110,9 +119,54 @@ impl RequestProgress {
                 RequestPhase::Queued as u8,
             )),
             read_only,
+            #[cfg(all(test, feature = "metadata-consensus"))]
+            read_trace: None,
         }
     }
+    #[cfg(all(test, feature = "metadata-consensus"))]
+    pub(super) fn enable_read_trace(&mut self) {
+        self.read_trace = Some(std::sync::Arc::new(ReadTrace {
+            started: std::time::Instant::now(),
+            wall_start: super::consensus_checkpoint::checkpoint_clock_ns(),
+            admitted_ns: std::sync::atomic::AtomicU64::new(0),
+            confirmed_ns: std::sync::atomic::AtomicU64::new(0),
+        }));
+    }
+
+    #[cfg(all(test, feature = "metadata-consensus"))]
+    pub(super) fn read_confirmed(&self) {
+        if let Some(trace) = &self.read_trace {
+            trace.confirmed_ns.store(
+                trace.started.elapsed().as_nanos() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+    }
+
+    #[cfg(all(test, feature = "metadata-consensus"))]
+    pub(super) fn report_read_trace(&self) {
+        if let Some(trace) = &self.read_trace {
+            let admitted = trace.admitted_ns.load(std::sync::atomic::Ordering::Relaxed);
+            let confirmed = trace.confirmed_ns.load(std::sync::atomic::Ordering::Relaxed);
+            if admitted > 0 && confirmed >= admitted {
+                eprintln!(
+                    "NATIVE_METADATA_READ_TRACE {} {admitted} {} {}",
+                    trace.wall_start,
+                    confirmed - admitted,
+                    (trace.started.elapsed().as_nanos() as u64).saturating_sub(confirmed),
+                );
+            }
+        }
+    }
+
     pub(super) fn mark(&self, phase: RequestPhase) {
+        #[cfg(all(test, feature = "metadata-consensus"))]
+        if let (RequestPhase::ReadConfirmation, Some(trace)) = (phase, &self.read_trace) {
+            trace.admitted_ns.store(
+                trace.started.elapsed().as_nanos() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
         self.phase
             .store(phase as u8, std::sync::atomic::Ordering::Relaxed);
     }
