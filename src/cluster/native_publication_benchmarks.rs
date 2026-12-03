@@ -51,6 +51,7 @@ fn measure_native_publication_during_repair() {
     };
     let sizes = [128, large_corpus];
     let clusters = [Cluster::new(), Cluster::new()];
+    let seed = vec![19; 32 * 1024];
     let mut cohorts = std::array::from_fn::<_, 2, _>(|cohort| {
         let corpus = sizes[cohort];
         let cluster = &clusters[cohort];
@@ -62,7 +63,6 @@ fn measure_native_publication_during_repair() {
             }
         }
         let endpoints = cluster.data_endpoints();
-        let seed = vec![19; 32 * 1024];
         for endpoint in &endpoints[..2] {
             let mut replica = RemoteReplicaClient::connect(endpoint, &options).unwrap();
             for index in 0..2 * pairs * repair_cases * pages_per_repair {
