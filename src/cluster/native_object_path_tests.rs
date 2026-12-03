@@ -1206,7 +1206,7 @@ fn native_names_share_writes_and_pins_through_metadata_restart() {
     let after = client.publish(&stage, false).unwrap();
     assert_eq!(after.manifest.generation, base.manifest.generation + 1);
     let endpoints: Vec<_> = cluster.meta.iter().map(|node| node.address.clone()).collect();
-    let mut legacy = RemoteMetaClient::connect_raft_catalog(&endpoints, 72, &MetaClientOptions::default()).unwrap();
+    let mut legacy = RemoteMetaClient::connect_raft_catalog(&endpoints, 71, &MetaClientOptions::default()).unwrap();
     assert_eq!(legacy.read_chunk_manifest("bucket", "source").unwrap(), after.manifest);
     let listing = crate::object_manifest::ManifestListRequest {
         version: 2,
