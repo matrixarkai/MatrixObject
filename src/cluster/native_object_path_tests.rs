@@ -133,16 +133,17 @@ fn native_object_process_node() {
         .seed_chunk_groups(ChunkGroupCatalog::new(vec![group]).unwrap())
         .unwrap();
     {
-        // Exercise the guarded protocol without advertising it to ordinary operators.
         let mut guard = server.meta.lock().unwrap();
-        guard.service.cluster_features.raised = crate::cluster_features::FEATURE_NATIVE_OBJECT_STATE
-            | crate::cluster_features::FEATURE_UNIFIED_LOG_WRITERS;
-        if std::env::var_os("MATRIXOBJECT_TEST_NATIVE_PARTIAL_REPLACEMENT").is_some() {
-            guard.service.cluster_features.raised |=
-                crate::cluster_features::FEATURE_NATIVE_PARTIAL_REPLACEMENT;
-        }
-        if std::env::var_os("MATRIXOBJECT_TEST_NATIVE_NAMES").is_some() {
-            guard.service.cluster_features.raised |= crate::cluster_features::FEATURE_NATIVE_OBJECT_NAMES;
+        if std::env::var_os("MATRIXOBJECT_TEST_NATIVE_FEATURE_ACTIVATION").is_none() {
+            guard.service.cluster_features.raised = crate::cluster_features::FEATURE_NATIVE_OBJECT_STATE
+                | crate::cluster_features::FEATURE_UNIFIED_LOG_WRITERS;
+            if std::env::var_os("MATRIXOBJECT_TEST_NATIVE_PARTIAL_REPLACEMENT").is_some() {
+                guard.service.cluster_features.raised |=
+                    crate::cluster_features::FEATURE_NATIVE_PARTIAL_REPLACEMENT;
+            }
+            if std::env::var_os("MATRIXOBJECT_TEST_NATIVE_NAMES").is_some() {
+                guard.service.cluster_features.raised |= crate::cluster_features::FEATURE_NATIVE_OBJECT_NAMES;
+            }
         }
         guard.service.placement_commit_index = 1;
         guard.service.next_commit_index = 2;
@@ -1109,6 +1110,64 @@ fn measure_native_partial_replacement() {
         eprintln!("NATIVE_REPLACEMENT mode={label} pairs={PAIRS} changed_B={} p95_ns={} allocations={calls} allocated_B={allocated} data_B={data} metadata_B={metadata}",
             PAIRS * CHUNK_SIZE, samples[mode][(PAIRS * 95).div_ceil(100) - 1].as_nanos());
     }
+}
+
+#[test]
+#[ignore = "requires native feature activation through the process fixture"]
+fn native_features_require_every_reader_before_activation() {
+    use crate::cluster_features::{
+        FEATURE_NATIVE_OBJECT_NAMES, FEATURE_NATIVE_OBJECT_STATE, FEATURE_NATIVE_PARTIAL_REPLACEMENT,
+        FEATURE_UNIFIED_LOG_WRITERS, SUPPORTED_FEATURES,
+    };
+    assert!(std::env::var_os("MATRIXOBJECT_TEST_NATIVE_FEATURE_ACTIVATION").is_some());
+    let mut cluster = Cluster::new();
+    let connect = |cluster: &Cluster| {
+        let endpoints: Vec<_> = cluster.meta.iter().map(|node| node.address.clone()).collect();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Ok(mut client) = RemoteMetaClient::connect_raft_catalog(&endpoints, 71, &MetaClientOptions::default()) {
+                if client.read_cluster_features().is_ok() {
+                    break client;
+                }
+            }
+            assert!(Instant::now() < deadline, "metadata leader did not become ready");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let mut admin = connect(&cluster);
+    let required = FEATURE_UNIFIED_LOG_WRITERS | FEATURE_NATIVE_OBJECT_STATE
+        | FEATURE_NATIVE_PARTIAL_REPLACEMENT | FEATURE_NATIVE_OBJECT_NAMES;
+    let voters = vec![1, 2, 3];
+    assert_eq!(admin.read_cluster_features().unwrap().raised, 0);
+    for &voter in &voters[..2] {
+        admin.declare_voter_features(voter, SUPPORTED_FEATURES).unwrap();
+    }
+    assert!(admin.raise_cluster_features(required, voters.clone()).is_err());
+    admin.declare_voter_features(voters[2], SUPPORTED_FEATURES).unwrap();
+    assert!(admin.raise_cluster_features(FEATURE_NATIVE_OBJECT_NAMES, voters.clone()).is_err());
+    assert!(admin.raise_cluster_features(required, voters[..2].to_vec()).is_err());
+    assert_eq!(admin.read_cluster_features().unwrap().raised, 0);
+    assert!(admin.raise_cluster_features(required, voters).unwrap().has(required));
+
+    let mut client = cluster.client();
+    let mut stage = client.begin("bucket", "activated", "writer", [1; 32], 4, None, 120_000).unwrap();
+    let extent = client.allocate(&mut stage, "native-group", 4).unwrap();
+    client.write_sealed_chunk(&stage, &extent, b"live", [1; 16]).unwrap();
+    client.publish(&stage, false).unwrap();
+    client.register_name("bucket", "activated").unwrap();
+    let binding = client.resolve_name("bucket", "activated").unwrap();
+    for node in &mut cluster.meta {
+        node.halt();
+    }
+    for node in &mut cluster.meta {
+        node.restart();
+    }
+    assert!(connect(&cluster).read_cluster_features().unwrap().has(required));
+    let mut client = cluster.client();
+    assert_eq!(client.resolve_name("bucket", "activated").unwrap(), binding);
+    let pin = client.pin("bucket", "activated", 120_000).unwrap();
+    assert_eq!(client.read_range(&pin, 0, 4).unwrap(), b"live");
+    client.close_pin(&pin).unwrap();
 }
 
 #[test]

@@ -603,9 +603,7 @@ fn snapshot_floor_requires_activation_dependencies_and_committed_native_position
     assert!(service.export_snapshot().to_bytes().is_err());
     service.placement_commit_index = 10;
     service.export_snapshot().to_bytes().unwrap();
-    // A readable snapshot alone is not committed-outcome support. Advertisement waits
-    // until the actual native outcome application path is installed.
-    assert_eq!(
+    assert_ne!(
         crate::cluster_features::SUPPORTED_FEATURES
             & crate::cluster_features::FEATURE_NATIVE_OBJECT_STATE,
         0

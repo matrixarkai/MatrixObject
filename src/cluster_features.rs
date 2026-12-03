@@ -42,12 +42,11 @@ pub const FEATURE_FORGET_PREFIX: u64 = 1 << 5;
 /// Activation is explicit and advances the metadata snapshot reader floor.
 pub const FEATURE_UNIFIED_LOG_WRITERS: u64 = 1 << 6;
 /// Reader support for initialized native manifests, staged ownership and read pins.
-/// Not advertised in SUPPORTED_FEATURES until native committed outcomes are wired.
+/// Activation requires unified writer readers.
 pub const FEATURE_NATIVE_OBJECT_STATE: u64 = 1 << 7;
 /// Bits 8 through 15 are held for the gateway recovery records.
 pub const FEATURE_GATEWAY_RESERVED_MASK: u64 = 0xff << 8;
 /// Native partial replacement with shared sealed extents.
-/// Capability declarations stay disabled while published-extent retirement is incomplete.
 pub const FEATURE_NATIVE_PARTIAL_REPLACEMENT: u64 = 1 << 16;
 /// Native public names that resolve to a shared stable object identity.
 pub const FEATURE_NATIVE_OBJECT_NAMES: u64 = 1 << 17;
@@ -55,7 +54,8 @@ pub const FEATURE_NATIVE_OBJECT_NAMES: u64 = 1 << 17;
 pub const SUPPORTED_FEATURES: u64 =
     FEATURE_COMPACT_APPEND | FEATURE_RESERVE_NEXT | FEATURE_CHUNK_MANIFEST | FEATURE_READ_GRACE
         | FEATURE_LOG_CHUNK_LEASES | FEATURE_FORGET_PREFIX
-        | FEATURE_GATEWAY_RESERVED_MASK | FEATURE_UNIFIED_LOG_WRITERS;
+        | FEATURE_GATEWAY_RESERVED_MASK | FEATURE_UNIFIED_LOG_WRITERS
+        | FEATURE_NATIVE_OBJECT_STATE | FEATURE_NATIVE_PARTIAL_REPLACEMENT | FEATURE_NATIVE_OBJECT_NAMES;
 
 /// Most voters a declaration table holds.
 pub const MAX_DECLARED_VOTERS: usize = 1024;
