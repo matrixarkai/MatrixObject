@@ -95,22 +95,21 @@ fn measure_native_publication_during_repair() {
             [Duration::ZERO; 3],
         )
     });
+    let limit_for = |cohort: usize, condition| {
+        if interleave && condition == 1 {
+            None
+        } else {
+            limits[cohort].clone()
+        }
+    };
     for pair in 0..pairs {
-        for cohort in [pair % 2, 1 - pair % 2] {
+        let order = [pair % 2, 1 - pair % 2];
+        let mut reports = [[(0, 0, 0, 0); 3]; 2];
+        let mut overlaps = true;
+        for cohort in order {
             let corpus = sizes[cohort];
             let cluster = &clusters[cohort];
             let (client, repair) = &mut cohorts[cohort];
-            let (latency, allocation_calls, storage_writes, metadata_writes,
-                repair_only_writes, repair_only_elapsed) = &mut measurements[cohort];
-            let limit_for = |condition| {
-                if interleave && condition == 1 {
-                    None
-                } else {
-                    limits[cohort].clone()
-                }
-            };
-            let mut reports = [(0, 0, 0, 0); 3];
-            let mut overlaps = true;
             for offset in 0..conditions {
                 let condition = (pair + offset) % conditions;
                 let index = corpus + pair * conditions + condition;
@@ -126,7 +125,7 @@ fn measure_native_publication_during_repair() {
                 let (start, end, calls) = if condition == 0 {
                     measure(client)
                 } else {
-                    repair.set_repair_transfer_limit(limit_for(condition));
+                    repair.set_repair_transfer_limit(limit_for(cohort, condition));
                     let batch = pair * repair_cases + condition - 1;
                     let gate = std::sync::Barrier::new(2);
                     std::thread::scope(|scope| {
@@ -144,12 +143,18 @@ fn measure_native_publication_during_repair() {
                     })
                 };
                 let after = cluster_write_bytes(cluster);
-                reports[condition] = ((end - start).as_nanos(), calls, after.0 - before.0, after.1 - before.1);
+                reports[cohort][condition] = ((end - start).as_nanos(), calls, after.0 - before.0, after.1 - before.1);
             }
-            if overlaps {
+        }
+        if overlaps {
+            for cohort in order {
+                let cluster = &clusters[cohort];
+                let (_, repair) = &mut cohorts[cohort];
+                let (latency, allocation_calls, storage_writes, metadata_writes,
+                    repair_only_writes, repair_only_elapsed) = &mut measurements[cohort];
                 for offset in 0..repair_cases {
                     let condition = 1 + (pair + offset) % repair_cases;
-                    repair.set_repair_transfer_limit(limit_for(condition));
+                    repair.set_repair_transfer_limit(limit_for(cohort, condition));
                     let before = cluster_write_bytes(cluster);
                     let repair_started = Instant::now();
                     repair_pages(repair, (pairs + pair) * repair_cases + condition - 1);
@@ -159,7 +164,7 @@ fn measure_native_publication_during_repair() {
                     repair_only_writes[condition].1 += after.1 - before.1;
                 }
                 for (condition, (elapsed, calls, data, meta)) in
-                    reports.into_iter().take(conditions).enumerate()
+                    reports[cohort].into_iter().take(conditions).enumerate()
                 {
                     latency[condition].push(elapsed);
                     allocation_calls[condition] += calls;
