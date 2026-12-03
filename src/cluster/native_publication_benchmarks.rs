@@ -170,15 +170,77 @@ fn measure_native_publication_during_repair() {
 fn measure_concurrent_native_publication() {
     const PER_CLIENT: usize = 64;
     const PAYLOAD: [u8; 4096] = [63; 4096];
+    let measure_control = std::env::var_os("MATRIXOBJECT_NATIVE_MEASURE_CONTROL_LATENCY").is_some();
     for width in [1, 8] {
         let cluster = Cluster::new();
         let clients = (0..width).map(|_| cluster.client()).collect::<Vec<_>>();
-        let start_gate = std::sync::Barrier::new(width);
+        let mut control = measure_control.then(|| cluster.client());
+        let measure = |client: &mut crate::cluster::native_object_client::NativeObjectClient| {
+            let start = Instant::now();
+            let position = client.metadata_position().unwrap();
+            let read_elapsed = start.elapsed();
+            let start = Instant::now();
+            let pin = client.pin("bucket", "control-object", 120_000).unwrap();
+            client.close_pin(&pin).unwrap();
+            (position, [read_elapsed, start.elapsed()])
+        };
+        let report_control = |mode: &str, mut samples: [Vec<std::time::Duration>; 2]| {
+            for (phase, times) in ["metadata_position", "pin_open_close"].into_iter().zip(&mut samples) {
+                assert!(times.len() >= 16, "insufficient {mode} control samples at width {width}");
+                times.sort_unstable();
+                let n = times.len();
+                let percentile = |p: usize| times[(n * p).div_ceil(100) - 1].as_nanos();
+                eprintln!(
+                    "NATIVE_METADATA_CONTROL clients={width} mode={mode} phase={phase} samples={n} p50_ns={} p95_ns={} p99_ns={}",
+                    percentile(50), percentile(95), percentile(99),
+                );
+            }
+        };
+        if let Some(client) = control.as_mut() {
+            let mut stage = client.begin(
+                "bucket", "control-object", "control", [1; 32], PAYLOAD.len() as u64, None, 120_000,
+            ).unwrap();
+            let chunk = client.allocate(&mut stage, "native-group", PAYLOAD.len() as u64).unwrap();
+            client.write_sealed_chunk(&stage, &chunk, &PAYLOAD, [1; 16]).unwrap();
+            client.publish(&stage, false).unwrap();
+            let mut samples = std::array::from_fn(|_| Vec::with_capacity(PER_CLIENT));
+            for _ in 0..PER_CLIENT {
+                let (_, times) = measure(client);
+                for (values, time) in samples.iter_mut().zip(times) {
+                    values.push(time);
+                }
+            }
+            report_control("idle", samples);
+        }
+        let start_gate = std::sync::Barrier::new(width + usize::from(measure_control));
+        let writers_left = std::sync::atomic::AtomicUsize::new(width);
         let before = cluster_write_bytes(&cluster);
         let started = Instant::now();
-        let mut samples = std::thread::scope(|scope| {
+        let (mut samples, control_samples) = std::thread::scope(|scope| {
+            let controller = control.map(|mut client| {
+                let start_gate = &start_gate;
+                let writers_left = &writers_left;
+                scope.spawn(move || {
+                    let mut samples = std::array::from_fn(|_| Vec::with_capacity(PER_CLIENT));
+                    let mut last_position = 0;
+                    start_gate.wait();
+                    for _ in 0..PER_CLIENT {
+                        let (position, times) = measure(&mut client);
+                        assert!(position >= last_position);
+                        last_position = position;
+                        if writers_left.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                            break;
+                        }
+                        for (values, time) in samples.iter_mut().zip(times) {
+                            values.push(time);
+                        }
+                    }
+                    samples
+                })
+            });
             let requests = clients.into_iter().enumerate().map(|(writer, mut client)| {
                 let start_gate = &start_gate;
+                let writers_left = &writers_left;
                 scope.spawn(move || {
                     let mut timings = Vec::with_capacity(PER_CLIENT);
                     start_gate.wait();
@@ -199,13 +261,18 @@ fn measure_concurrent_native_publication() {
                         timings.push(start.elapsed());
                         assert_eq!(published.manifest.length, PAYLOAD.len() as u64);
                     }
+                    writers_left.fetch_sub(1, std::sync::atomic::Ordering::Release);
                     timings
                 })
             }).collect::<Vec<_>>();
-            requests.into_iter().flat_map(|task| task.join().unwrap()).collect::<Vec<_>>()
+            let samples = requests.into_iter().flat_map(|task| task.join().unwrap()).collect::<Vec<_>>();
+            (samples, controller.map(|task| task.join().unwrap()))
         });
         let elapsed = started.elapsed();
         let after = cluster_write_bytes(&cluster);
+        if let Some(samples) = control_samples {
+            report_control("concurrent", samples);
+        }
         let baseline = std::env::var_os("MATRIXOBJECT_NATIVE_DATA_TEST_BIN").is_some();
         let groups = cluster.ownership_groups();
         samples.sort_unstable();
