@@ -687,6 +687,7 @@ pub struct NativeObjectState {
     stages: OrdMap<u64, Arc<Stage>>,
     retired_stages: OrdMap<u64, RetiredStage>,
     published_retirements: OrdMap<u64, Arc<NativePublishedRetirement>>,
+    ready_published_retirements: OrdSet<u64>,
     owners: OrdMap<ObjectId, u64>,
     pins: OrdMap<u64, NativeReadPin>,
     pin_deadlines: OrdSet<(u64, u64)>,
@@ -1329,7 +1330,12 @@ impl NativeObjectState {
         }
         let size = self.budget(cost, added)?;
         let publication = catalog.prepare_publication(&object, before.as_deref(), after, admission)?;
-        self.published_retirements.extend(additions);
+        for (allocation, record) in additions {
+            if !self.retained_names_retirement(&record) {
+                self.ready_published_retirements.insert(allocation);
+            }
+            self.published_retirements.insert(allocation, record);
+        }
         self.stages.remove(&id);
         self.owners.remove(&object);
         self.last_position = position;
@@ -1337,23 +1343,34 @@ impl NativeObjectState {
         self.body_bytes = size;
         Ok(publication)
     }
+    fn manifest_names_retirement(manifest: &ChunkManifest, extent: &ChunkExtent) -> bool {
+        manifest.extents.iter().any(|current| {
+            current.volume_id == extent.volume_id
+                && current.chunk_id == extent.chunk_id
+                && current.group == extent.group
+        })
+    }
+
+    fn retained_names_retirement(&self, record: &NativePublishedRetirement) -> bool {
+        let extent = record.chunk.as_ref().unwrap().extent.as_ref().unwrap();
+        let object = record.object();
+        self.retained.range((object.clone(), 0)..=(object, u64::MAX))
+            .any(|(_, retained)| Self::manifest_names_retirement(&retained.manifest, extent))
+    }
+
     /// Return a replaced allocation only after all retained views have released it.
     pub fn eligible_published_retirement(
         &self,
         allocation: u64,
         catalog: &ChunkCatalog,
     ) -> Option<&NativePublishedRetirement> {
+        if !self.ready_published_retirements.contains(&allocation) {
+            return None;
+        }
         let record = self.published_retirements.get(&allocation)?;
         let extent = record.chunk.as_ref()?.extent.as_ref()?;
-        let contains = |manifest: &ChunkManifest| manifest.extents.iter().any(|current| {
-            current.volume_id == extent.volume_id && current.chunk_id == extent.chunk_id
-                && current.group == extent.group
-        });
-        let object = record.object();
-        let first = (object.clone(), 0);
-        let last = (object.clone(), u64::MAX);
-        if catalog.get(&object).is_some_and(|manifest| contains(manifest))
-            || self.retained.range(first..=last).any(|(_, retained)| contains(&retained.manifest))
+        if catalog.get(&record.object()).is_some_and(|manifest| Self::manifest_names_retirement(manifest, extent))
+            || self.retained_names_retirement(record)
         {
             return None;
         }
@@ -1368,8 +1385,8 @@ impl NativeObjectState {
     ) -> Option<(u64, u64, Option<&NativeOwnedChunk>)> {
         use std::ops::Bound::{Excluded, Included, Unbounded};
         let bound = if inclusive { Included(after) } else { Excluded(after) };
-        self.published_retirements.range((bound, Unbounded))
-            .find_map(|(&allocation, _)| {
+        self.ready_published_retirements.range((bound, Unbounded))
+            .find_map(|&allocation| {
                 let record = self.eligible_published_retirement(allocation, catalog)?;
                 Some((allocation, record.position, record.chunk.as_ref()))
             })
@@ -1392,6 +1409,7 @@ impl NativeObjectState {
         let size = self.budget(bytes_cost(entry), 0)?;
         let revision = self.next_revision(position)?;
         self.published_retirements.remove(&allocation);
+        self.ready_published_retirements.remove(&allocation);
         self.last_position = position;
         self.revision = revision;
         self.body_bytes = size;
@@ -1565,6 +1583,16 @@ impl NativeObjectState {
             .ok_or_else(|| corrupt("native pin retention count underflow"))?;
         if retained.readers == 0 {
             self.retained.remove(&key);
+            if !self.published_retirements.is_empty() {
+                for extent in &retained.manifest.extents {
+                    let allocation = (extent.volume_id << 32) | extent.chunk_id;
+                    if let Some(record) = self.published_retirements.get(&allocation) {
+                        if !self.retained_names_retirement(record) {
+                            self.ready_published_retirements.insert(allocation);
+                        }
+                    }
+                }
+            }
         } else {
             self.retained.insert(key, retained);
         }
@@ -1756,6 +1784,9 @@ impl NativeObjectState {
             }
             previous_allocation = allocation;
             state.body_bytes = state.budget(0, bytes_cost(&record))?;
+            if !state.retained_names_retirement(&record) {
+                state.ready_published_retirements.insert(allocation);
+            }
             state.published_retirements.insert(allocation, Arc::new(record));
         }
         let has_partial = !state.published_retirements.is_empty()
