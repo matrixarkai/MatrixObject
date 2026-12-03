@@ -25,6 +25,8 @@ pub const OP_FENCE: u32 = 8;
 pub const OP_STORAGE: u32 = 9;
 /// Verify an exact durable retirement fence and physical removal.
 pub const OP_RETIREMENT_STATUS: u32 = 10;
+/// Apply a retirement after confirming its exact identity with metadata.
+pub const OP_RETIREMENT_APPLY: u32 = 11;
 /// Seal: also record the SHA-256 of the sealed bytes.
 pub const FLAG_SEAL_SHA256: u32 = 1;
 pub(crate) const FLAG_APPEND_SEAL: u32 = 2;
@@ -78,6 +80,10 @@ pub struct LogOpRequest {
     pub storage_hi: u64,
     #[prost(fixed64, tag = "17")]
     pub storage_lo: u64,
+    #[prost(uint64, tag = "18")]
+    pub retirement_stage: u64,
+    #[prost(uint64, tag = "19")]
+    pub retirement_position: u64,
 }
 
 /// The chunk as it stands after the operation.
@@ -172,6 +178,19 @@ impl LogOpRequest {
         }
         .for_storage(incarnation, initialization)
     }
+
+    #[cfg(feature = "metadata-consensus")]
+    pub(super) fn retirement_reply(&self, payload_limit: usize) -> LogOpReply {
+        LogOpReply {
+            publication_supported: true,
+            publication_protocol: 5,
+            publication_payload_limit: payload_limit as u64,
+            storage_hi: self.storage_hi,
+            storage_lo: self.storage_lo,
+            retirement_confirmed: true,
+            ..Default::default()
+        }
+    }
     /// Probe support for the combined final append and seal without mutating a chunk.
     pub fn append_seal_storage_probe() -> Self {
         Self { flags: FLAG_PROBE_APPEND_SEAL, ..Self::storage_probe() }
@@ -197,7 +216,7 @@ impl LogOpRequest {
     pub fn is_mutation(&self) -> bool {
         matches!(
             self.op,
-            OP_APPEND | OP_SEAL | OP_TRUNCATE | OP_INITIALIZE | OP_FENCE
+            OP_APPEND | OP_SEAL | OP_TRUNCATE | OP_INITIALIZE | OP_FENCE | OP_RETIREMENT_APPLY
         )
     }
     pub(crate) fn seals_chunk(&self) -> bool {
@@ -214,7 +233,8 @@ impl LogOpRequest {
                     || !matches!(self.flags, 0 | FLAG_PROBE_APPEND_SEAL | FLAG_PROBE_CREATE_SEALED) || !self.data.is_empty()
                     || self.attempt_hi != 0 || self.attempt_lo != 0 || self.published_length != 0
                     || self.initialization_hi != 0 || self.initialization_lo != 0
-                    || self.storage_hi != 0 || self.storage_lo != 0 {
+                    || self.storage_hi != 0 || self.storage_lo != 0
+                    || self.retirement_stage != 0 || self.retirement_position != 0 {
                     return Err(ObjectError::InvalidArgument("invalid physical storage probe".into()));
                 }
                 return Ok(());
@@ -226,7 +246,7 @@ impl LogOpRequest {
             return Err(ObjectError::InvalidArgument("physical identity requires protocol 5".into()));
         }
         ChunkId::new(self.volume, self.chunk)?;
-        if self.op == OP_RETIREMENT_STATUS {
+        if matches!(self.op, OP_RETIREMENT_STATUS | OP_RETIREMENT_APPLY) {
             if self.version != 5
                 || self.generation == 0
                 || self.epoch == 0
@@ -241,7 +261,17 @@ impl LogOpRequest {
             {
                 return Err(ObjectError::InvalidArgument("invalid retirement status query".into()));
             }
+            if self.op == OP_RETIREMENT_APPLY {
+                if self.retirement_stage == 0 || self.retirement_position <= self.retirement_stage {
+                    return Err(ObjectError::InvalidArgument("invalid retirement positions".into()));
+                }
+            } else if self.retirement_stage != 0 || self.retirement_position != 0 {
+                return Err(ObjectError::InvalidArgument("unexpected retirement positions".into()));
+            }
             return Ok(());
+        }
+        if self.retirement_stage != 0 || self.retirement_position != 0 {
+            return Err(ObjectError::InvalidArgument("unexpected retirement positions".into()));
         }
         let old_fields = self.published_length == 0
             && self.initialization_hi == 0
@@ -578,7 +608,7 @@ impl LogOpRequest {
         }
     }
     pub fn initialization_tag(&self) -> Option<[u8; 16]> {
-        (self.version >= 4 && (self.is_mutation() || matches!(self.op, OP_READ | OP_IDENTITY) || (self.version == 5 && matches!(self.op, OP_TAIL | OP_RETIREMENT_STATUS))))
+        (self.version >= 4 && (self.is_mutation() || matches!(self.op, OP_READ | OP_IDENTITY) || (self.version == 5 && matches!(self.op, OP_TAIL | OP_RETIREMENT_STATUS | OP_RETIREMENT_APPLY))))
             .then(|| {
                 if self.op == OP_INITIALIZE {
                     tag_bytes(self.attempt_hi, self.attempt_lo)

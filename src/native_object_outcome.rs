@@ -71,6 +71,15 @@ pub struct NativeEmptyStageRetirement {
     pub expected_retirement: u64,
 }
 #[derive(Clone, PartialEq, Eq, Message)]
+pub struct NativeStageRetirementCompletion {
+    #[prost(uint64, tag = "1")]
+    pub stage_id: u64,
+    #[prost(uint64, tag = "2")]
+    pub expected_retirement: u64,
+    #[prost(uint32, tag = "3")]
+    pub allocation_count: u32,
+}
+#[derive(Clone, PartialEq, Eq, Message)]
 pub struct NativePinRenewal {
     #[prost(uint64, tag = "1")]
     pub pin_id: u64,
@@ -121,7 +130,7 @@ pub struct NativeObjectChange {
     pub now_ms: u64,
     #[prost(
         oneof = "native_operation::Operation",
-        tags = "3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15"
+        tags = "3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17"
     )]
     pub operation: Option<native_operation::Operation>,
 }
@@ -152,6 +161,10 @@ pub mod native_operation {
         ReleaseWriter(super::NativeWriterRelease),
         #[prost(message, tag = "15")]
         ForgetEmptyStage(super::NativeEmptyStageRetirement),
+        #[prost(message, tag = "16")]
+        CompleteStageRetirement(super::NativeStageRetirementCompletion),
+        #[prost(message, tag = "17")]
+        VerifyStageRetirement(super::NativeEmptyStageRetirement),
     }
 }
 use native_operation::Operation;
@@ -350,6 +363,19 @@ impl NativeObjectChange {
                 {
                     return Err(invalid("invalid native retirement identity or position"));
                 }
+            }
+            Operation::CompleteStageRetirement(command) => {
+                if self.version != 2
+                    || command.stage_id == 0
+                    || command.expected_retirement <= command.stage_id
+                    || command.expected_retirement > before
+                    || command.allocation_count == 0
+                {
+                    return Err(invalid("invalid native retirement completion"));
+                }
+            }
+            Operation::VerifyStageRetirement(_) => {
+                return Err(invalid("storage verification is not a committed outcome"));
             }
             Operation::OpenPin(pin) => {
                 names(&pin.bucket, &pin.key)?;
@@ -613,6 +639,15 @@ impl NativeObjectChange {
                 command.expected_retirement,
                 after,
             )?,
+            Operation::CompleteStageRetirement(command) => draft.state.complete_retired_stage(
+                command.stage_id,
+                command.expected_retirement,
+                command.allocation_count,
+                after,
+            )?,
+            Operation::VerifyStageRetirement(_) => {
+                return Err(invalid("storage verification is not a committed outcome"));
+            }
             Operation::OpenPin(pin) => {
                 draft
                     .state

@@ -20,8 +20,8 @@ mod connection_cache;
 mod worker {
     use super::connection_cache::ConnectionCache;
     use matrixobjectstore_rs::cluster::{
-        ApiTlsConfig, MetaClientOptions, PageRepairStatus, RemoteMetaClient, RemoteReplicaSet,
-        ReplicaClientOptions,
+        native_object_commands::NativeRetirementCursor, ApiTlsConfig, MetaClientOptions,
+        MetaGroupIdentity, PageRepairStatus, RemoteMetaClient, RemoteReplicaSet, ReplicaClientOptions,
     };
     use matrixobjectstore_rs::PageId;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -41,6 +41,7 @@ mod worker {
         scrub_interval: Duration,
         metadata: MetaClientOptions,
         replica: ReplicaClientOptions,
+        retirement_identity: Option<MetaGroupIdentity>,
     }
 
     fn number(name: &str, default: u64, min: u64, max: u64) -> Result<u64, String> {
@@ -109,6 +110,26 @@ mod worker {
             )?);
             let tls = ApiTlsConfig::from_env("MATRIXOBJECT_CLIENT")
                 .map_err(|error| format!("invalid repair TLS configuration: {error}"))?;
+            let retirement_identity = match std::env::var_os("MATRIXOBJECT_REPAIR_RETIREMENT_IDENTITY_FILE") {
+                None => None,
+                Some(path) => {
+                    use prost::Message;
+                    use std::io::Read;
+                    if tls.is_none() || !all_groups {
+                        return Err("native retirement requires TLS and all-groups repair mode".into());
+                    }
+                    let mut payload = Vec::new();
+                    std::fs::File::open(path).map_err(|error| error.to_string())?
+                        .take(16_385).read_to_end(&mut payload).map_err(|error| error.to_string())?;
+                    if payload.len() > 16_384 {
+                        return Err("retirement metadata identity exceeds its bound".into());
+                    }
+                    let identity = MetaGroupIdentity::decode(payload.as_slice())
+                        .map_err(|error| error.to_string())?;
+                    identity.validate().map_err(|error| error.to_string())?;
+                    Some(identity)
+                }
+            };
             let metadata = MetaClientOptions {
                 tls: tls.clone(),
                 connect_timeout: Duration::from_secs(1),
@@ -132,6 +153,7 @@ mod worker {
                 scrub_interval,
                 metadata,
                 replica,
+                retirement_identity,
             })
         }
     }
@@ -420,8 +442,63 @@ mod worker {
         }
     }
 
+    fn run_retirement(config: Config, identity: MetaGroupIdentity) {
+        let mut cursor = NativeRetirementCursor::default();
+        let mut active = None;
+        let mut client = None;
+        loop {
+            let step = (|| -> Result<(), matrixobjectstore_rs::ObjectError> {
+                if client.is_none() {
+                    client = Some(RemoteMetaClient::connect_verified_raft_catalog(
+                        &config.metadata_endpoints, &identity, &config.metadata,
+                    )?);
+                }
+                let metadata = client.as_mut().unwrap();
+                let entry = metadata.next_native_retirement(cursor)?;
+                let next_stage = entry.as_ref().and_then(|entry| entry.cursor).map(|next| next.stage_id);
+                if let Some((stage_id, position)) = active {
+                    if next_stage != Some(stage_id) {
+                        if metadata.advance_native_retirement(stage_id, position)? {
+                            active = None;
+                        }
+                        return Ok(());
+                    }
+                }
+                let Some(entry) = entry else {
+                    cursor = NativeRetirementCursor::default();
+                    return Ok(());
+                };
+                let next = entry.cursor.expect("metadata client validates retirement cursors");
+                if entry.chunk.is_some() {
+                    active = Some((next.stage_id, entry.retirement_position));
+                    metadata.apply_native_retirement_members(&entry, &config.replica)?;
+                    if metadata.advance_native_retirement(next.stage_id, entry.retirement_position)? {
+                        active = None;
+                    }
+                }
+                cursor = next;
+                Ok(())
+            })();
+            if let Err(error) = step {
+                eprintln!("native retirement will retry: {error}");
+                if let Some((stage_id, _)) = active.take() {
+                    // Give independent stages a turn before revisiting the blocked stage.
+                    cursor = NativeRetirementCursor { stage_id, allocation_id: u64::MAX };
+                }
+                client = None;
+            }
+            std::thread::sleep(config.interval);
+        }
+    }
+
     pub fn run() -> Result<(), String> {
         let config = Config::from_env()?;
+        if let Some(identity) = config.retirement_identity.clone() {
+            let retirement_config = config.clone();
+            std::thread::Builder::new().name("native-retirement".into())
+                .spawn(move || run_retirement(retirement_config, identity))
+                .map_err(|error| error.to_string())?;
+        }
         if !config.all_groups {
             return run_partition(
                 config.clone(),

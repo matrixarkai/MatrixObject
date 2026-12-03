@@ -32,6 +32,8 @@ const REQUEST_FIELDS: &[Field] = &[
     Field::Fixed64,
     Field::Fixed64,
     Field::Fixed64,
+    Field::U64,
+    Field::U64,
 ];
 const REPLY_FIELDS: &[Field] = &[
     Field::U64,
@@ -153,6 +155,8 @@ fn request_value(scalars: [u64; 29], data: Vec<u8>) -> LogOpRequest {
         initialization_lo: scalars[15],
         storage_hi: scalars[16],
         storage_lo: scalars[17],
+        retirement_stage: scalars[18],
+        retirement_position: scalars[19],
     }
 }
 

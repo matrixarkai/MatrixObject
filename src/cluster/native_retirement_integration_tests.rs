@@ -2,13 +2,304 @@
 // Copyright 2026 MatrixArkAI
 use super::*;
 use crate::cluster::{
-    MetaClientOptions, MetaRaftOptions, RemoteMetaClient, RemoteReplicaClient,
-    ReplicaClientOptions, ReplicaNodeOptions, ReplicaNodeServer,
+    ChunkGroupCatalog, ChunkGroupConfig, ChunkGroupIdentity, MetaClientOptions, MetaRaftOptions,
+    RemoteMetaClient, RemoteReplicaClient, ReplicaClientOptions, ReplicaNodeOptions, ReplicaNodeServer,
 };
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 #[path = "../../tests/node_regime/node_regime_tls.rs"]
 mod retirement_tls;
+
+#[test]
+fn authenticated_retirement_verifies_each_member_before_completion() {
+    use crate::cluster::log_chunk_store::LogChunkStore;
+    use crate::cluster::log_op::LogOpRequest;
+    use crate::cluster::native_object_commands::{
+        NativeObjectRead, NativeObjectRequest, NativeRetirementCheck, NativeRetirementCursor,
+    };
+    use crate::cluster::{ApiTlsConfig, ApiTlsOptions, ReplicaHeartbeatOptions};
+    use crate::native_object_outcome::{
+        native_operation::Operation, NativeEmptyStageRetirement, NativeObjectChange, NativeStageExpiry,
+    };
+
+    let certificates = retirement_tls::TlsFiles::new();
+    let tls = ApiTlsConfig::load(&ApiTlsOptions {
+        ca_certificate: certificates.path("ca.pem"),
+        certificate: certificates.path("peer.pem"),
+        private_key: certificates.path("peer.key"),
+    })
+    .unwrap();
+    let directories: Vec<_> = (0..3)
+        .map(|index| certificates.path(format!("member-{index}")))
+        .collect();
+    let mut stores = Vec::new();
+    let mut incarnations = Vec::new();
+    for directory in &directories {
+        std::fs::create_dir(directory).unwrap();
+        let mut store = LogChunkStore::open(&directory.join("logchunks")).unwrap();
+        store.set_publication_writes(true);
+        incarnations.push(
+            store
+                .apply(&LogOpRequest::storage_probe())
+                .unwrap()
+                .storage_incarnation()
+                .unwrap(),
+        );
+        stores.push(store);
+    }
+    let mut service = crate::native_object_outcome_tests::service();
+    for (mut operation, now) in crate::native_object_outcome_tests::commands()
+        .into_iter()
+        .take(2)
+    {
+        if let Operation::Extend(extend) = &mut operation {
+            let binding = extend
+                .chunk
+                .as_mut()
+                .unwrap()
+                .initialization
+                .as_mut()
+                .unwrap();
+            for (member, root) in binding.replicas.iter_mut().zip(&incarnations) {
+                member.storage_incarnation = root.to_vec();
+            }
+        }
+        NativeObjectChange::decide(&service, operation, now)
+            .unwrap()
+            .apply(&mut service)
+            .unwrap();
+    }
+    let owned = service.native_objects.owned_chunks(2).next().unwrap();
+    let binding = owned.initialization.as_ref().unwrap();
+    let extent = owned.extent.as_ref().unwrap();
+    let mut checks = Vec::new();
+    let mut paths = Vec::new();
+    for (((mut store, root), directory), member) in stores
+        .into_iter()
+        .zip(incarnations)
+        .zip(&directories)
+        .zip(&binding.replicas)
+    {
+        let init = member.initialization.as_slice().try_into().unwrap();
+        let initialize = LogOpRequest::initialize_publication(
+            extent.volume_id,
+            extent.chunk_id,
+            binding.chunk_generation,
+            binding.writer_epoch,
+            init,
+        )
+        .for_storage(root, init);
+        store.apply(&initialize).unwrap();
+        paths.push(directory.join(format!(
+            "logchunks/{:016x}-{:016x}.log",
+            extent.volume_id, extent.chunk_id,
+        )));
+        checks.push(NativeRetirementCheck {
+            retirement_position: service.placement_commit_index + 1,
+            allocation_id: owned.allocation_id,
+            member: Some(member.clone()),
+            chunk_generation: binding.chunk_generation,
+            writer_epoch: binding.writer_epoch,
+        });
+    }
+    let group_name = extent.group.clone();
+    let members = binding
+        .replicas
+        .iter()
+        .map(|member| member.member_id.clone())
+        .collect();
+    let expiry = service.native_objects.stage_start(2).unwrap().expires_at_ms;
+    let revision = service.native_objects.stage_revision(2).unwrap();
+    NativeObjectChange::decide(
+        &service,
+        Operation::ExpireStage(NativeStageExpiry {
+            stage_id: 2,
+            expected_revision: revision,
+            expected_expiry: expiry,
+        }),
+        expiry,
+    )
+    .unwrap()
+    .apply(&mut service)
+    .unwrap();
+
+    let bind_replica = |address: &str, directory: &Path| {
+        ReplicaNodeServer::bind_with_journal(
+            address,
+            ReplicaNodeOptions {
+                tls: Some(tls.clone()),
+                ..Default::default()
+            },
+            &directory.join("replica.journal"),
+        )
+        .unwrap()
+    };
+    let mut replicas: Vec<_> = directories
+        .iter()
+        .map(|directory| bind_replica("127.0.0.1:0", directory))
+        .collect();
+    let replica_endpoints: Vec<_> = replicas
+        .iter()
+        .map(|replica| replica.local_addr().unwrap().to_string())
+        .collect();
+
+    let mut metadata = MetaNodeServer::bind(
+        "127.0.0.1:0",
+        MetaNodeOptions {
+            tls: Some(tls.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    metadata.meta.lock().unwrap().service = service;
+    metadata
+        .seed_chunk_groups(
+            ChunkGroupCatalog::new(vec![ChunkGroupConfig {
+                placement_id: group_name,
+                failure_domain: "local".into(),
+                identity: Some(ChunkGroupIdentity {
+                    version: 3,
+                    group_id: 11,
+                    node_id: 1,
+                    voters: vec![1, 2, 3],
+                    capacity_bytes: 1 << 30,
+                    max_pages: 1024,
+                    peer_endpoints: Vec::new(),
+                    bootstrap_id: 0,
+                    bootstrap_voters: Vec::new(),
+                }),
+                api_endpoints: replica_endpoints.clone(),
+                member_ids: members,
+            }])
+            .unwrap(),
+        )
+        .unwrap();
+    let raft_directory = certificates.path("raft");
+    std::fs::create_dir(&raft_directory).unwrap();
+    let peer = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let peer_address = peer.local_addr().unwrap();
+    drop(peer);
+    metadata
+        .enable_raft(MetaRaftOptions {
+            node_id: 1,
+            group_id: 71,
+            peers: [(1, peer_address)].into(),
+            directory: raft_directory,
+            request_timeout: Duration::from_secs(3),
+            checkpoint_after_bytes: 0,
+            bootstrap_voters: None,
+            peer_tls: None,
+            wal_zero_fill_bytes: None,
+        })
+        .unwrap();
+    let endpoint = metadata.local_addr().unwrap();
+    let stop = metadata.shutdown_handle();
+    let worker = std::thread::spawn(move || metadata.serve().unwrap());
+    let options = MetaClientOptions {
+        tls: Some(tls.clone()),
+        ..Default::default()
+    };
+    let identity = RemoteMetaClient::connect(&endpoint.to_string(), &options)
+        .unwrap()
+        .metadata_group_identity()
+        .unwrap();
+    let configure = |replica: &mut ReplicaNodeServer, check: &NativeRetirementCheck| {
+        replica
+            .enable_heartbeats(ReplicaHeartbeatOptions {
+                placement_id: None,
+                tls: Some(tls.clone()),
+                node_id: check.member.as_ref().unwrap().member_id.clone(),
+                advertised_endpoint: replica.local_addr().unwrap(),
+                metadata_endpoints: vec![endpoint],
+                interval: Duration::from_secs(1),
+                expected_metadata_identity: Some(identity.clone()),
+            })
+            .unwrap();
+    };
+
+    // Wait for a quorum-confirmed catalog read before exercising retirement.
+    let mut client = RemoteMetaClient::connect(&endpoint.to_string(), &options).unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    let query = NativeObjectRequest::query(NativeObjectRead {
+        kind: 5,
+        stage_id: 2,
+        retirement: Some(checks[0].clone()),
+        ..Default::default()
+    });
+    while client.native_object(query.clone()).is_err() {
+        assert!(
+            Instant::now() < until,
+            "metadata leader did not become ready"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let discovered = client
+        .next_native_retirement(NativeRetirementCursor::default())
+        .unwrap()
+        .unwrap();
+    let cursor = discovered.cursor.unwrap();
+    assert_eq!(cursor.stage_id, 2);
+    assert_eq!(cursor.allocation_id, checks[0].allocation_id);
+    assert_eq!(
+        discovered.retirement_position,
+        checks[0].retirement_position
+    );
+    assert!(client.next_native_retirement(cursor).unwrap().is_none());
+    for (replica, check) in replicas.iter_mut().zip(&checks) {
+        configure(replica, check);
+    }
+    for (replica, check) in replicas.iter_mut().zip(&checks).take(2) {
+        replica.retire_native_allocation(2, check.clone()).unwrap();
+    }
+    assert!(!paths[0].exists() && !paths[1].exists() && paths[2].exists());
+    let serve_replica = |replica: ReplicaNodeServer| {
+        let stop = replica.shutdown_handle();
+        let worker = std::thread::spawn(move || replica.serve().unwrap());
+        (stop, worker)
+    };
+    let servers: Vec<_> = replicas.into_iter().map(serve_replica).collect();
+    let replica_options = ReplicaClientOptions {
+        tls: Some(tls.clone()),
+        ..Default::default()
+    };
+    let verify = || NativeObjectRequest::mutation(
+        Operation::VerifyStageRetirement(NativeEmptyStageRetirement {
+            stage_id: 2,
+            expected_retirement: checks[0].retirement_position,
+        }),
+        0,
+    );
+    assert!(matches!(
+        client.verify_native_retirement_members(&discovered, &replica_options),
+        Err(ObjectError::PreconditionFailed(message))
+            if message.contains("exact native retirement fence is missing")
+    ));
+    assert!(client.native_object(verify()).is_err());
+
+    let mut last = RemoteReplicaClient::connect(&replica_endpoints[2], &replica_options).unwrap();
+    let mut stale = checks[2].clone();
+    stale.writer_epoch += 1;
+    assert!(last.retire_native_allocation(2, &stale).is_err());
+    assert!(paths[2].exists());
+    last.retire_native_allocation(2, &checks[2]).unwrap();
+    last.retire_native_allocation(2, &checks[2]).unwrap();
+    drop(last);
+    client
+        .verify_native_retirement_members(&discovered, &replica_options)
+        .unwrap();
+    assert!(paths.iter().all(|path| !path.exists()));
+    assert!(client.native_object(verify()).unwrap().retirement_entry.is_some());
+    assert!(client.native_object(verify()).unwrap().retirement_entry.is_none());
+    assert!(client.next_native_retirement(NativeRetirementCursor::default()).unwrap().is_none());
+
+    for (stop, worker) in servers {
+        stop.stop();
+        worker.join().unwrap();
+    }
+    stop.stop();
+    worker.join().unwrap();
+}
 
 #[test]
 fn authenticated_retirement_removes_only_the_confirmed_allocation() {

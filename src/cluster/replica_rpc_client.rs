@@ -1774,6 +1774,37 @@ impl RemoteReplicaClient {
         Ok(())
     }
 
+    /// Ask an authenticated replica to confirm and apply one native retirement.
+    pub fn retire_native_allocation(
+        &mut self,
+        stage_id: u64,
+        check: &super::native_object_commands::NativeRetirementCheck,
+    ) -> Result<(), super::chunk_log::LogCallError> {
+        use super::chunk_log::LogCallError;
+        use super::log_op::{LogOpRequest, OP_RETIREMENT_APPLY};
+
+        let invalid = || LogCallError::Refused(ObjectError::InvalidArgument(
+            "native retirement lacks a physical replica identity".into(),
+        ));
+        let member = check.member.as_ref().ok_or_else(invalid)?;
+        let root = member.storage_incarnation.as_slice().try_into().map_err(|_| invalid())?;
+        let initialization = member.initialization.as_slice().try_into().map_err(|_| invalid())?;
+        let (volume, chunk) = crate::object_manifest::chunk_identity_of_index(check.allocation_id);
+        let mut request = LogOpRequest::retirement_status(
+            volume, chunk, check.chunk_generation, check.writer_epoch, root, initialization,
+        );
+        request.op = OP_RETIREMENT_APPLY;
+        request.retirement_stage = stage_id;
+        request.retirement_position = check.retirement_position;
+        let reply = self.log_call(request)?;
+        if !reply.retirement_confirmed || reply.storage_incarnation() != Some(root) {
+            return Err(LogCallError::Refused(ObjectError::Corruption(
+                "replica did not confirm the applied retirement".into(),
+            )));
+        }
+        Ok(())
+    }
+
     /// Observe one durable record. A missing record does not fence a concurrent append.
     pub fn log_identity(&mut self, volume: u64, chunk: u64, generation: u32, offset: u64)
         -> Result<super::log_op::LogOpReply, super::chunk_log::LogCallError> {
