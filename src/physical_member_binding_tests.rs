@@ -83,7 +83,7 @@ fn versioned_manifests_refuse_missing_repeated_and_silently_dropped_physical_ids
     }
 }
 fn set_floor(mut bytes: Vec<u8>, floor: &[u8]) -> Vec<u8> {
-    let at = bytes.windows(11).position(|s| s == b"MOSRSMETA26").unwrap();
+    let at = bytes.windows(11).position(|s| matches!(s, b"MOSRSMETA26" | b"MOSRSMETA27")).unwrap();
     bytes[at..at + 11].copy_from_slice(floor);
     let mut placeholder = String::new();
     crate::append_etag_of_digest(&mut placeholder, 0);
@@ -92,6 +92,21 @@ fn set_floor(mut bytes: Vec<u8>, floor: &[u8]) -> Vec<u8> {
     crate::append_etag_of_digest(&mut checksum, crate::fnv1a64(&bytes));
     crate::append_string(&mut bytes, &checksum);
     bytes
+}
+#[test]
+fn activation_requires_snapshot27_before_the_first_native_extension_operation() {
+    use crate::cluster_features::{FEATURE_NATIVE_OBJECT_NAMES, FEATURE_NATIVE_PARTIAL_REPLACEMENT};
+    for capability in [FEATURE_NATIVE_OBJECT_NAMES, FEATURE_NATIVE_PARTIAL_REPLACEMENT] {
+        let mut service = crate::native_object_outcome_tests::service();
+        service.cluster_features.raised |= capability;
+        let snapshot = service.export_snapshot();
+        let encoded = snapshot.to_bytes().unwrap();
+        assert!(encoded.windows(11).any(|magic| magic == b"MOSRSMETA27"));
+        assert_eq!(MetaSnapshot::from_bytes(&encoded).unwrap(), snapshot);
+        assert_eq!(MetaSnapshot::read_from(&mut std::io::Cursor::new(&encoded), encoded.len() as u64).unwrap(), snapshot);
+        let downgraded = set_floor(encoded, b"MOSRSMETA26");
+        assert!(MetaSnapshot::from_bytes(&downgraded).unwrap_err().to_string().contains("native extension snapshot reader floor mismatch"));
+    }
 }
 #[test]
 fn snapshot26_binds_physical_state_and_resigned_snapshot25_cannot_hide_it() {

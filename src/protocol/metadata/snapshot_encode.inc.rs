@@ -41,7 +41,10 @@ impl MetaSnapshot {
             // version 21 does, the feature set included even when empty.
             let has_features = !self.cluster_features.is_default() || has_leases;
             let has_group_bytes = has_group_bytes || has_features;
-            let version = if native_objects {
+            // Fence out readers that cannot replay extension outcomes, even before the first use.
+            let version = if self.cluster_features.has_native_extensions() {
+                "MOSRSMETA27"
+            } else if native_objects {
                 "MOSRSMETA26"
             } else if unified_writers {
                 "MOSRSMETA24"

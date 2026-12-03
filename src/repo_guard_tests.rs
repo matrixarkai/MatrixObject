@@ -830,6 +830,7 @@ fn every_durable_format_constant_is_accounted_for() {
         "MOSRSMETA24",
         "MOSRSMETA25",
         "MOSRSMETA26",
+        "MOSRSMETA27",
         "MOSRSOWNER1",
         "MOSRSANCHOR1",
         "MOSRSCHUNKS1",
