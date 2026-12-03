@@ -894,7 +894,7 @@ fn apply_committed(
         if !entry.chunk_outcome.is_empty() {
             // The leader proved this applies when it prepared it, so a failure here is a defect.
             crate::chunk_catalog::ChunkOutcome::from_bytes(&entry.chunk_outcome)
-                .and_then(|outcome| super::chunk_manifest_command::apply(service, &outcome))
+                .and_then(|outcome| super::chunk_manifest_command::apply_owned(service, outcome))
                 .map_err(storage)?;
         }
         if !entry.outcome.is_empty() {
@@ -1089,7 +1089,7 @@ fn propose_chunk_manifest_batch(
         // A replay or a refusal proposes an entry with nothing in it, so its reply waits behind the
         // commit of the prefix it was decided against, as a catalog report's does.
         let payload = Entry {
-            chunk_outcome: match &outcome {
+            chunk_outcome: match outcome {
                 Some(outcome) => outcome.to_bytes().map_err(storage)?,
                 None => Vec::new(),
             },
@@ -1108,7 +1108,7 @@ fn propose_chunk_manifest_batch(
                 .try_send(Err(refused("chunk manifest proposal exceeds byte limit")));
             continue;
         }
-        if let Some(outcome) = &outcome {
+        if let Some(outcome) = outcome {
             #[cfg(test)]
             let injected = CHUNK_APPLY_FAULT.with(|fault| fault.get()) == Some(payloads.len());
             #[cfg(not(test))]
