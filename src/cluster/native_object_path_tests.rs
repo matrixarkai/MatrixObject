@@ -578,6 +578,7 @@ fn measure_native_publication_at_interleaved_catalogs() {
     const PAIRS: usize = 256;
     const BODY_BYTES: usize = 4096;
     let trace_worker = std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_WORKER").is_some();
+    let trace_checkpoints = std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_CHECKPOINTS").is_some();
     const PHASES: [&str; 8] = [
         "total", "begin", "allocate", "write", "publish",
         "publish_route", "publish_verify", "publish_commit",
@@ -643,14 +644,14 @@ fn measure_native_publication_at_interleaved_catalogs() {
     let separate = std::env::var_os("MATRIXOBJECT_NATIVE_SEPARATE_PUBLICATION").is_some();
     for pair in 0..PAIRS {
         for cohort in [pair % 2, 1 - pair % 2] {
-            if trace_worker {
+            if trace_worker || trace_checkpoints {
                 wall_spans[cohort][pair].0 = crate::cluster::consensus_checkpoint::checkpoint_clock_ns();
             }
             #[cfg(target_os = "linux")]
             allocation_measurement::start();
             let (timings, _allocation_boundaries) =
                 publish(clients[cohort], sizes[cohort] + pair, separate);
-            if trace_worker {
+            if trace_worker || trace_checkpoints {
                 wall_spans[cohort][pair].1 = crate::cluster::consensus_checkpoint::checkpoint_clock_ns();
             }
             #[cfg(target_os = "linux")]
@@ -695,7 +696,7 @@ fn measure_native_publication_at_interleaved_catalogs() {
             let [total, begin, allocate, write, publish, route, verify, commit] =
                 by_phase.map(|times| times[pair]);
             eprintln!("NATIVE_INTERLEAVED_TAIL corpus={corpus} pair={pair} total_ns={total} begin_ns={begin} allocate_ns={allocate} write_ns={write} publish_ns={publish} publish_route_ns={route} publish_verify_ns={verify} publish_commit_ns={commit}");
-            if trace_worker {
+            if trace_worker || trace_checkpoints {
                 let (start, end) = wall_spans[cohort][pair];
                 eprintln!("NATIVE_INTERLEAVED_TAIL_SPAN corpus={corpus} pair={pair} start_ns={start} end_ns={end}");
             }
@@ -710,12 +711,48 @@ fn measure_native_publication_at_interleaved_catalogs() {
                 percentile(50), percentile(95), percentile(99), times[PAIRS - 1]);
         }
     }
-    if trace_worker {
-        for (corpus, cluster) in sizes.into_iter().zip([&small, &large]) {
+    if trace_worker || trace_checkpoints {
+        for (cohort, cluster) in [&small, &large].into_iter().enumerate() {
+            let corpus = sizes[cohort];
+            let mut overlapped = [false; PAIRS];
             for node in &cluster.meta {
                 let log = std::fs::read_to_string(node.root.join("process.stderr")).unwrap();
-                for event in log.lines().filter(|line| line.starts_with("NATIVE_WORKER_STALL ")) {
-                    eprintln!("NATIVE_INTERLEAVED_VOTER corpus={corpus} node={} {event}", node.id);
+                for line in log.lines() {
+                    if trace_worker && line.starts_with("NATIVE_WORKER_STALL ") {
+                        eprintln!("NATIVE_INTERLEAVED_VOTER corpus={corpus} node={} {line}", node.id);
+                    }
+                    if let Some(event) = line.strip_prefix("NATIVE_CHECKPOINT ") {
+                        let mut fields = event.split_ascii_whitespace().skip(3);
+                        let start: u128 = fields.next().unwrap().parse().unwrap();
+                        let end: u128 = fields.next().unwrap().parse().unwrap();
+                        for (overlapped, &(from, to)) in
+                            overlapped.iter_mut().zip(&wall_spans[cohort])
+                        {
+                            *overlapped |= from < end && start < to;
+                        }
+                    }
+                }
+            }
+            if trace_checkpoints {
+                for checkpoint_overlap in [false, true] {
+                    let mut times: Vec<_> = samples[cohort][0]
+                        .into_iter()
+                        .zip(overlapped)
+                        .filter_map(|(elapsed, overlap)| {
+                            (overlap == checkpoint_overlap).then_some(elapsed)
+                        })
+                        .collect();
+                    let count = times.len();
+                    if count == 0 {
+                        eprintln!("NATIVE_INTERLEAVED_CHECKPOINT corpus={corpus} overlap={checkpoint_overlap} samples=0");
+                        continue;
+                    }
+                    times.sort_unstable();
+                    let percentile = |p: usize| times[(count * p).div_ceil(100) - 1];
+                    eprintln!(
+                        "NATIVE_INTERLEAVED_CHECKPOINT corpus={corpus} overlap={checkpoint_overlap} samples={count} p50_ns={} p95_ns={} p99_ns={} max_ns={}",
+                        percentile(50), percentile(95), percentile(99), times[count - 1]
+                    );
                 }
             }
         }
