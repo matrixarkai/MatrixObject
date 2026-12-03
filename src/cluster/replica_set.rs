@@ -1575,7 +1575,14 @@ impl RemoteReplicaSet {
         let mut not_found = 0usize;
         let mut unreachable = 0usize;
         let mut first_error: Option<(usize, ObjectError)> = None;
-        let mut responded = vec![false; replica_count];
+        let mut inline_responses = [false; 8];
+        let mut overflow_responses;
+        let responded = if replica_count <= inline_responses.len() {
+            &mut inline_responses[..replica_count]
+        } else {
+            overflow_responses = vec![false; replica_count];
+            overflow_responses.as_mut_slice()
+        };
         let request = ReplicaRequest::ReadChunk {
             page_id: page_id.clone(),
             offset,
@@ -1630,7 +1637,10 @@ impl RemoteReplicaSet {
             }
         }
         if !votes.has_quorum(read_quorum) && not_found < read_quorum {
-            let missing: Vec<_> = responded.iter().map(|answered| !answered).collect();
+            let missing = responded;
+            for selected in missing.iter_mut() {
+                *selected = !*selected;
+            }
             if missing.iter().any(|selected| *selected) {
                 self.reconnect_failed();
                 let members: Vec<_> = missing
@@ -1640,7 +1650,7 @@ impl RemoteReplicaSet {
                     .collect();
                 self.fan_out_each_before(
                     &request,
-                    Some(&missing),
+                    Some(missing),
                     operation_deadline,
                     None,
                     |index, result| {
