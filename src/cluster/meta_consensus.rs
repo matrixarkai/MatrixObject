@@ -649,8 +649,9 @@ fn run(
                 progress.mark(WorkerPhase::PublishCheckpoint);
                 checkpoint.maybe_checkpoint_stream(peer, applied_term.get(), |id| {
                     let capture = service.capture_checkpoint_snapshot();
-                    let catalog = groups.to_bytes().map_err(storage)?;
+                    let catalog = groups.capture_checkpoint().map_err(storage)?;
                     Ok(move || {
+                        let catalog = catalog.encode().map_err(storage)?;
                         let mut snapshot = capture.into_snapshot();
                         snapshot.checksum = snapshot.checksum_material_hash();
                         super::meta_checkpoint::capture(snapshot, catalog, id).map(|stream| {

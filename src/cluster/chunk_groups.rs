@@ -3,9 +3,10 @@
 //! Immutable chunk inventories, retained membership and placement health projection.
 use super::{ChunkGroupIdentity, ChunkMembershipHealth, MetaRequest};
 use crate::{MatrixMetaService, ObjectError};
+use imbl::OrdMap;
 use prost::Message;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// One logical placement target bound to a permitted Raft member inventory.
 #[derive(Clone, PartialEq, Eq, Message)]
@@ -41,9 +42,49 @@ struct CatalogImage {
 }
 #[derive(Debug, Default)]
 pub struct ChunkGroupCatalog {
-    groups: BTreeMap<String, ChunkGroupConfig>,
+    groups: Arc<BTreeMap<String, ChunkGroupConfig>>,
     members: BTreeMap<String, String>,
-    health: Mutex<BTreeMap<String, ChunkMembershipHealth>>,
+    health: Mutex<OrdMap<String, ChunkMembershipHealth>>,
+}
+
+#[cfg(feature = "metadata-consensus")]
+pub(super) struct CheckpointCatalog {
+    groups: Arc<BTreeMap<String, ChunkGroupConfig>>,
+    health: OrdMap<String, ChunkMembershipHealth>,
+}
+
+#[cfg(feature = "metadata-consensus")]
+impl CheckpointCatalog {
+    pub(super) fn encode(self) -> Result<Vec<u8>, ObjectError> {
+        encode_catalog(self.groups.values().cloned().collect(), &self.health)
+    }
+}
+
+fn encode_catalog(
+    groups: Vec<ChunkGroupConfig>,
+    health: &OrdMap<String, ChunkMembershipHealth>,
+) -> Result<Vec<u8>, ObjectError> {
+    let image = CatalogImage {
+        version: if health.is_empty() { 1 } else { 2 },
+        groups,
+        health: health
+            .iter()
+            .map(|(id, state)| CatalogHealth {
+                placement_id: id.clone(),
+                state: state.to_bytes(),
+            })
+            .collect(),
+    };
+    let length = image.encoded_len();
+    if length > 2 * 1024 * 1024 {
+        return Err(invalid("chunk group catalog exceeds size bound"));
+    }
+    let mut bytes = Vec::with_capacity(length + 4);
+    bytes.extend_from_slice(b"MOGC");
+    image
+        .encode(&mut bytes)
+        .map_err(|_| invalid("chunk group catalog encoding failed"))?;
+    Ok(bytes)
 }
 impl Clone for ChunkGroupCatalog {
     fn clone(&self) -> Self {
@@ -219,7 +260,7 @@ impl ChunkGroupCatalog {
         if health.keys().any(|id| !result.groups.contains_key(id)) {
             return Err(invalid("chunk catalog health names an unknown group"));
         }
-        result.health = Mutex::new(health);
+        result.health = Mutex::new(health.into_iter().collect());
         Ok(result)
     }
     // Structural decoding is also used for read replies. It never supplies a
@@ -228,7 +269,8 @@ impl ChunkGroupCatalog {
         if groups.len() > 512 {
             return Err(invalid("chunk catalog exceeds 512 groups"));
         }
-        let mut result = Self::default();
+        let mut inventory = BTreeMap::new();
+        let mut members = BTreeMap::new();
         let mut names = BTreeSet::new();
         let mut endpoints = BTreeSet::new();
         let mut ids = BTreeSet::new();
@@ -265,11 +307,9 @@ impl ChunkGroupCatalog {
                 if !endpoints.insert(canonical_api_endpoint(endpoint)?) {
                     return Err(invalid("invalid or duplicate chunk API endpoint"));
                 }
-                result
-                    .members
-                    .insert(member.clone(), group.placement_id.clone());
+                members.insert(member.clone(), group.placement_id.clone());
             }
-            result.groups.insert(group.placement_id.clone(), group);
+            inventory.insert(group.placement_id.clone(), group);
         }
         if endpoints
             .iter()
@@ -277,7 +317,11 @@ impl ChunkGroupCatalog {
         {
             return Err(invalid("chunk API and peer sockets overlap"));
         }
-        Ok(result)
+        Ok(Self {
+            groups: Arc::new(inventory),
+            members,
+            health: Mutex::default(),
+        })
     }
     /// Check only immutable configuration when restoring a newer committed catalog.
     #[cfg(any(test, feature = "metadata-consensus"))]
@@ -374,23 +418,19 @@ impl ChunkGroupCatalog {
             .health
             .lock()
             .map_err(|_| invalid("catalog health lock poisoned"))?;
-        let image = CatalogImage {
-            version: if health.is_empty() { 1 } else { 2 },
-            groups: self.groups.values().cloned().collect(),
-            health: health
-                .iter()
-                .map(|(id, state)| CatalogHealth {
-                    placement_id: id.clone(),
-                    state: state.to_bytes(),
-                })
-                .collect(),
-        };
-        if image.encoded_len() > 2 * 1024 * 1024 {
-            return Err(invalid("chunk group catalog exceeds size bound"));
-        }
-        let mut bytes = b"MOGC".to_vec();
-        bytes.extend(image.encode_to_vec());
-        Ok(bytes)
+        encode_catalog(self.groups.values().cloned().collect(), &health)
+    }
+    #[cfg(feature = "metadata-consensus")]
+    pub(super) fn capture_checkpoint(&self) -> Result<CheckpointCatalog, ObjectError> {
+        let health = self
+            .health
+            .lock()
+            .map_err(|_| invalid("catalog health lock poisoned"))?
+            .clone();
+        Ok(CheckpointCatalog {
+            groups: Arc::clone(&self.groups),
+            health,
+        })
     }
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ObjectError> {
         if bytes.len() > 2 * 1024 * 1024 + 4 || !bytes.starts_with(b"MOGC") {
@@ -658,6 +698,46 @@ pub(super) mod tests {
         group
     }
 
+    #[cfg(all(target_os = "linux", feature = "metadata-consensus"))]
+    #[test]
+    #[ignore = "checkpoint catalog allocation measurement"]
+    fn measure_checkpoint_catalog_capture_allocations() {
+        use crate::cluster::meta_server::native_object_path_tests::allocation_measurement;
+
+        for count in [1, 128, 512] {
+            let groups = (0..count)
+                .map(|index| {
+                    let mut group = star_config();
+                    group.placement_id = format!("group-{index}");
+                    group.identity.as_mut().unwrap().group_id = index as u64 + 1;
+                    for (member, (name, endpoint)) in group
+                        .member_ids
+                        .iter_mut()
+                        .zip(&mut group.api_endpoints)
+                        .enumerate()
+                    {
+                        *name = format!("member-{index}-{member}");
+                        *endpoint = format!("127.0.0.1:{}", 10000 + 3 * index + member);
+                    }
+                    group
+                })
+                .collect();
+            let catalog = ChunkGroupCatalog::new(groups).unwrap();
+
+            allocation_measurement::start();
+            let encoded = catalog.to_bytes().unwrap();
+            let (sync_calls, sync_size) = allocation_measurement::finish();
+            allocation_measurement::start();
+            let captured = catalog.capture_checkpoint().unwrap();
+            let (capture_calls, capture_size) = allocation_measurement::finish();
+            assert_eq!(captured.encode().unwrap(), encoded);
+            assert_eq!((capture_calls, capture_size), (0, 0));
+            eprintln!(
+                "CHECKPOINT_CATALOG_ALLOCATIONS groups={count} sync_calls={sync_calls} sync_B={sync_size} capture_calls={capture_calls} capture_B={capture_size}"
+            );
+        }
+    }
+
     #[test]
     fn standalone_star_catalog_roundtrips_canonically() {
         let group = star_config();
@@ -695,6 +775,10 @@ pub(super) mod tests {
         )
         .unwrap();
         let initial = catalog.to_bytes().unwrap();
+        #[cfg(feature = "metadata-consensus")]
+        let captured = catalog.capture_checkpoint().unwrap();
+        #[cfg(feature = "metadata-consensus")]
+        assert!(Arc::ptr_eq(&captured.groups, &catalog.groups));
         let mut next = health.clone();
         let status = super::super::MembershipStatus {
             version: 1,
@@ -725,6 +809,11 @@ pub(super) mod tests {
             .is_err());
         let encoded = catalog.to_bytes().unwrap();
         assert_ne!(encoded, initial);
+        #[cfg(feature = "metadata-consensus")]
+        {
+            assert_eq!(captured.encode().unwrap(), initial);
+            assert_eq!(catalog.capture_checkpoint().unwrap().encode().unwrap(), encoded);
+        }
         let restored = ChunkGroupCatalog::from_bytes(&encoded).unwrap();
         assert_eq!(restored.to_bytes().unwrap(), encoded);
         let bootstrap = ChunkGroupCatalog::from_bytes(&initial).unwrap();
@@ -903,7 +992,7 @@ pub(super) mod tests {
 impl ChunkGroupConfig {
     pub(super) fn normalized_inventory(self) -> Result<Self, ObjectError> {
         let catalog = ChunkGroupCatalog::inventory(vec![self])?;
-        Ok(catalog.groups.into_values().next().unwrap())
+        Ok(Arc::unwrap_or_clone(catalog.groups).into_values().next().unwrap())
     }
 
     pub(super) fn validate_star_inventory(&self) -> Result<(), ObjectError> {
