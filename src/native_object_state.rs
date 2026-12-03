@@ -532,6 +532,19 @@ impl NativeObjectState {
     pub fn staged_objects(&self) -> impl Iterator<Item = &ObjectId> {
         self.owners.keys()
     }
+
+    pub(crate) fn expired_stages(&self, now: u64) -> impl Iterator<Item = (u64, u64, u64)> + '_ {
+        self.stages.iter().filter_map(move |(&id, stage)| {
+            let expiry = stage.start.expires_at_ms;
+            (expiry <= now).then_some((id, stage.revision, expiry))
+        })
+    }
+
+    pub(crate) fn expired_pins(&self, now: u64) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.pins.iter().filter_map(move |(&id, pin)| {
+            (pin.expires_at_ms <= now).then_some((id, pin.expires_at_ms))
+        })
+    }
     /// Snapshot-wide validation, performed off the append path. The command layer uses
     /// the global committed allocation position to admit fresh chunks without this scan.
     pub fn validate_snapshot(

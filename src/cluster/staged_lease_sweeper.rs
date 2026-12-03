@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 //! Select a bounded set of expired ownership records, without mutating state.
+use super::native_object_commands::NativeObjectRequest;
+use crate::native_object_outcome::{native_operation::Operation, NativePinRelease, NativeStageExpiry};
 use crate::{staged_allocation::StagedAllocationRequest, MatrixMetaService, ObjectError};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -76,9 +78,35 @@ pub(super) fn all_commands(service: &MatrixMetaService, now: u64) -> Vec<super::
     let mut staged = commands(service, now).into_iter().map(super::MetaRequest::StagedAllocation);
     let mut readers = super::read_session_commands::expired(service, now).into_iter();
     let mut leases = super::log_chunk_commands::expired(service, now).into_iter();
-    (0..BATCH).filter_map(|index| if index % 2 == 0 {
-        staged.next().or_else(|| readers.next()).or_else(|| leases.next())
-    } else { readers.next().or_else(|| staged.next()).or_else(|| leases.next()) }).collect()
+    let mut native_stages = service.native_objects.expired_stages(now).map(
+        |(stage_id, expected_revision, expected_expiry)| {
+            Operation::ExpireStage(NativeStageExpiry { stage_id, expected_revision, expected_expiry })
+        },
+    );
+    let mut native_pins = service.native_objects.expired_pins(now).map(
+        |(pin_id, expected_expiry)| Operation::ExpirePin(NativePinRelease { pin_id, expected_expiry }),
+    );
+    let native_request =
+        |operation| super::MetaRequest::NativeObject(NativeObjectRequest::mutation(operation, 0));
+    (0..BATCH)
+        .filter_map(|index| {
+            let preferred_native = match index {
+                2 => native_stages.next().or_else(|| native_pins.next()),
+                3 => native_pins.next().or_else(|| native_stages.next()),
+                _ => None,
+            };
+            preferred_native
+                .map(native_request)
+                .or_else(|| {
+                    if index % 2 == 0 {
+                        staged.next().or_else(|| readers.next()).or_else(|| leases.next())
+                    } else {
+                        readers.next().or_else(|| staged.next()).or_else(|| leases.next())
+                    }
+                })
+                .or_else(|| native_stages.next().or_else(|| native_pins.next()).map(native_request))
+        })
+        .collect()
 }
 
 #[cfg(feature = "metadata-consensus")]
@@ -90,6 +118,8 @@ pub(super) fn same_cleanup(left: &super::MetaRequest, right: &super::MetaRequest
             left.action == 7 && right.action == 7 && left.retention_id == right.retention_id,
         (super::MetaRequest::LogChunk(left), super::MetaRequest::LogChunk(right)) =>
             left.action == super::log_chunk_commands::ACTION_SWEEP && right.action == left.action && left.drops == right.drops,
+        (super::MetaRequest::NativeObject(left), super::MetaRequest::NativeObject(right)) =>
+            left.operation == right.operation,
         _ => false,
     }
 }
@@ -98,6 +128,60 @@ pub(super) fn same_cleanup(left: &super::MetaRequest, right: &super::MetaRequest
 mod tests {
     use super::*;
     use crate::staged_allocation::StagedAllocation;
+
+    #[test]
+    fn native_cleanup_expires_a_stage_but_preserves_a_renewed_pin() {
+        use crate::native_object_outcome::{NativeObjectChange, NativePinRenewal};
+        use crate::native_object_state::NativeReadPin;
+        use super::super::{native_object_commands, MetaReply, MetaRequest};
+
+        let mut service = crate::native_object_outcome_tests::service();
+        for (operation, now) in crate::native_object_outcome_tests::commands() {
+            NativeObjectChange::decide(&service, operation, now)
+                .unwrap()
+                .apply(&mut service)
+                .unwrap();
+        }
+        let manifest = service.chunk_catalog.iter().next().unwrap().1;
+        let open = NativeObjectRequest::mutation(Operation::OpenPin(NativeReadPin {
+            bucket: manifest.bucket.clone(),
+            key: manifest.key.clone(),
+            ..Default::default()
+        }), 1000);
+        let groups = Default::default();
+        let (outcome, reply) =
+            native_object_commands::prepare(&service, &groups, &open, 8192, 2000).unwrap();
+        let MetaReply::NativeObject(reply) = reply else { panic!("expected pin reply") };
+        let pin = reply.pin.unwrap();
+        outcome.apply(&mut service).unwrap();
+
+        let mut begin = native_object_commands::tests::begin_request("expired-stage");
+        begin.ttl_ms = 1000;
+        native_object_commands::prepare(&service, &groups, &begin, 8192, 2000)
+            .unwrap().0.apply(&mut service).unwrap();
+        assert!(all_commands(&service, 2999).is_empty());
+        let selected = all_commands(&service, 3000);
+        let [MetaRequest::NativeObject(stage), MetaRequest::NativeObject(expire_pin)] =
+            selected.as_slice() else { panic!("expected a staged allocation and a read pin") };
+        assert!(matches!(stage.operation, Some(Operation::ExpireStage(_))));
+        assert!(matches!(expire_pin.operation, Some(Operation::ExpirePin(_))));
+
+        let renew = NativeObjectRequest::mutation(Operation::RenewPin(NativePinRenewal {
+            pin_id: pin.pin_id,
+            expected_expiry: pin.expires_at_ms,
+            ..Default::default()
+        }), 2000);
+        native_object_commands::prepare(&service, &groups, &renew, 8192, 2999)
+            .unwrap().0.apply(&mut service).unwrap();
+        assert!(native_object_commands::prepare(&service, &groups, expire_pin, 8192, 3000).is_err());
+        native_object_commands::prepare(&service, &groups, stage, 8192, 3000)
+            .unwrap().0.apply(&mut service).unwrap();
+        assert!(!service.native_objects.is_staged(&crate::ObjectId::new("bucket", "expired-stage")));
+        assert_eq!(service.native_objects.pin(pin.pin_id).unwrap().expires_at_ms, 4999);
+        assert!(all_commands(&service, 3000).is_empty());
+        assert_eq!(all_commands(&service, 4999).len(), 1);
+    }
+
     #[test]
     fn read_session_and_staged_cleanup_share_a_bounded_fair_budget() {
         use crate::manifest_retention::RetainedManifest;
