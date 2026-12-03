@@ -1128,7 +1128,18 @@ fn native_stage_prefixes_are_sealed_before_more_chunks_are_written() {
         assert_eq!(reply.published_length, 4);
     }
     expected.extend_from_slice(b"init");
+    #[cfg(target_os = "linux")]
+    let measure = std::env::var_os("MATRIXOBJECT_NATIVE_MEASURE_ALLOCATIONS").is_some();
+    #[cfg(target_os = "linux")]
+    if measure {
+        allocation_measurement::start();
+    }
     let published = client.publish(&stage, true).unwrap();
+    #[cfg(target_os = "linux")]
+    if measure {
+        let (calls, requested) = allocation_measurement::finish();
+        eprintln!("NATIVE_PREFIX_PUBLICATION chunks={} allocations={calls} allocated_B={requested}", count + 1);
+    }
     assert!(published.manifest.extents[..count]
         .iter()
         .all(|e| e.flags & crate::chunk_manifest::CHUNK_FLAG_SEALED != 0));
