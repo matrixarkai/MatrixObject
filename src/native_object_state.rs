@@ -688,14 +688,13 @@ impl NativeObjectState {
         retirement_position: u64,
         allocation_id: u64,
     ) -> Option<&NativeOwnedChunk> {
-        self.retired_stages
+        let retired = self.retired_stages
             .get(&stage_id)
-            .filter(|retired| retired.position == retirement_position)?
-            .stage
-            .chunks
-            .iter()
-            .find(|chunk| chunk.allocation_id == allocation_id)
-            .map(Arc::as_ref)
+            .filter(|retired| retired.position == retirement_position)?;
+        let chunks = &retired.stage.chunks;
+        // Stage extension and snapshot restore both enforce increasing allocation positions.
+        let index = chunks.binary_search_by_key(&allocation_id, |chunk| chunk.allocation_id).ok()?;
+        chunks.get(index).map(Arc::as_ref)
     }
     pub fn retired_stage_count(&self) -> usize {
         self.retired_stages.len()

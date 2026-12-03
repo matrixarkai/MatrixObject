@@ -2304,5 +2304,9 @@ mod snapshot_bound_tests {
 pub(crate) mod native_object_path_tests;
 
 #[cfg(all(test, target_os = "linux", feature = "metadata-consensus"))]
+#[path = "native_retirement_integration_tests.rs"]
+mod native_retirement_integration_tests;
+
+#[cfg(all(test, target_os = "linux", feature = "metadata-consensus"))]
 #[path = "native_publication_benchmarks.rs"]
 mod native_publication_benchmarks;

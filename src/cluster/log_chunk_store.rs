@@ -289,6 +289,39 @@ impl LogChunkStore {
         self.dir.join(format!("{volume:016x}-{chunk:016x}.log"))
     }
 
+    #[cfg(feature = "metadata-consensus")]
+    pub(super) fn retire_confirmed_native_member(
+        &mut self,
+        incarnation: [u8; 16],
+        owner: &super::native_storage_authority::StorageOwner,
+    ) -> Result<(), ObjectError> {
+        if !self.native_authority_present {
+            return Err(ObjectError::PreconditionFailed(
+                "native storage authority is not initialized".into(),
+            ));
+        }
+        self.claim_directory()?;
+        let path = self.path(owner.volume, owner.chunk);
+        let io_error = |error: std::io::Error| ObjectError::Corruption(error.to_string());
+        let exists = path.try_exists().map_err(io_error)?;
+        self.native_authority()?
+            .retire(incarnation, owner, exists)
+            .map_err(io_error)?;
+
+        let key = (owner.volume, owner.chunk);
+        self.chunks.remove(&key);
+        self.dirty.retain(|dirty| *dirty != key);
+        if let Some(age) = self.used.remove(&key) {
+            self.sealed_by_age.remove(&(age, key));
+        }
+        if let Err(error) = std::fs::remove_file(path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(io_error(error));
+            }
+        }
+        super::native_storage_authority::sync_directory(&self.dir).map_err(io_error)
+    }
+
     fn claim_directory(&mut self) -> Result<(), ObjectError> {
         if self.directory_lock.is_some() {
             return Ok(());
