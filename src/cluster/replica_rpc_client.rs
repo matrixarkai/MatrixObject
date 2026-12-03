@@ -674,6 +674,10 @@ impl RemoteReplicaClient {
         &self.endpoint
     }
 
+    pub(in crate::cluster) fn into_endpoint(mut self) -> String {
+        std::mem::take(&mut self.endpoint)
+    }
+
     /// This end of the connection.
     pub fn local_addr(&self) -> Result<SocketAddr, ObjectError> {
         self.writer.local_addr().map_err(|err| {
