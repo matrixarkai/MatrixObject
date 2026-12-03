@@ -391,6 +391,48 @@ fn small_missing_page_repair_replays_before_the_next_checkpoint() {
 }
 
 #[test]
+fn small_resident_page_repair_replays_the_delta_before_checkpoint() {
+    use crate::cluster::state_install::StateInstall;
+
+    let dir = Directory::new();
+    let path = dir.journal();
+    let old = vec![0x51; 8192];
+    let delta = [0x42; 64];
+    let mut source = MatrixReplicaService::new();
+    source.set_keep_ec_sidecar(false);
+    source.write_chunk(page(0), 0, &old).unwrap();
+    let prior = source.head_chunk(&page(0)).unwrap();
+    source.write_chunk(page(0), 128, &delta).unwrap();
+    let head = source.head_chunk(&page(0)).unwrap();
+    let payload = source.read_chunk_state(&page(0)).unwrap().data;
+    {
+        let replica = server(&path, 32768, 2, 65536, 32);
+        let node = &replica.replica;
+        write(node, 0, 0, &old).unwrap();
+        let epoch = || {
+            let node = node.lock().unwrap();
+            node.journal.as_ref().unwrap().status().unwrap().published_epoch
+        };
+        let before = epoch();
+        let token = "resident-page-repair".to_string();
+        let mut append = StateInstall::command(2, token.clone());
+        append.data = payload.as_ref().clone();
+        for request in [
+            StateInstall::begin(token.clone(), &page(0), Some(&prior.state_checksum), &head, payload.len() as u64),
+            append,
+            StateInstall::command(3, token),
+        ] {
+            apply(node, ReplicaRequest::StateInstall(request), MAX_PAYLOAD_BYTES).unwrap();
+        }
+        assert_eq!(epoch(), before);
+    }
+    let replica = server(&path, 32768, 2, 65536, 32);
+    let recovered = read(&replica.replica, 0, 0, payload.len() as u64);
+    assert_eq!(recovered.data.as_slice(), payload.as_slice());
+    assert_eq!(recovered.write_sequence, head.write_sequence);
+}
+
+#[test]
 fn resident_cache_repair_replaces_corrupt_cold_data_and_keeps_siblings_after_restart() {
     use crate::cluster::state_install::StateInstall;
     use std::os::unix::fs::FileExt;
