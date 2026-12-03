@@ -855,16 +855,19 @@ fn sealed_partial_replacement_preserves_prefix_suffix_and_pinned_view() {
 
 #[test]
 fn final_native_name_unlink_retires_sealed_storage_after_the_pin_closes() {
-    let initial = start(10, None, 4);
-    let mut manifest = publication(&initial, &[chunk(&initial, 11, 0, 4, 0)]);
-    manifest.extents[0].flags = CHUNK_FLAG_SEALED;
+    let initial = start(10, None, 8);
+    let mut manifest = publication(&initial, &[
+        chunk(&initial, 11, 0, 4, 0),
+        chunk(&initial, 12, 4, 4, 1),
+    ]);
+    manifest.extents[1].flags = CHUNK_FLAG_SEALED;
     let id = manifest.object_id();
     let mut catalog = ChunkCatalog::default();
     catalog.apply(&ChunkOutcome::decide(None, manifest.clone()).unwrap()).unwrap();
     let mut state = NativeObjectState::default();
-    let binding = state.register_object_name(id.clone(), &catalog, 12).unwrap();
+    let binding = state.register_object_name(id.clone(), &catalog, 13).unwrap();
     state.open_pin(NativeReadPin {
-        pin_id: 13,
+        pin_id: 14,
         bucket: manifest.bucket.clone(),
         key: manifest.key.clone(),
         generation: manifest.generation,
@@ -872,16 +875,18 @@ fn final_native_name_unlink_retires_sealed_storage_after_the_pin_closes() {
         expires_at_ms: 10_000,
     }, &catalog, 1000).unwrap();
 
-    let canonical = state.unlink_object_name(&id, binding, 14, &catalog).unwrap().unwrap();
+    let canonical = state.unlink_object_name(&id, binding, 15, &catalog).unwrap().unwrap();
     assert_eq!(canonical, id);
     catalog.restore_entry(&canonical, None, catalog.revision() + 1);
     let mut restored = NativeObjectState::from_bytes(&state.to_bytes().unwrap()).unwrap();
-    restored.validate_snapshot(&catalog, 14).unwrap();
+    restored.validate_snapshot(&catalog, 15).unwrap();
     assert!(restored.resolve_object_name(id).is_err());
-    assert_eq!(restored.pinned_manifest(13, 1001).unwrap().as_ref(), &manifest);
+    assert_eq!(restored.pinned_manifest(14, 1001).unwrap().as_ref(), &manifest);
     assert!(restored.eligible_published_retirement(11, &catalog).is_none());
-    restored.close_pin(13, 10_000, 15).unwrap();
+    assert!(restored.eligible_published_retirement(12, &catalog).is_none());
+    restored.close_pin(14, 10_000, 16).unwrap();
     assert_eq!(restored.next_published_retirement(0, false, &catalog).unwrap().0, 11);
+    assert_eq!(restored.next_published_retirement(11, false, &catalog).unwrap().0, 12);
 }
 
 #[test]
