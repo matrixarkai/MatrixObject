@@ -390,11 +390,21 @@ fn read_pins_share_retention_and_survive_overwrite_with_expected_deadline_remova
     assert_eq!(*state.pinned_manifest(20, 2000).unwrap(), old);
     assert_eq!(captured.pin_count(), 2);
     let mut recovered = NativeObjectState::from_bytes(&state.to_bytes().unwrap()).unwrap();
+    assert_eq!(recovered.expired_pins(9999).count(), 0);
+    assert_eq!(
+        recovered.expired_pins(10000).collect::<Vec<_>>(),
+        vec![(20, 10000), (21, 10000)]
+    );
     recovered.renew_pin(20, 10000, 11000, 2000, 33).unwrap();
+    assert_eq!(
+        recovered.expired_pins(11000).collect::<Vec<_>>(),
+        vec![(21, 10000), (20, 11000)]
+    );
     assert!(recovered.close_pin(20, 10000, 34).is_err());
     recovered.close_pin(20, 11000, 34).unwrap();
     assert_eq!(recovered.retained_count(), 1);
     recovered.close_pin(21, 10000, 35).unwrap();
+    assert_eq!(recovered.expired_pins(u64::MAX).count(), 0);
     assert_eq!(recovered.retained_count(), 0);
     assert!(recovered.pinned_manifest(20, 2000).is_err());
     assert_eq!(captured.pin_count(), 2);
@@ -421,6 +431,7 @@ fn read_pin_admission_expiry_and_damaged_images_fail_closed() {
     assert!(state.expire_pin(20, 10000, 9999, 21).is_err());
     assert_same(&state, &before);
     state.expire_pin(20, 10000, 10000, 21).unwrap();
+    assert_eq!(state.expired_pins(u64::MAX).count(), 0);
     assert_eq!(state.retained_count(), 0);
     let mut bytes = before;
     let i = bytes.len() - 1;
