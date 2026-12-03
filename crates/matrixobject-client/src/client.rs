@@ -225,7 +225,12 @@ impl<T: Transport> S3Client<T> {
     }
 
     fn remember_length(&self, key: &str, length: u64) {
-        self.known_lengths.lock().expect("known lengths poisoned").insert(key.to_string(), length);
+        let mut lengths = self.known_lengths.lock().expect("known lengths poisoned");
+        if let Some(cached) = lengths.get_mut(key) {
+            *cached = length;
+        } else {
+            lengths.insert(key.to_owned(), length);
+        }
     }
 
     /// Drop a remembered length because something other than an append changed the object. A
@@ -241,7 +246,12 @@ impl<T: Transport> S3Client<T> {
         if locks.len() >= MAX_APPEND_LOCKS {
             locks.retain(|_, lock| Arc::strong_count(lock) > 1);
         }
-        locks.entry(key.to_string()).or_default().clone()
+        if let Some(lock) = locks.get(key) {
+            return Arc::clone(lock);
+        }
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(key.to_owned(), Arc::clone(&lock));
+        lock
     }
 
     /// The error a non-success status becomes, carrying the server's own words: a bare status turns
