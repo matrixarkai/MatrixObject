@@ -375,15 +375,17 @@ pub(super) fn prepare(
             extent.chunk_id = id;
             binding.chunk_generation = 1;
             binding.writer_epoch = start.writer_epoch;
+            let mut prefix = ring::digest::Context::new(&ring::digest::SHA256);
+            prefix.update(b"MONATIVE-MEMBER-BIRTH1");
+            prefix.update(&start.stage_id.to_le_bytes());
+            prefix.update(&after.to_le_bytes());
+            prefix.update(&start.request_nonce);
             for member in &mut binding.replicas {
-                let mut material = b"MONATIVE-MEMBER-BIRTH1".to_vec();
-                material.extend_from_slice(&start.stage_id.to_le_bytes());
-                material.extend_from_slice(&after.to_le_bytes());
-                material.extend_from_slice(&start.request_nonce);
-                material.extend_from_slice(&(member.member_id.len() as u64).to_le_bytes());
-                material.extend_from_slice(member.member_id.as_bytes());
-                material.extend_from_slice(&member.storage_incarnation);
-                member.initialization = crate::chunk_integrity::sha256(&material)[..16].to_vec();
+                let mut digest = prefix.clone();
+                digest.update(&(member.member_id.len() as u64).to_le_bytes());
+                digest.update(member.member_id.as_bytes());
+                digest.update(&member.storage_incarnation);
+                member.initialization = digest.finish().as_ref()[..16].to_vec();
             }
             result.chunks.push(chunk.clone());
             result.stage_revision = after;

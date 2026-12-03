@@ -79,16 +79,15 @@ impl NativeStageStart {
     }
     pub fn replacement_incarnation(&self) -> Result<[u8; 16], ObjectError> {
         let header = self.header()?;
-        let mut material = b"MONATIVE-OBJECT-BIRTH1".to_vec();
-        material.extend_from_slice(&self.stage_id.to_le_bytes());
-        material.extend_from_slice(&self.request_nonce);
+        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        digest.update(b"MONATIVE-OBJECT-BIRTH1");
+        digest.update(&self.stage_id.to_le_bytes());
+        digest.update(&self.request_nonce);
         for name in [&header.bucket, &header.key] {
-            material.extend_from_slice(&(name.len() as u64).to_le_bytes());
-            material.extend_from_slice(name.as_bytes());
+            digest.update(&(name.len() as u64).to_le_bytes());
+            digest.update(name.as_bytes());
         }
-        Ok(crate::chunk_integrity::sha256(&material)[..16]
-            .try_into()
-            .unwrap())
+        Ok(digest.finish().as_ref()[..16].try_into().unwrap())
     }
     pub fn validate(&self) -> Result<(), ObjectError> {
         let header = self.header()?;

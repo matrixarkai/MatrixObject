@@ -4,6 +4,35 @@ use crate::chunk_catalog::{ChunkCatalog, ChunkOutcome};
 use crate::chunk_manifest::*;
 use crate::initialized_log_manifest::*;
 use crate::native_object_state::*;
+
+#[test]
+fn replacement_identity_preserves_the_durable_digest_without_allocating() {
+    let stage = NativeStageStart {
+        stage_id: 77,
+        request_nonce: vec![9; 32],
+        header: Some(ChunkManifest {
+            bucket: "bucket".into(),
+            key: "storage-é".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    #[cfg(all(target_os = "linux", feature = "metadata-consensus"))]
+    use crate::cluster::meta_server::native_object_path_tests::allocation_measurement;
+    #[cfg(all(target_os = "linux", feature = "metadata-consensus"))]
+    allocation_measurement::start();
+    let actual = stage.replacement_incarnation().unwrap();
+    #[cfg(all(target_os = "linux", feature = "metadata-consensus"))]
+    assert_eq!(allocation_measurement::finish(), (0, 0));
+    assert_eq!(
+        actual,
+        [
+            0xcf, 0xf9, 0xc1, 0xd0, 0xa3, 0x72, 0xbc, 0x45, 0x87, 0x93, 0x3a, 0x55, 0x7a, 0x02,
+            0x5f, 0xfa,
+        ],
+    );
+}
+
 pub(crate) fn hash(m: &ChunkManifest) -> Vec<u8> {
     crate::chunk_integrity::sha256(&m.to_bytes().unwrap()).to_vec()
 }
