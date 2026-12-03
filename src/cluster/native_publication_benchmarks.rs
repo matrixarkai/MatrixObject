@@ -293,10 +293,17 @@ fn measure_concurrent_native_publication() {
         let cluster = Cluster::new();
         let clients = (0..width).map(|_| cluster.client()).collect::<Vec<_>>();
         let mut control = measure_control.then(|| cluster.client());
-        let measure = |client: &mut crate::cluster::native_object_client::NativeObjectClient| {
+        let measure = |client: &mut crate::cluster::native_object_client::NativeObjectClient, mode| {
+            let wall_start = trace_control.then(clock);
             let start = Instant::now();
             let position = client.metadata_position().unwrap();
             let read_elapsed = start.elapsed();
+            if let Some(start) = wall_start {
+                eprintln!(
+                    "NATIVE_METADATA_CLIENT_READ clients={width} mode={mode} start_ns={start} end_ns={}",
+                    clock(),
+                );
+            }
             let start = Instant::now();
             let pin = client.pin("bucket", "control-object", 120_000).unwrap();
             client.close_pin(&pin).unwrap();
@@ -324,7 +331,7 @@ fn measure_concurrent_native_publication() {
             let mut samples = std::array::from_fn(|_| Vec::with_capacity(PER_CLIENT));
             let idle_start = trace_control.then(clock);
             for _ in 0..PER_CLIENT {
-                let (_, times) = measure(client);
+                let (_, times) = measure(client, "idle");
                 for (values, time) in samples.iter_mut().zip(times) {
                     values.push(time);
                 }
@@ -351,7 +358,7 @@ fn measure_concurrent_native_publication() {
                     let mut last_position = 0;
                     start_gate.wait();
                     for _ in 0..PER_CLIENT {
-                        let (position, times) = measure(&mut client);
+                        let (position, times) = measure(&mut client, "concurrent");
                         assert!(position >= last_position);
                         last_position = position;
                         if writers_left.load(std::sync::atomic::Ordering::Acquire) == 0 {
