@@ -187,11 +187,15 @@ impl ServerProcess {
             .append(true)
             .open(&log)
             .unwrap();
-        let executable = if role == "data" && id == 3 {
-            std::env::var_os("MATRIXOBJECT_NATIVE_LEGACY_TEST_BIN").map(PathBuf::from)
-        } else {
-            None
-        };
+        let executable = (role == "data")
+            .then(|| {
+                let legacy = (id == 3)
+                    .then(|| std::env::var_os("MATRIXOBJECT_NATIVE_LEGACY_TEST_BIN"))
+                    .flatten();
+                legacy.or_else(|| std::env::var_os("MATRIXOBJECT_NATIVE_DATA_TEST_BIN"))
+            })
+            .flatten()
+            .map(PathBuf::from);
         let mut child = Command::new(executable.unwrap_or_else(|| std::env::current_exe().unwrap()))
             .args([
                 "--exact",
@@ -385,6 +389,18 @@ impl Cluster {
             std::thread::sleep(Duration::from_millis(30));
         }
     }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn ownership_groups(&self) -> std::collections::BTreeMap<usize, usize> {
+        let mut groups = std::collections::BTreeMap::new();
+        for node in &self.data {
+            let log = std::fs::read_to_string(node.root.join("process.stderr")).unwrap();
+            for group in log.lines().filter_map(|line| line.strip_prefix("NATIVE_OWNERSHIP_GROUP ")) {
+                *groups.entry(group.parse::<usize>().unwrap()).or_insert(0) += 1;
+            }
+        }
+        groups
+    }
 }
 impl Drop for Cluster {
     fn drop(&mut self) {
@@ -429,7 +445,7 @@ impl Drop for Cluster {
 }
 
 #[cfg(target_os = "linux")]
-fn cluster_write_bytes(cluster: &Cluster) -> (u64, u64) {
+pub(super) fn cluster_write_bytes(cluster: &Cluster) -> (u64, u64) {
     let sum = |nodes: &[ServerProcess]| {
         nodes.iter().map(|node| {
             std::fs::read_to_string(format!("/proc/{}/io", node.child.id()))

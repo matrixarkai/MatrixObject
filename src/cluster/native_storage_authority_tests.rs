@@ -49,6 +49,69 @@ fn reservation_and_ready_identity_survive_reopen() {
     assert!(a.authorize(3, 11, 2, [7; 16]).is_err());
     assert!(a.authorize(3, 11, 1, [8; 16]).is_err());
 }
+
+#[test]
+fn an_unpublished_ownership_batch_recovers_to_the_previous_anchor() {
+    let directory = Directory::new();
+    let mut authority = NativeStorageAuthority::open(&directory.0).unwrap();
+    let pending = OwnerState::from_wire(&owner()).unwrap();
+    let first = (3, 11);
+    let second = (3, 12);
+    assert!(authority.commit_distinct(&[(first, pending), (first, pending)]).is_err());
+    assert_eq!(authority.anchor.sequence, 0);
+    authority.commit_distinct(&[(first, pending), (second, pending)]).unwrap();
+    let ready = OwnerState { state: READY, ..pending };
+
+    // Simulate a synchronized registry whose new anchor could not be installed.
+    std::fs::create_dir(&authority.paths.pending).unwrap();
+    assert!(authority.commit_distinct(&[(first, ready), (second, ready)]).is_err());
+    assert!(authority.incarnation().is_err());
+    drop(authority);
+    std::fs::remove_dir(directory.0.join(".native-authority/anchor.pending")).unwrap();
+
+    let mut authority = NativeStorageAuthority::open(&directory.0).unwrap();
+    assert_eq!(authority.anchor.sequence, 2);
+    assert!(authority.authorize(3, 11, 1, [7; 16]).is_err());
+    assert!(authority.authorize(3, 12, 1, [7; 16]).is_err());
+    authority.commit_distinct(&[(first, ready), (second, ready)]).unwrap();
+    drop(authority);
+
+    let authority = NativeStorageAuthority::open(&directory.0).unwrap();
+    assert_eq!(authority.anchor.sequence, 4);
+    authority.authorize(3, 11, 1, [7; 16]).unwrap();
+    authority.authorize(3, 12, 1, [7; 16]).unwrap();
+}
+
+#[test]
+fn fresh_sealed_batch_commits_distinct_owners_and_preserves_retry_checks() {
+    use super::super::log_op::{LogOpRequest, FLAG_CREATE_SEALED};
+
+    let directory = Directory::new();
+    let mut initial = store(&directory.0);
+    let root = probe_storage(&mut initial);
+    let request = |chunk| {
+        let mut request = LogOpRequest::append_published(
+            3, chunk, 1, 9, 0, b"data".to_vec(), [3; 16], 4, [7; 16],
+        ).for_storage(root, [7; 16]);
+        request.flags = FLAG_CREATE_SEALED;
+        request
+    };
+    let first = request(11);
+    let second = request(12);
+    assert!(initial.apply_fresh_sealed_batch(&[&first, &first]).unwrap().is_none());
+    assert!(!directory.0.join("0000000000000003-000000000000000b.log").exists());
+    let replies = initial.apply_fresh_sealed_batch(&[&first, &second]).unwrap().unwrap();
+    assert_eq!(replies.len(), 2);
+    for reply in replies {
+        assert!(reply.unwrap().sealed);
+    }
+    drop(initial);
+
+    let mut reopened = store(&directory.0);
+    assert!(reopened.apply_fresh_sealed_batch(&[&first, &second]).unwrap().is_none());
+    assert!(reopened.apply(&first).unwrap().sealed);
+    assert!(reopened.apply(&second).unwrap().sealed);
+}
 #[test]
 fn ready_and_retired_namespaces_cannot_be_recreated_or_reassigned() {
     let d = Directory::new();
