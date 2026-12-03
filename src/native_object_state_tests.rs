@@ -287,6 +287,12 @@ fn expiration_releases_the_mutation_slot_but_preserves_durable_cleanup_ownership
     assert_eq!(recovered.retired_allocation(10, 14, 13).unwrap().allocation_id, 13);
     assert!(recovered.retired_allocation(10, 14, 12).is_none());
     assert!(recovered.retired_allocation(10, 15, 13).is_none());
+    let (_, position, first) = recovered.next_retired_allocation(0, 0).unwrap();
+    assert_eq!(position, 14);
+    assert_eq!(first.unwrap().allocation_id, 11);
+    let (_, _, second) = recovered.next_retired_allocation(10, 11).unwrap();
+    assert_eq!(second.unwrap().allocation_id, 13);
+    assert!(recovered.next_retired_allocation(10, 13).is_none());
     state.begin(start(15, None, 4), &c, 10000 - 1).unwrap();
     assert_eq!(state.stage_count(), 1);
     assert_eq!(state.retired_stage_count(), 1);

@@ -336,6 +336,40 @@ impl RemoteMetaClient {
         }
     }
 
+    /// Read the next retired allocation from the authenticated metadata listener.
+    pub fn next_native_retirement(
+        &mut self,
+        after: super::native_object_commands::NativeRetirementCursor,
+    ) -> Result<Option<super::native_object_commands::NativeRetirementEntry>, ObjectError> {
+        use super::native_object_commands::{NativeObjectRead, NativeObjectRequest};
+
+        let reply = self.native_object(NativeObjectRequest::query(NativeObjectRead {
+            kind: 6,
+            retirement_cursor: Some(after),
+            ..Default::default()
+        }))?;
+        let Some(entry) = reply.retirement_entry else {
+            return Ok(None);
+        };
+        let invalid = || ObjectError::Corruption("retirement discovery reply has an invalid cursor".into());
+        let cursor = entry.cursor.ok_or_else(invalid)?;
+        let chunk_matches = match &entry.chunk {
+            None => cursor.allocation_id == 0,
+            Some(chunk) => cursor.allocation_id > cursor.stage_id
+                && cursor.allocation_id == chunk.allocation_id
+                && chunk.extent.is_some()
+                && chunk.initialization.is_some(),
+        };
+        if !chunk_matches
+            || (cursor.stage_id, cursor.allocation_id) <= (after.stage_id, after.allocation_id)
+            || entry.retirement_position <= cursor.stage_id.max(cursor.allocation_id)
+            || entry.retirement_position > reply.commit_index
+        {
+            return Err(invalid());
+        }
+        Ok(Some(entry))
+    }
+
     /// Lease `bucket/key` for log writing to `holder` and, if no chunk is open, open one in `group`.
     pub fn grant_log_chunk(&mut self, bucket: &str, key: &str, holder: &str, ttl_ms: u64, group: &str) -> Result<super::LogChunkReply, ObjectError> {
         self.log_chunk_call(super::LogChunkRequest::grant(bucket, key, holder, ttl_ms, group))

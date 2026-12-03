@@ -27,9 +27,28 @@ pub struct NativeRetirementCheck {
     pub writer_epoch: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Message)]
+pub struct NativeRetirementCursor {
+    #[prost(uint64, tag = "1")]
+    pub stage_id: u64,
+    #[prost(uint64, tag = "2")]
+    pub allocation_id: u64,
+}
+
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct NativeRetirementEntry {
+    #[prost(message, optional, tag = "1")]
+    pub cursor: Option<NativeRetirementCursor>,
+    #[prost(uint64, tag = "2")]
+    pub retirement_position: u64,
+    #[prost(message, optional, tag = "3")]
+    pub chunk: Option<NativeOwnedChunk>,
+}
+
 #[derive(Clone, PartialEq, Eq, Message)]
 pub struct NativeObjectRead {
-    /// 1: owned stage, 2: pinned manifest, 3: pin validity, 4: metadata position, 5: retirement check.
+    /// 1: owned stage, 2: pinned manifest, 3: pin validity, 4: metadata position,
+    /// 5: retirement check, 6: next retirement entry.
     #[prost(uint32, tag = "1")]
     pub kind: u32,
     #[prost(uint64, tag = "2")]
@@ -46,6 +65,8 @@ pub struct NativeObjectRead {
     pub request_nonce: Vec<u8>,
     #[prost(message, optional, tag = "8")]
     pub retirement: Option<NativeRetirementCheck>,
+    #[prost(message, optional, tag = "9")]
+    pub retirement_cursor: Option<NativeRetirementCursor>,
 }
 /// Leader-assigned positions, clocks, allocation coordinates and resulting leases must
 /// be zero/absent on input. The TTL is separate from every persisted absolute deadline.
@@ -83,6 +104,8 @@ pub struct NativeObjectReply {
     pub now_ms: u64,
     #[prost(message, optional, tag = "8")]
     pub lease: Option<crate::log_chunk_outcome::WriterLease>,
+    #[prost(message, optional, tag = "10")]
+    pub retirement_entry: Option<NativeRetirementEntry>,
 }
 impl NativeObjectRequest {
     pub fn mutation(operation: Operation, ttl_ms: u64) -> Self {
@@ -139,12 +162,18 @@ impl NativeObjectRequest {
                 && named
                 && read.holder.is_empty()
                 && read.request_nonce.is_empty();
-            let position = read.kind == 4
-                && read.pin_id == 0
+            let position_shape = read.pin_id == 0
                 && read.stage_id == 0
                 && named
                 && read.holder.is_empty()
                 && read.request_nonce.is_empty();
+            let position = read.kind == 4 && position_shape;
+            let discovery = read.kind == 6
+                && position_shape
+                && read.retirement_cursor.is_some_and(|cursor| {
+                    cursor.allocation_id == 0
+                        || (cursor.stage_id != 0 && cursor.allocation_id > cursor.stage_id)
+                });
             let valid = match &read.retirement {
                 Some(check) => {
                     read.kind == 5
@@ -165,9 +194,9 @@ impl NativeObjectRequest {
                                     .all(|id| id.len() == 16 && id.iter().any(|&part| part != 0))
                         })
                 }
-                None => stage || pin || position,
+                None => stage || pin || position || discovery,
             };
-            if !valid {
+            if !valid || (read.kind != 6 && read.retirement_cursor.is_some()) {
                 return Err(invalid("invalid native object query"));
             }
         }
@@ -278,6 +307,19 @@ pub(super) fn read(
             if !confirmed {
                 return Err(refused("native member retirement is unconfirmed"));
             }
+        }
+        6 => {
+            let after = command.retirement_cursor.unwrap();
+            result.retirement_entry = state
+                .next_retired_allocation(after.stage_id, after.allocation_id)
+                .map(|(stage_id, retirement_position, chunk)| NativeRetirementEntry {
+                    cursor: Some(NativeRetirementCursor {
+                        stage_id,
+                        allocation_id: chunk.map_or(0, |chunk| chunk.allocation_id),
+                    }),
+                    retirement_position,
+                    chunk: chunk.cloned(),
+                });
         }
         _ => return Err(invalid("invalid native query action")),
     }
@@ -810,6 +852,31 @@ mod retirement_check_tests {
         };
         assert_eq!(reply.commit_index, retired_at);
         assert!(reply.chunks.is_empty());
+
+        let list = |cursor| NativeObjectRequest::query(NativeObjectRead {
+            kind: 6,
+            retirement_cursor: Some(cursor),
+            ..Default::default()
+        });
+        let first = list(NativeRetirementCursor::default());
+        let first = NativeObjectRequest::from_payload(&first.encode_to_vec()).unwrap();
+        let super::super::MetaReply::NativeObject(page) =
+            read(&service, &first, 8192, expiry).unwrap()
+        else {
+            panic!("expected retirement discovery reply");
+        };
+        let entry = page.retirement_entry.unwrap();
+        let cursor = entry.cursor.unwrap();
+        assert_eq!(cursor.stage_id, 2);
+        assert_eq!(entry.retirement_position, retired_at);
+        assert_eq!(cursor.allocation_id, entry.chunk.unwrap().allocation_id);
+        let super::super::MetaReply::NativeObject(last) =
+            read(&service, &list(cursor), 8192, expiry).unwrap()
+        else {
+            panic!("expected retirement discovery reply");
+        };
+        assert!(last.retirement_entry.is_none());
+        assert!(read(&service, &first, 1, expiry).is_err());
 
         for field in 0..4 {
             let mut stale = query.clone();
