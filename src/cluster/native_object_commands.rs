@@ -593,9 +593,8 @@ pub(super) fn prepare(
             {
                 return Err(invalid("native pin view and deadline are leader assigned"));
             }
-            let manifest = service
-                .chunk_catalog
-                .get(&ObjectId::new(&pin.bucket, &pin.key))
+            let object = ObjectId::new(&pin.bucket, &pin.key);
+            let manifest = service.chunk_catalog.get(&object)
                 .ok_or_else(|| refused("native pinned object is missing"))?;
             if manifest.deleted
                 || manifest.format_version
@@ -606,7 +605,7 @@ pub(super) fn prepare(
             pin.pin_id = after;
             pin.generation = manifest.generation;
             pin.expires_at_ms = expires;
-            pin.manifest_digest = crate::chunk_integrity::sha256(&manifest.to_bytes()?).to_vec();
+            pin.manifest_digest = service.native_objects.pin_digest(object, manifest)?;
             result.pin = Some(pin.clone());
             result.manifest = Some((**manifest).clone());
         }
@@ -799,6 +798,16 @@ pub(crate) mod tests {
         });
         assert!(read(&service, &query, 1 << 20, 3999).is_ok());
         assert!(read(&service, &query, 1 << 20, 4000).is_err());
+
+        let (outcome, reply) = prepare(&service, &groups, &request, 1 << 20, 2200).unwrap();
+        let super::super::MetaReply::NativeObject(reply) = reply else {
+            unreachable!()
+        };
+        let second = reply.pin.unwrap();
+        assert_ne!(second.pin_id, pin.pin_id);
+        assert_eq!(second.manifest_digest, pin.manifest_digest);
+        outcome.apply(&mut service).unwrap();
+        assert_eq!(service.native_objects.retained_count(), 1);
     }
 }
 

@@ -464,6 +464,15 @@ struct Retained {
     manifest_digest: Vec<u8>,
     readers: usize,
 }
+impl Retained {
+    fn check_manifest(&self, manifest: &Arc<ChunkManifest>) -> Result<(), ObjectError> {
+        if !Arc::ptr_eq(&self.manifest, manifest) && self.manifest.as_ref() != manifest.as_ref() {
+            return Err(corrupt("native generation has conflicting retained manifests"));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RetiredStage {
     stage: Arc<Stage>,
@@ -1105,6 +1114,18 @@ impl NativeObjectState {
         self.body_bytes = size;
         Ok(publication)
     }
+    pub(crate) fn pin_digest(
+        &self,
+        object: ObjectId,
+        manifest: &Arc<ChunkManifest>,
+    ) -> Result<Vec<u8>, ObjectError> {
+        if let Some(retained) = self.retained.get(&(object, manifest.generation)) {
+            retained.check_manifest(manifest)?;
+            return Ok(retained.manifest_digest.clone());
+        }
+        digest(manifest)
+    }
+
     pub fn open_pin(
         &mut self,
         pin: NativeReadPin,
@@ -1116,24 +1137,27 @@ impl NativeObjectState {
             return Err(refused("native read pin deadline or capacity"));
         }
         let revision = self.next_revision(pin.pin_id)?;
+        let key = pin.version_key();
         let manifest = catalog
-            .get(&ObjectId::new(&pin.bucket, &pin.key))
+            .get(&key.0)
             .filter(|m| !m.deleted && m.initialized_log.is_some() && m.generation == pin.generation)
             .ok_or_else(|| refused("native read pin does not name the current generation"))?;
-        if digest(manifest)? != pin.manifest_digest {
-            return Err(refused("native read pin digest changed"));
-        }
-        let key = pin.version_key();
-        let mut retained = self.retained.get(&key).cloned().unwrap_or(Retained {
-            manifest: manifest.clone(),
-            manifest_digest: pin.manifest_digest.clone(),
-            readers: 0,
-        });
-        if retained.manifest.as_ref() != manifest.as_ref() {
-            return Err(corrupt(
-                "native generation has conflicting retained manifests",
-            ));
-        }
+        let mut retained = if let Some(retained) = self.retained.get(&key) {
+            retained.check_manifest(manifest)?;
+            if retained.manifest_digest != pin.manifest_digest {
+                return Err(refused("native read pin digest changed"));
+            }
+            retained.clone()
+        } else {
+            if digest(manifest)? != pin.manifest_digest {
+                return Err(refused("native read pin digest changed"));
+            }
+            Retained {
+                manifest: manifest.clone(),
+                manifest_digest: pin.manifest_digest.clone(),
+                readers: 0,
+            }
+        };
         let add = bytes_cost(&pin)
             + if retained.readers == 0 {
                 bytes_cost(manifest.as_ref())
