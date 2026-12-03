@@ -216,16 +216,44 @@ impl Group {
         assert!(node.startup_line.contains("storage=raft"));
         self.nodes[i] = Some(node);
     }
+    #[track_caller]
     fn client(&self, i: usize) -> RemoteMetaClient {
+        let node = self.nodes[i].as_ref().unwrap();
+        let caller = std::panic::Location::caller();
         RemoteMetaClient::connect(
-            &self.nodes[i].as_ref().unwrap().endpoint,
+            &node.endpoint,
             &MetaClientOptions {
                 read_timeout: Duration::from_secs(2),
                 write_timeout: Duration::from_secs(2),
                 ..Default::default()
             },
         )
-        .unwrap()
+        .unwrap_or_else(|error| {
+            use std::io::Read;
+            use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+
+            let mut state = Vec::new();
+            let state_result = std::fs::File::open(format!("/proc/{}/stat", node.pid))
+                .and_then(|file| file.take(4096).read_to_end(&mut state));
+            let mut stderr = Vec::new();
+            let stderr_result = node.child.stderr.as_ref().map(|pipe| {
+                // Do not wait for a live child to close its diagnostic pipe.
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(0x800) // Linux O_NONBLOCK
+                    .open(format!("/proc/self/fd/{}", pipe.as_raw_fd()))
+                    .and_then(|file| file.take(8192).read_to_end(&mut stderr))
+            });
+            panic!(
+                "metadata connect failed at {}: endpoint={} pid={} error={error}; \
+                 proc_stat={:?} proc_read={state_result:?}; stderr={:?} stderr_read={stderr_result:?}",
+                caller,
+                node.endpoint,
+                node.pid,
+                String::from_utf8_lossy(&state),
+                String::from_utf8_lossy(&stderr),
+            )
+        })
     }
     #[track_caller]
     fn leader(&self) -> usize {

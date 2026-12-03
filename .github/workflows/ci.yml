@@ -122,6 +122,26 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
+      - name: Metadata maintenance failover diagnostics
+        env:
+          RUST_TEST_NOCAPTURE: "0"
+        run: |
+          set -euo pipefail
+          unset RUST_TEST_NOCAPTURE
+          cargo test --locked --features metadata-consensus --test network_metadata_consensus \
+            maintenance_repair_stays_excluded_through_metadata_failover_and_total_restart \
+            -- --exact --test-threads=1 2>&1 | tee /tmp/metadata-maintenance-failover.log
+          grep -Fxq 'test maintenance_repair_stays_excluded_through_metadata_failover_and_total_restart ... ok' /tmp/metadata-maintenance-failover.log
+          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in .+$' /tmp/metadata-maintenance-failover.log
+
+      - name: Retain metadata maintenance failover diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: metadata-maintenance-failover
+          path: /tmp/metadata-maintenance-failover.log
+          if-no-files-found: error
+
       - name: The README describes the CI it has
         run: |
           set -o pipefail
