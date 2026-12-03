@@ -425,6 +425,8 @@ impl Cluster {
             let log = std::fs::read_to_string(node.root.join("process.stderr")).unwrap();
             for event in log.lines().filter(|line| {
                 line.starts_with("NATIVE_METADATA_READ_TRACE ")
+                    || line.starts_with("NATIVE_METADATA_SERVER_FRAME ")
+                    || line.starts_with("NATIVE_METADATA_SERVER_LOCK ")
                     || line.starts_with("NATIVE_WORKER_STALL ")
                     || line.starts_with("NATIVE_CHECKPOINT ")
             }) {
