@@ -106,7 +106,10 @@ fn verified_metadata_reconnect_skips_typed_follower_without_skipping_ordinary_re
             ..Default::default()
         };
         let mut client = RemoteMetaClient::connect(&endpoints[0], &options).unwrap();
-        client.catalog = Some((endpoints.clone(), options));
+        client.catalog = Some(std::sync::Arc::new(MetaCatalog {
+            endpoints: endpoints.clone(),
+            options,
+        }));
         client.group_identity = Some(expected.clone());
         let worker = if typed {
             Some(std::thread::spawn(move || {
