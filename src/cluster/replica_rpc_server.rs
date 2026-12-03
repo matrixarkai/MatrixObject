@@ -2337,6 +2337,57 @@ mod journal_failure_tests {
 #[path = "replica_resident_cache_tests.rs"]
 mod resident_cache_tests;
 
+#[cfg(all(test, feature = "metadata-consensus"))]
+mod native_retirement_tests {
+    use super::*;
+    use crate::cluster::{native_object_commands::NativeRetirementCheck, MetaGroupIdentity};
+
+    #[test]
+    fn retirement_requires_pinned_authenticated_metadata() {
+        let mut server =
+            ReplicaNodeServer::bind("127.0.0.1:0", ReplicaNodeOptions::default()).unwrap();
+        let endpoint = server.local_addr().unwrap();
+        let check = NativeRetirementCheck::default();
+        assert!(matches!(
+            server.retire_native_allocation(1, check.clone()),
+            Err(ObjectError::PreconditionFailed(message))
+                if message == "native retirement requires configured metadata"
+        ));
+
+        server
+            .enable_heartbeats(ReplicaHeartbeatOptions {
+                placement_id: None,
+                tls: None,
+                node_id: "replica-1".into(),
+                advertised_endpoint: endpoint,
+                metadata_endpoints: vec![endpoint],
+                interval: std::time::Duration::from_secs(1),
+                expected_metadata_identity: None,
+            })
+            .unwrap();
+        assert!(matches!(
+            server.retire_native_allocation(1, check.clone()),
+            Err(ObjectError::PreconditionFailed(message))
+                if message == "native retirement requires pinned metadata"
+        ));
+
+        server.heartbeat.as_mut().unwrap().expected_metadata_identity = Some(MetaGroupIdentity {
+            version: 1,
+            group_id: 71,
+            node_id: 1,
+            voters: vec![1],
+            peer_endpoints: vec![endpoint.to_string()],
+            bootstrap_id: 71,
+            bootstrap_voters: Vec::new(),
+        });
+        assert!(matches!(
+            server.retire_native_allocation(1, check),
+            Err(ObjectError::PreconditionFailed(message))
+                if message == "native retirement requires authenticated metadata"
+        ));
+    }
+}
+
 #[cfg(test)]
 mod io_configuration_tests {
     use super::*;
