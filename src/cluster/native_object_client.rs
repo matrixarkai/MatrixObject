@@ -423,7 +423,8 @@ impl NativeObjectClient {
         let mut identities = [([0; 16], [0; 16]); 3];
         let mut capacity = super::log_op::MAX_OP_DATA;
         let mut sealed = [false; 3];
-        let mut expected_footer: Option<SealedFooter> = None;
+        let mut expected_crc = None;
+        let mut expected_digest = None;
         for (i, endpoint) in group.api_endpoints.iter().enumerate() {
             let root: [u8; 16] = binding.replicas[i]
                 .storage_incarnation
@@ -513,16 +514,17 @@ impl NativeObjectClient {
             let reply = member_log_reply(result.unwrap(), clients[i].as_ref().unwrap())?;
             check_member(&reply, root, init, binding.writer_epoch)?;
             if reply.sealed {
-                let expected = expected_footer.get_or_insert_with(|| SealedFooter {
-                    length: data.len() as u64,
-                    crc: crate::log_chunk::crc32c(data),
-                    sha256: crate::chunk_integrity::sha256(data).to_vec(),
-                });
-                if reply.length != expected.length
-                    || reply.durable_length != expected.length
-                    || reply.published_length != expected.length
-                    || reply.crc != expected.crc
-                    || (!reply.sha256.is_empty() && reply.sha256 != expected.sha256)
+                let length = data.len() as u64;
+                if reply.length != length
+                    || reply.durable_length != length
+                    || reply.published_length != length
+                    || reply.crc
+                        != *expected_crc.get_or_insert_with(|| crate::log_chunk::crc32c(data))
+                    || (!reply.sha256.is_empty()
+                        && reply.sha256.as_slice()
+                            != expected_digest
+                                .get_or_insert_with(|| crate::chunk_integrity::sha256(data))
+                                .as_slice())
                 {
                     return Err(ChunkLogError::AttemptMismatch { offset: 0 }.into());
                 }
