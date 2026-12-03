@@ -388,15 +388,30 @@ impl Cluster {
 }
 impl Drop for Cluster {
     fn drop(&mut self) {
-        if std::thread::panicking()
-            && std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_WORKER").is_some()
-        {
+        let trace_worker = std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_WORKER").is_some();
+        let trace_checkpoints = std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_CHECKPOINTS").is_some();
+        if std::thread::panicking() && (trace_worker || trace_checkpoints) {
             for node in self.meta.iter().chain(&self.data) {
                 let Ok(log) = std::fs::read_to_string(node.root.join("process.stderr")) else {
                     continue;
                 };
-                let recent: Vec<_> = log.lines().rev().take(16).collect();
-                for event in recent.into_iter().rev() {
+                let recent: Vec<_> = log
+                    .lines()
+                    .rev()
+                    .filter(|event| !event.starts_with("NATIVE_CHECKPOINT "))
+                    .take(16)
+                    .collect();
+                let checkpoints: Vec<_> = log
+                    .lines()
+                    .rev()
+                    .filter(|event| event.starts_with("NATIVE_CHECKPOINT "))
+                    .take(16)
+                    .collect();
+                for event in recent
+                    .into_iter()
+                    .rev()
+                    .chain(checkpoints.into_iter().rev())
+                {
                     let _ = writeln!(
                         std::io::stderr(),
                         "NATIVE_FAILURE role={} node={} {event}",
@@ -615,7 +630,9 @@ fn measure_native_publication_at_interleaved_catalogs() {
         }
         let written = Instant::now();
         let write_alloc = alloc_snapshot();
-        let (published, [route, verify, commit]) = client.measure_publish(&stage).unwrap();
+        let (published, [route, verify, commit]) = client
+            .measure_publish(&stage)
+            .unwrap_or_else(|error| panic!("publication failed for object {index}: {error:?}"));
         let finished = Instant::now();
         assert_eq!(published.manifest.length, body.len() as u64);
         assert_eq!(published.manifest.extents.len(), 1);
