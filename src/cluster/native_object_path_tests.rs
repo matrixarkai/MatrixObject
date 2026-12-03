@@ -578,6 +578,8 @@ fn measure_native_publication_at_interleaved_catalogs() {
     const PAIRS: usize = 256;
     const BODY_BYTES: usize = 4096;
     let trace_worker = std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_WORKER").is_some();
+    let trace_checkpoints = std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_CHECKPOINTS").is_some();
+    let trace_samples = trace_worker || trace_checkpoints;
     const PHASES: [&str; 8] = [
         "total", "begin", "allocate", "write", "publish",
         "publish_route", "publish_verify", "publish_commit",
@@ -588,7 +590,7 @@ fn measure_native_publication_at_interleaved_catalogs() {
         #[cfg(not(target_os = "linux"))]
         { (0u64, 0u64) }
     };
-    let publish = |client: &mut NativeObjectClient, index: usize, separate: bool| {
+    let publish = |client: &mut NativeObjectClient, index: usize, separate: bool, trace_write: bool| {
         let body = [71; BODY_BYTES];
         let key = format!("paired-object-{index:08}");
         let attempt = (index as u128 + 1).to_le_bytes();
@@ -601,7 +603,12 @@ fn measure_native_publication_at_interleaved_catalogs() {
         let owned = client.allocate(&mut stage, "native-group", body.len() as u64).unwrap();
         let writing = Instant::now();
         let allocate_alloc = alloc_snapshot();
-        if separate {
+        let mut write_timings = [Duration::ZERO; 4];
+        if trace_write {
+            write_timings = client
+                .measure_sealed_chunk_write(&stage, &owned, &body, attempt, !separate)
+                .unwrap();
+        } else if separate {
             client.write_chunk(&stage, &owned, &body, attempt).unwrap();
         } else {
             client.write_sealed_chunk(&stage, &owned, &body, attempt).unwrap();
@@ -615,13 +622,13 @@ fn measure_native_publication_at_interleaved_catalogs() {
         let timings = [finished - start, begun - start, writing - begun, written - writing,
             finished - written, route, verify, commit]
             .map(|duration| duration.as_nanos() as i128);
-        (timings, [begin_alloc, allocate_alloc, write_alloc])
+        (timings, [begin_alloc, allocate_alloc, write_alloc], write_timings)
     };
 
     let large = Cluster::new();
     let mut large_client = large.client();
     for index in 0..sizes[1] {
-        publish(&mut large_client, index, false);
+        publish(&mut large_client, index, false, false);
         if (index + 1) % 1024 == 0 {
             eprintln!("NATIVE_INTERLEAVED_PREFILL objects={}", index + 1);
         }
@@ -629,11 +636,12 @@ fn measure_native_publication_at_interleaved_catalogs() {
     let small = Cluster::new();
     let mut small_client = small.client();
     for index in 0..sizes[0] {
-        publish(&mut small_client, index, false);
+        publish(&mut small_client, index, false, false);
     }
     let clients = [&mut small_client, &mut large_client];
     let mut samples = [[[0; PAIRS]; PHASES.len()]; 3];
     let mut wall_spans = [[(0, 0); PAIRS]; 2];
+    let mut write_samples = [[[Duration::ZERO; 4]; PAIRS]; 2];
     #[cfg(target_os = "linux")]
     let writes_before = [&small, &large].map(cluster_write_bytes);
     #[cfg(target_os = "linux")]
@@ -643,14 +651,15 @@ fn measure_native_publication_at_interleaved_catalogs() {
     let separate = std::env::var_os("MATRIXOBJECT_NATIVE_SEPARATE_PUBLICATION").is_some();
     for pair in 0..PAIRS {
         for cohort in [pair % 2, 1 - pair % 2] {
-            if trace_worker {
+            if trace_samples {
                 wall_spans[cohort][pair].0 = crate::cluster::consensus_checkpoint::checkpoint_clock_ns();
             }
             #[cfg(target_os = "linux")]
             allocation_measurement::start();
-            let (timings, _allocation_boundaries) =
-                publish(clients[cohort], sizes[cohort] + pair, separate);
-            if trace_worker {
+            let (timings, _allocation_boundaries, write_timings) =
+                publish(clients[cohort], sizes[cohort] + pair, separate, trace_samples);
+            if trace_samples {
+                write_samples[cohort][pair] = write_timings;
                 wall_spans[cohort][pair].1 = crate::cluster::consensus_checkpoint::checkpoint_clock_ns();
             }
             #[cfg(target_os = "linux")]
@@ -695,9 +704,12 @@ fn measure_native_publication_at_interleaved_catalogs() {
             let [total, begin, allocate, write, publish, route, verify, commit] =
                 by_phase.map(|times| times[pair]);
             eprintln!("NATIVE_INTERLEAVED_TAIL corpus={corpus} pair={pair} total_ns={total} begin_ns={begin} allocate_ns={allocate} write_ns={write} publish_ns={publish} publish_route_ns={route} publish_verify_ns={verify} publish_commit_ns={commit}");
-            if trace_worker {
+            if trace_samples {
                 let (start, end) = wall_spans[cohort][pair];
                 eprintln!("NATIVE_INTERLEAVED_TAIL_SPAN corpus={corpus} pair={pair} start_ns={start} end_ns={end}");
+                let [connect, initialize, capability, storage] =
+                    write_samples[cohort][pair].map(|duration| duration.as_nanos());
+                eprintln!("NATIVE_INTERLEAVED_WRITE_TAIL corpus={corpus} pair={pair} connect_ns={connect} initialize_ns={initialize} capability_ns={capability} storage_ns={storage}");
             }
         }
     }
@@ -710,12 +722,48 @@ fn measure_native_publication_at_interleaved_catalogs() {
                 percentile(50), percentile(95), percentile(99), times[PAIRS - 1]);
         }
     }
-    if trace_worker {
-        for (corpus, cluster) in sizes.into_iter().zip([&small, &large]) {
+    if trace_samples {
+        for (cohort, cluster) in [&small, &large].into_iter().enumerate() {
+            let corpus = sizes[cohort];
+            let mut overlapped = [false; PAIRS];
             for node in &cluster.meta {
                 let log = std::fs::read_to_string(node.root.join("process.stderr")).unwrap();
-                for event in log.lines().filter(|line| line.starts_with("NATIVE_WORKER_STALL ")) {
-                    eprintln!("NATIVE_INTERLEAVED_VOTER corpus={corpus} node={} {event}", node.id);
+                for line in log.lines() {
+                    if trace_worker && line.starts_with("NATIVE_WORKER_STALL ") {
+                        eprintln!("NATIVE_INTERLEAVED_VOTER corpus={corpus} node={} {line}", node.id);
+                    }
+                    if let Some(event) = line.strip_prefix("NATIVE_CHECKPOINT ") {
+                        let mut fields = event.split_ascii_whitespace().skip(3);
+                        let start: u128 = fields.next().unwrap().parse().unwrap();
+                        let end: u128 = fields.next().unwrap().parse().unwrap();
+                        for (overlapped, &(from, to)) in
+                            overlapped.iter_mut().zip(&wall_spans[cohort])
+                        {
+                            *overlapped |= from < end && start < to;
+                        }
+                    }
+                }
+            }
+            if trace_checkpoints {
+                for checkpoint_overlap in [false, true] {
+                    let mut times: Vec<_> = samples[cohort][0]
+                        .into_iter()
+                        .zip(overlapped)
+                        .filter_map(|(elapsed, overlap)| {
+                            (overlap == checkpoint_overlap).then_some(elapsed)
+                        })
+                        .collect();
+                    let count = times.len();
+                    if count == 0 {
+                        eprintln!("NATIVE_INTERLEAVED_CHECKPOINT corpus={corpus} overlap={checkpoint_overlap} samples=0");
+                        continue;
+                    }
+                    times.sort_unstable();
+                    let percentile = |p: usize| times[(count * p).div_ceil(100) - 1];
+                    eprintln!(
+                        "NATIVE_INTERLEAVED_CHECKPOINT corpus={corpus} overlap={checkpoint_overlap} samples={count} p50_ns={} p95_ns={} p99_ns={} max_ns={}",
+                        percentile(50), percentile(95), percentile(99), times[count - 1]
+                    );
                 }
             }
         }
