@@ -47,13 +47,17 @@ pub(super) struct StorageOwner {
     pub state: u32,
 }
 #[derive(Clone, Copy)]
-struct OwnerState {
+pub(super) struct OwnerState {
     epoch: u64,
     initialization: [u8; 16],
     generation: u32,
     state: u32,
 }
 impl OwnerState {
+    pub(super) fn ready(self) -> Self {
+        Self { state: READY, ..self }
+    }
+
     fn from_wire(owner: &StorageOwner) -> io::Result<Self> {
         crate::ChunkId::new(owner.volume, owner.chunk)
             .map_err(|_| invalid("invalid owner coordinates"))?;
@@ -374,7 +378,7 @@ impl NativeStorageAuthority {
         self.commit_distinct(&[(key, owner)])
     }
 
-    fn commit_distinct(&mut self, transitions: &[((u64, u64), OwnerState)]) -> io::Result<()> {
+    pub(super) fn commit_distinct(&mut self, transitions: &[((u64, u64), OwnerState)]) -> io::Result<()> {
         self.healthy()?;
         if transitions.is_empty() {
             return Ok(());
@@ -468,6 +472,21 @@ impl NativeStorageAuthority {
         initialization: [u8; 16],
         file_exists: bool,
     ) -> io::Result<bool> {
+        let Some(owner) = self.prepare_reservation(key, generation, epoch, initialization, file_exists)? else {
+            return Ok(false);
+        };
+        self.commit(key, owner)?;
+        Ok(true)
+    }
+
+    pub(super) fn prepare_reservation(
+        &self,
+        key: (u64, u64),
+        generation: u32,
+        epoch: u64,
+        initialization: [u8; 16],
+        file_exists: bool,
+    ) -> io::Result<Option<OwnerState>> {
         self.healthy()?;
         crate::ChunkId::new(key.0, key.1).map_err(|_| invalid("invalid owner coordinates"))?;
         if generation == 0 || epoch == 0 || initialization == [0; 16] {
@@ -483,15 +502,14 @@ impl NativeStorageAuthority {
                     "initialized storage cannot be recreated or reassigned",
                 ));
             }
-            return Ok(false);
+            return Ok(None);
         }
         if file_exists {
             return Err(invalid(
                 "unowned existing file cannot become native storage",
             ));
         }
-        self.commit(key, owner)?;
-        Ok(true)
+        Ok(Some(owner))
     }
     pub(super) fn complete(&mut self, volume: u64, chunk: u64) -> io::Result<()> {
         let mut owner = self

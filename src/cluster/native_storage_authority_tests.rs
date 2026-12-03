@@ -81,6 +81,37 @@ fn an_unpublished_ownership_batch_recovers_to_the_previous_anchor() {
     authority.authorize(3, 11, 1, [7; 16]).unwrap();
     authority.authorize(3, 12, 1, [7; 16]).unwrap();
 }
+
+#[test]
+fn fresh_sealed_batch_commits_distinct_owners_and_preserves_retry_checks() {
+    use super::super::log_op::{LogOpRequest, FLAG_CREATE_SEALED};
+
+    let directory = Directory::new();
+    let mut initial = store(&directory.0);
+    let root = probe_storage(&mut initial);
+    let request = |chunk| {
+        let mut request = LogOpRequest::append_published(
+            3, chunk, 1, 9, 0, b"data".to_vec(), [3; 16], 4, [7; 16],
+        ).for_storage(root, [7; 16]);
+        request.flags = FLAG_CREATE_SEALED;
+        request
+    };
+    let first = request(11);
+    let second = request(12);
+    assert!(initial.apply_fresh_sealed_batch(&[&first, &first]).unwrap().is_none());
+    assert!(!directory.0.join("0000000000000003-000000000000000b.log").exists());
+    let replies = initial.apply_fresh_sealed_batch(&[&first, &second]).unwrap().unwrap();
+    assert_eq!(replies.len(), 2);
+    for reply in replies {
+        assert!(reply.unwrap().sealed);
+    }
+    drop(initial);
+
+    let mut reopened = store(&directory.0);
+    assert!(reopened.apply_fresh_sealed_batch(&[&first, &second]).unwrap().is_none());
+    assert!(reopened.apply(&first).unwrap().sealed);
+    assert!(reopened.apply(&second).unwrap().sealed);
+}
 #[test]
 fn ready_and_retired_namespaces_cannot_be_recreated_or_reassigned() {
     let d = Directory::new();
