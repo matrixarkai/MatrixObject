@@ -327,34 +327,99 @@ pub struct RemoteReplicaSet {
 /// Shared pacing for repair payloads submitted by one or more replica sets.
 #[derive(Debug)]
 pub struct RepairTransferLimit {
-    mib_per_second: std::num::NonZeroU32,
-    next: std::sync::Mutex<std::time::Instant>,
+    aggregate_rate: Option<std::num::NonZeroU32>,
+    destination_rate: Option<std::num::NonZeroU32>,
+    schedule: std::sync::Mutex<RepairSchedule>,
+}
+
+#[derive(Debug, Default)]
+struct RepairSchedule {
+    aggregate: Option<std::time::Instant>,
+    destinations: BTreeMap<String, std::time::Instant>,
 }
 
 impl RepairTransferLimit {
     pub fn new(mib_per_second: std::num::NonZeroU32) -> Self {
         Self {
-            mib_per_second,
-            next: std::sync::Mutex::new(std::time::Instant::now()),
+            aggregate_rate: Some(mib_per_second),
+            destination_rate: None,
+            schedule: Default::default(),
         }
     }
 
-    fn reserve(&self, now: std::time::Instant, payload_len: usize) -> std::time::Instant {
-        let rate = u128::from(self.mib_per_second.get()) * (1 << 20);
+    /// Pace every destination independently, with an optional additional aggregate limit.
+    pub fn with_destination_limit(
+        aggregate_rate: Option<std::num::NonZeroU32>,
+        destination_rate: std::num::NonZeroU32,
+    ) -> Self {
+        Self {
+            aggregate_rate,
+            destination_rate: Some(destination_rate),
+            schedule: Default::default(),
+        }
+    }
+
+    fn transfer_duration(payload_len: usize, rate: std::num::NonZeroU32) -> std::time::Duration {
+        let rate = u128::from(rate.get()) * (1 << 20);
         let nanos = (payload_len as u128 * 1_000_000_000).div_ceil(rate);
-        let cost = std::time::Duration::new(
+        std::time::Duration::new(
             (nanos / 1_000_000_000) as u64,
             (nanos % 1_000_000_000) as u32,
-        );
-        let mut next = self.next.lock().unwrap();
-        let start = now.max(*next);
-        *next = start + cost;
+        )
+    }
+
+    fn reserve_aggregate(
+        &self,
+        now: std::time::Instant,
+        payload_len: usize,
+        rate: std::num::NonZeroU32,
+    ) -> std::time::Instant {
+        let mut schedule = self.schedule.lock().unwrap();
+        let start = now.max(schedule.aggregate.unwrap_or(now));
+        schedule.aggregate = Some(start + Self::transfer_duration(payload_len, rate));
         start
     }
 
-    fn wait(&self, payload_len: usize) {
-        let start = self.reserve(std::time::Instant::now(), payload_len);
-        std::thread::sleep(start.saturating_duration_since(std::time::Instant::now()));
+    fn try_reserve(
+        &self,
+        destination: &str,
+        now: std::time::Instant,
+        payload_len: usize,
+    ) -> Result<(), std::time::Instant> {
+        let mut schedule = self.schedule.lock().unwrap();
+        let destination_ready = schedule.destinations.get(destination).copied().unwrap_or(now);
+        let ready = destination_ready.max(schedule.aggregate.unwrap_or(now));
+        if ready > now {
+            return Err(ready);
+        }
+        if let Some(rate) = self.destination_rate {
+            if let Some(next) = schedule.destinations.get_mut(destination) {
+                *next = now + Self::transfer_duration(payload_len, rate);
+            } else {
+                // Drop settled reservations for endpoints removed from the roster.
+                schedule.destinations.retain(|_, next| *next > now);
+                schedule.destinations.insert(destination.into(), now + Self::transfer_duration(payload_len, rate));
+            }
+        }
+        if let Some(rate) = self.aggregate_rate {
+            schedule.aggregate = Some(now + Self::transfer_duration(payload_len, rate));
+        }
+        Ok(())
+    }
+
+    fn wait(&self, destination: &str, payload_len: usize) {
+        if self.destination_rate.is_none() {
+            let now = std::time::Instant::now();
+            let rate = self.aggregate_rate.expect("aggregate repair limit");
+            let start = self.reserve_aggregate(now, payload_len, rate);
+            std::thread::sleep(start.saturating_duration_since(std::time::Instant::now()));
+            return;
+        }
+        // A destination still waiting for its own limit does not reserve future
+        // aggregate bandwidth that another ready destination could use now.
+        while let Err(ready) = self.try_reserve(destination, std::time::Instant::now(), payload_len) {
+            std::thread::sleep(ready.saturating_duration_since(std::time::Instant::now()));
+        }
     }
 }
 
@@ -363,13 +428,42 @@ impl RepairTransferLimit {
 fn repair_transfer_limit_serializes_payload_reservations() {
     use std::time::{Duration, Instant};
 
-    let limit = RepairTransferLimit::new(std::num::NonZeroU32::new(2).unwrap());
+    let rate = std::num::NonZeroU32::new(2).unwrap();
+    let limit = RepairTransferLimit::new(rate);
     let now = Instant::now();
-    assert_eq!(limit.reserve(now, 1 << 20), now);
-    assert_eq!(limit.reserve(now, 1 << 19), now + Duration::from_millis(500));
-    assert_eq!(limit.reserve(now, 1), now + Duration::from_millis(750));
+    assert_eq!(limit.reserve_aggregate(now, 1 << 20, rate), now);
+    assert_eq!(limit.reserve_aggregate(now, 1 << 19, rate), now + Duration::from_millis(500));
+    assert_eq!(limit.reserve_aggregate(now, 1, rate), now + Duration::from_millis(750));
     let after_idle = now + Duration::from_secs(3);
-    assert_eq!(limit.reserve(after_idle, 1), after_idle);
+    assert_eq!(limit.reserve_aggregate(after_idle, 1, rate), after_idle);
+}
+
+#[cfg(test)]
+#[test]
+fn repair_transfer_limit_tracks_each_destination_and_the_aggregate() {
+    use std::num::NonZeroU32;
+    use std::time::{Duration, Instant};
+
+    let destination = NonZeroU32::new(1).unwrap();
+    let now = Instant::now();
+    let limit = RepairTransferLimit::with_destination_limit(None, destination);
+    assert_eq!(limit.try_reserve("a", now, 1 << 20), Ok(()));
+    assert_eq!(limit.try_reserve("b", now, 1 << 20), Ok(()));
+    assert_eq!(limit.try_reserve("a", now, 1 << 20), Err(now + Duration::from_secs(1)));
+
+    let aggregate = NonZeroU32::new(2).unwrap();
+    let limit = RepairTransferLimit::with_destination_limit(Some(aggregate), destination);
+    let first_aggregate_slot = now + Duration::from_millis(500);
+    let next_destination_slot = now + Duration::from_secs(1);
+    assert_eq!(limit.try_reserve("a", now, 1 << 20), Ok(()));
+    assert_eq!(limit.try_reserve("a", first_aggregate_slot, 1 << 20), Err(next_destination_slot));
+    assert_eq!(limit.try_reserve("b", first_aggregate_slot, 1 << 19), Ok(()));
+    assert_eq!(limit.try_reserve("c", first_aggregate_slot, 1 << 20), Err(now + Duration::from_millis(750)));
+    assert_eq!(limit.try_reserve("a", next_destination_slot, 1 << 20), Ok(()));
+
+    let after_idle = now + Duration::from_secs(4);
+    assert_eq!(limit.try_reserve("d", after_idle, 1), Ok(()));
+    assert_eq!(limit.schedule.lock().unwrap().destinations.len(), 1);
 }
 
 /// Result for one configured member, in endpoint order.
@@ -2205,7 +2299,7 @@ impl RemoteReplicaSet {
             }
             // Reserve before staging so throttling cannot expire an open install.
             if let Some(limit) = &self.repair_transfer_limit {
-                limit.wait(state.data.len());
+                limit.wait(self.replicas[index].endpoint(), state.data.len());
             }
             // Check authority immediately before staging and again before commit.
             if self.head_chunk_with_quorum(page_id, quorum).ok().as_ref() != Some(&source) {

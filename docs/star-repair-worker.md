@@ -29,6 +29,7 @@ cargo run --release --features metadata-consensus --bin star_repaird
 | `MATRIXOBJECT_REPAIR_ACTIVE_GROUPS` | 32 | 1–128 connected groups per worker thread |
 | `MATRIXOBJECT_REPAIR_BATCH_PAGES` | 16 | 1–64 pages |
 | `MATRIXOBJECT_REPAIR_TRANSFER_MIB_PER_SEC` | 0 | 0 disables pacing. An enabled limit of 1–65,536 MiB/s is shared across workers in this daemon for destination installs. A whole page may be sent as a burst. |
+| `MATRIXOBJECT_REPAIR_DESTINATION_MIB_PER_SEC` | 0 | An enabled limit of 1–65,536 MiB/s paces each destination endpoint across workers. It can be combined with the daemon-wide limit. A whole page may be sent as a burst. |
 | `MATRIXOBJECT_REPAIR_INTERVAL_MS` | 500 | 100–60,000 ms between batches and retries |
 | `MATRIXOBJECT_REPAIR_SWEEP_INTERVAL_MS` | 300,000 | 1,000–86,400,000 ms after a completed sweep |
 | `MATRIXOBJECT_REPAIR_SCRUB_INTERVAL_SECS` | 86,400 | 3,600–604,800 seconds between completed payload scrubs |
