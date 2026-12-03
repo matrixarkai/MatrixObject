@@ -899,6 +899,15 @@ fn final_native_name_unlink_retires_sealed_storage_after_the_pin_closes() {
     catalog.apply(&ChunkOutcome::decide(None, manifest.clone()).unwrap()).unwrap();
     let mut state = NativeObjectState::default();
     let binding = state.register_object_name(id.clone(), &catalog, 13).unwrap();
+    let mut held = manifest.clone();
+    held.legal_hold = true;
+    let mut held_catalog = ChunkCatalog::default();
+    held_catalog.apply(&ChunkOutcome::decide(None, held).unwrap()).unwrap();
+    let before_unlink = state.to_bytes().unwrap();
+    assert!(matches!(state.unlink_object_name(&id, binding, 14, 1000, &held_catalog),
+        Err(crate::ObjectError::PreconditionFailed(_))));
+    assert_eq!(state.to_bytes().unwrap(), before_unlink);
+    assert_eq!(state.resolve_object_name(id.clone()).unwrap(), id);
     state.open_pin(NativeReadPin {
         pin_id: 14,
         bucket: manifest.bucket.clone(),
