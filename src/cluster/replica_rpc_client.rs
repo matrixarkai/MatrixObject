@@ -1753,6 +1753,27 @@ impl RemoteReplicaClient {
         self.log_call(super::log_op::LogOpRequest::tail(volume, chunk, generation))
     }
 
+    /// Verify a previously applied retirement through the authenticated replica API.
+    pub fn log_retirement_status(
+        &mut self,
+        volume: u64,
+        chunk: u64,
+        generation: u32,
+        epoch: u64,
+        incarnation: [u8; 16],
+        initialization: [u8; 16],
+    ) -> Result<(), super::chunk_log::LogCallError> {
+        let reply = self.log_call(super::log_op::LogOpRequest::retirement_status(
+            volume, chunk, generation, epoch, incarnation, initialization,
+        ))?;
+        if !reply.retirement_confirmed || reply.storage_incarnation() != Some(incarnation) {
+            return Err(super::chunk_log::LogCallError::Refused(ObjectError::Corruption(
+                "replica did not confirm the exact durable retirement".into(),
+            )));
+        }
+        Ok(())
+    }
+
     /// Observe one durable record. A missing record does not fence a concurrent append.
     pub fn log_identity(&mut self, volume: u64, chunk: u64, generation: u32, offset: u64)
         -> Result<super::log_op::LogOpReply, super::chunk_log::LogCallError> {

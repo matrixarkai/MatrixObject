@@ -391,6 +391,7 @@ fn create_sealed_retries_pending_ownership_but_refuses_lost_ready_files() {
         let root = probe_storage(&mut s);
         s.apply(&initialize(root)).unwrap();
         assert!(path.exists());
+        assert!(s.verify_native_retirement(root, &owner()).is_err());
 
         let mut competing = store(&d.0);
         assert!(competing.retire_confirmed_native_member(root, &owner()).is_err());
@@ -407,6 +408,25 @@ fn create_sealed_retries_pending_ownership_but_refuses_lost_ready_files() {
 
         let mut s = store(&d.0);
         assert!(s.apply(&initialize(root)).is_err());
+        assert!(s.verify_native_retirement(root, &stale).is_err());
+        let mut other_storage = root;
+        other_storage[0] ^= 1;
+        assert!(s.verify_native_retirement(other_storage, &owner()).is_err());
+        s.verify_native_retirement(root, &owner()).unwrap();
+        let status = LogOpRequest::retirement_status(3, 11, 1, 9, root, [7; 16]);
+        let status = LogOpRequest::from_payload_owned(status.encode_to_vec()).unwrap();
+        let reply = s.apply(&status).unwrap();
+        assert!(reply.retirement_confirmed);
+        assert_eq!(reply.storage_incarnation(), Some(root));
+        assert_eq!(
+            super::super::log_op::LogOpReply::from_payload_owned(reply.encode_to_vec()).unwrap(),
+            reply,
+        );
+
+        // A fence alone cannot acknowledge removal of a file still present.
+        std::fs::write(&path, b"retained").unwrap();
+        assert!(s.verify_native_retirement(root, &owner()).is_err());
+        assert!(s.apply(&status).is_err());
         s.retire_confirmed_native_member(root, &owner()).unwrap();
         assert!(!path.exists());
     }

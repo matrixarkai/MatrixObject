@@ -766,6 +766,16 @@ fn frame_response(
                 encode_failure(StatusCode::for_error(&err), &err.to_string())
             }
             Ok(request) => {
+                if options.tls.is_none()
+                    && matches!(&request, ReplicaRequest::LogOp(op)
+                        if op.op == super::log_op::OP_RETIREMENT_STATUS)
+                {
+                    counters.failures.fetch_add(1, Ordering::Relaxed);
+                    return super::connections::Response::Immediate(encode_failure(
+                        StatusCode::PreconditionFailed,
+                        "retirement status requires authenticated replica transport",
+                    ));
+                }
                 if options.journal_deferred_completion {
                     if let Some(committer) =
                         group_commit.filter(|_| star_group_commit::eligible(&request))

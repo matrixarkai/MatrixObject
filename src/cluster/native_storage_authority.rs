@@ -572,6 +572,22 @@ impl NativeStorageAuthority {
         owner.state = RETIRED;
         self.commit(key, owner)
     }
+
+    #[cfg(feature = "metadata-consensus")]
+    pub(super) fn verify_retired(
+        &self,
+        incarnation: [u8; 16],
+        expected: &StorageOwner,
+    ) -> io::Result<()> {
+        self.verify_incarnation(incarnation)?;
+        let owner = OwnerState::from_wire(expected)?;
+        if !self.owners.get(&(expected.volume, expected.chunk)).is_some_and(|current| {
+            current.state == RETIRED && current.same_identity(&owner)
+        }) {
+            return Err(invalid("exact native retirement fence is missing"));
+        }
+        Ok(())
+    }
 }
 #[cfg(test)]
 #[path = "native_storage_authority_tests.rs"]
