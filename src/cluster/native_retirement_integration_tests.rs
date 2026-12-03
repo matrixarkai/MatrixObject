@@ -13,6 +13,8 @@ mod retirement_tls;
 
 #[test]
 fn authenticated_retirement_verifies_each_member_before_completion() {
+    const CAPACITY: u64 = 1 << 30;
+    const MAX_PAGES: usize = 1024;
     use crate::cluster::log_chunk_store::LogChunkStore;
     use crate::cluster::log_op::LogOpRequest;
     use crate::cluster::native_object_commands::{
@@ -129,6 +131,8 @@ fn authenticated_retirement_verifies_each_member_before_completion() {
             address,
             ReplicaNodeOptions {
                 tls: Some(tls.clone()),
+                capacity_bytes: CAPACITY,
+                max_pages: MAX_PAGES,
                 ..Default::default()
             },
             &directory.join("replica.journal"),
@@ -163,8 +167,8 @@ fn authenticated_retirement_verifies_each_member_before_completion() {
                     group_id: 11,
                     node_id: 1,
                     voters: vec![1, 2, 3],
-                    capacity_bytes: 1 << 30,
-                    max_pages: 1024,
+                        capacity_bytes: CAPACITY,
+                        max_pages: MAX_PAGES as u64,
                     peer_endpoints: Vec::new(),
                     bootstrap_id: 0,
                     bootstrap_voters: Vec::new(),
