@@ -1509,15 +1509,19 @@ fn prepare_batch(
     let mut objects = BTreeSet::new();
     let mut lease_keys: BTreeSet<(String, String)> = BTreeSet::new();
     let mut chunk_keys = BTreeSet::new();
+    let mut unlinks_native_name = false;
     for request in queued.iter() {
         match &request.request {
             MetaRequest::NativeObject(command) => {
-                if let Some(crate::native_object_outcome::native_operation::Operation::Publish(command)) =
-                    &command.operation
-                {
-                    if let Some(manifest) = &command.manifest {
-                        chunk_keys.insert(manifest.object_id());
+                use crate::native_object_outcome::native_operation::Operation;
+                match &command.operation {
+                    Some(Operation::Publish(publish)) => {
+                        if let Some(manifest) = &publish.manifest {
+                            chunk_keys.insert(manifest.object_id());
+                        }
                     }
+                    Some(Operation::Name(name)) if name.action == 3 => unlinks_native_name = true,
+                    _ => {}
                 }
             }
             MetaRequest::LogChunk(command) if !command.is_read() => {
@@ -1589,10 +1593,16 @@ fn prepare_batch(
     ));
     let mut draft = PlacementDraft::with_records(service, nodes, objects.into_iter().collect());
     draft.native = native;
-    draft.chunks = chunk_keys.into_iter().map(|id| {
-        let entry = draft.service.chunk_catalog.entry(&id);
-        (id, entry)
-    }).collect();
+    if unlinks_native_name {
+        // A preceding command in the same batch may create the alias that unlink resolves.
+        // Preserve the shared catalog root, including its cursor revision, before staging.
+        draft.native_name_catalog = Some(draft.service.chunk_catalog.clone());
+    } else {
+        draft.chunks = chunk_keys.into_iter().map(|id| {
+            let entry = draft.service.chunk_catalog.entry(&id);
+            (id, entry)
+        }).collect();
+    }
     draft.leases = lease_keys
         .into_iter()
         .map(|(bucket, key)| {
@@ -1936,6 +1946,7 @@ fn log_chunk_records(
 /// Never use this for membership, health reports, or other metadata operations.
 struct PlacementDraft<'a> {
     native: Option<(crate::native_object_state::NativeObjectState, crate::log_chunk_outcome::WriterLeaseTable)>,
+    native_name_catalog: Option<crate::chunk_catalog::ChunkCatalog>,
     chunks: Vec<(crate::ObjectId, Option<std::sync::Arc<crate::chunk_manifest::ChunkManifest>>)>,
     chunk_revision: u64,
     service: &'a mut MatrixMetaService,
@@ -1990,6 +2001,7 @@ impl<'a> PlacementDraft<'a> {
         let chunk_revision = service.chunk_catalog.revision();
         Self {
             native: None,
+            native_name_catalog: None,
             chunks: Vec::new(),
             chunk_revision,
             service,
@@ -2044,6 +2056,9 @@ impl Drop for PlacementDraft<'_> {
         }
         for (id, entry) in self.chunks.drain(..) {
             self.service.chunk_catalog.restore_entry(&id, entry, self.chunk_revision);
+        }
+        if let Some(catalog) = self.native_name_catalog.take() {
+            self.service.chunk_catalog = catalog;
         }
         if let Some((state, leases)) = self.native.take() {
             self.service.native_objects = state;
