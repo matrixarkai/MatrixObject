@@ -184,19 +184,18 @@ fn authenticated_retirement_verifies_each_member_before_completion() {
     let peer = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let peer_address = peer.local_addr().unwrap();
     drop(peer);
-    metadata
-        .enable_raft(MetaRaftOptions {
-            node_id: 1,
-            group_id: 71,
-            peers: [(1, peer_address)].into(),
-            directory: raft_directory,
-            request_timeout: Duration::from_secs(3),
-            checkpoint_after_bytes: 0,
-            bootstrap_voters: None,
-            peer_tls: None,
-            wal_zero_fill_bytes: None,
-        })
-        .unwrap();
+    let raft_options = MetaRaftOptions {
+        node_id: 1,
+        group_id: 71,
+        peers: [(1, peer_address)].into(),
+        directory: raft_directory,
+        request_timeout: Duration::from_secs(3),
+        checkpoint_after_bytes: 0,
+        bootstrap_voters: None,
+        peer_tls: None,
+        wal_zero_fill_bytes: None,
+    };
+    metadata.enable_raft(raft_options.clone()).unwrap();
     let endpoint = metadata.local_addr().unwrap();
     let stop = metadata.shutdown_handle();
     let worker = std::thread::spawn(move || metadata.serve().unwrap());
@@ -289,8 +288,39 @@ fn authenticated_retirement_verifies_each_member_before_completion() {
     last.retire_native_allocation(2, &checks[2]).unwrap();
     last.retire_native_allocation(2, &checks[2]).unwrap();
     drop(last);
+
+    // All members have fenced the allocation. Restart the metadata server
+    // before committing completion, then rediscover and verify the same work.
+    drop(client);
+    stop.stop();
+    worker.join().unwrap();
+    let mut metadata = MetaNodeServer::bind(
+        "127.0.0.1:0",
+        MetaNodeOptions {
+            tls: Some(tls.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    metadata.enable_raft(raft_options).unwrap();
+    let endpoint = metadata.local_addr().unwrap();
+    let stop = metadata.shutdown_handle();
+    let worker = std::thread::spawn(move || metadata.serve().unwrap());
+    let mut client = RemoteMetaClient::connect(&endpoint.to_string(), &options).unwrap();
+    assert_eq!(client.metadata_group_identity().unwrap(), identity);
+    let until = Instant::now() + Duration::from_secs(5);
+    let recovered = loop {
+        match client.next_native_retirement(NativeRetirementCursor::default()) {
+            Ok(entry) => break entry.expect("retired allocation is missing after restart"),
+            Err(error) => {
+                assert!(Instant::now() < until, "metadata restart failed: {error}");
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    };
+    assert_eq!(recovered, discovered);
     client
-        .verify_native_retirement_members(&discovered, &replica_options)
+        .verify_native_retirement_members(&recovered, &replica_options)
         .unwrap();
     assert!(paths.iter().all(|path| !path.exists()));
     assert!(client.native_object(verify()).unwrap().retirement_entry.is_some());
