@@ -23,6 +23,8 @@ pub const OP_INITIALIZE: u32 = 7;
 pub const OP_FENCE: u32 = 8;
 /// Physical storage incarnation probe for native creation and membership qualification.
 pub const OP_STORAGE: u32 = 9;
+/// Verify an exact durable retirement fence and physical removal.
+pub const OP_RETIREMENT_STATUS: u32 = 10;
 /// Seal: also record the SHA-256 of the sealed bytes.
 pub const FLAG_SEAL_SHA256: u32 = 1;
 pub(crate) const FLAG_APPEND_SEAL: u32 = 2;
@@ -143,11 +145,32 @@ pub struct LogOpReply {
     pub storage_hi: u64,
     #[prost(fixed64, tag = "27")]
     pub storage_lo: u64,
+    #[prost(bool, tag = "28")]
+    pub retirement_confirmed: bool,
 }
 
 impl LogOpRequest {
     pub fn storage_probe() -> Self {
         Self { version: 5, op: OP_STORAGE, ..Default::default() }
+    }
+
+    pub fn retirement_status(
+        volume: u64,
+        chunk: u64,
+        generation: u32,
+        epoch: u64,
+        incarnation: [u8; 16],
+        initialization: [u8; 16],
+    ) -> Self {
+        Self {
+            op: OP_RETIREMENT_STATUS,
+            volume,
+            chunk,
+            generation,
+            epoch,
+            ..Default::default()
+        }
+        .for_storage(incarnation, initialization)
     }
     /// Probe support for the combined final append and seal without mutating a chunk.
     pub fn append_seal_storage_probe() -> Self {
@@ -203,6 +226,23 @@ impl LogOpRequest {
             return Err(ObjectError::InvalidArgument("physical identity requires protocol 5".into()));
         }
         ChunkId::new(self.volume, self.chunk)?;
+        if self.op == OP_RETIREMENT_STATUS {
+            if self.version != 5
+                || self.generation == 0
+                || self.epoch == 0
+                || (self.initialization_hi == 0 && self.initialization_lo == 0)
+                || self.offset != 0
+                || self.length != 0
+                || self.flags != 0
+                || !self.data.is_empty()
+                || self.published_length != 0
+                || self.attempt_hi != 0
+                || self.attempt_lo != 0
+            {
+                return Err(ObjectError::InvalidArgument("invalid retirement status query".into()));
+            }
+            return Ok(());
+        }
         let old_fields = self.published_length == 0
             && self.initialization_hi == 0
             && self.initialization_lo == 0;
@@ -538,7 +578,7 @@ impl LogOpRequest {
         }
     }
     pub fn initialization_tag(&self) -> Option<[u8; 16]> {
-        (self.version >= 4 && (self.is_mutation() || matches!(self.op, OP_READ | OP_IDENTITY) || (self.version == 5 && self.op == OP_TAIL)))
+        (self.version >= 4 && (self.is_mutation() || matches!(self.op, OP_READ | OP_IDENTITY) || (self.version == 5 && matches!(self.op, OP_TAIL | OP_RETIREMENT_STATUS))))
             .then(|| {
                 if self.op == OP_INITIALIZE {
                     tag_bytes(self.attempt_hi, self.attempt_lo)
@@ -621,6 +661,9 @@ impl LogOpReply {
 
     fn protocol_shape_valid(&self) -> bool {
         if (self.publication_protocol==5) != (self.storage_hi!=0 || self.storage_lo!=0) { return false; }
+        if self.retirement_confirmed && (self.publication_protocol != 5 || self.chunk_present) {
+            return false;
+        }
         match self.publication_protocol {
             0 => {
                 self.initialization_hi == 0

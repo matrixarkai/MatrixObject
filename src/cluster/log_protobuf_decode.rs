@@ -61,9 +61,10 @@ const REPLY_FIELDS: &[Field] = &[
     Field::U64,
     Field::Fixed64,
     Field::Fixed64,
+    Field::Bool,
 ];
 struct Fields {
-    scalars: [u64; 28],
+    scalars: [u64; 29],
     bytes: [(usize, usize); 28],
 }
 fn varint(bytes: &[u8], position: &mut usize) -> Option<u64> {
@@ -83,7 +84,7 @@ fn varint(bytes: &[u8], position: &mut usize) -> Option<u64> {
 }
 fn parse(bytes: &[u8], schema: &[Field]) -> Option<Fields> {
     let mut fields = Fields {
-        scalars: [0; 28],
+        scalars: [0; 29],
         bytes: [(0, 0); 28],
     };
     let mut position = 0;
@@ -133,7 +134,7 @@ fn field_bytes<'a>(bytes: &'a [u8], range: (usize, usize)) -> &'a [u8] {
     &bytes[range.0..range.1]
 }
 
-fn request_value(scalars: [u64; 28], data: Vec<u8>) -> LogOpRequest {
+fn request_value(scalars: [u64; 29], data: Vec<u8>) -> LogOpRequest {
     LogOpRequest {
         version: scalars[1] as u32,
         op: scalars[2] as u32,
@@ -155,7 +156,7 @@ fn request_value(scalars: [u64; 28], data: Vec<u8>) -> LogOpRequest {
     }
 }
 
-fn reply_value(scalars: [u64; 28], sha256: Vec<u8>, data: Vec<u8>) -> LogOpReply {
+fn reply_value(scalars: [u64; 29], sha256: Vec<u8>, data: Vec<u8>) -> LogOpReply {
     LogOpReply {
         length: scalars[1],
         durable_length: scalars[2],
@@ -184,6 +185,7 @@ fn reply_value(scalars: [u64; 28], sha256: Vec<u8>, data: Vec<u8>) -> LogOpReply
         publication_payload_limit: scalars[25],
         storage_hi: scalars[26],
         storage_lo: scalars[27],
+        retirement_confirmed: scalars[28] == 1,
     }
 }
 
