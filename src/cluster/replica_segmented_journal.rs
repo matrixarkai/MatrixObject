@@ -1059,22 +1059,24 @@ impl ReplicaJournalBackend for SegmentedReplicaJournal {
     ) -> io::Result<bool> {
         // Bound outcome construction even for payloads with many short patches.
         const MAX_INSTALL_PAYLOAD: usize = 64 * 1024;
-        if state.data.len() > MAX_INSTALL_PAYLOAD {
-            return Ok(false);
-        }
-        let before = if let Some(existing) = existing {
-            if existing.page_physical_len(page) > MAX_INSTALL_PAYLOAD as u64 {
-                return Ok(false);
+        let outcome = match existing {
+            Some(existing)
+                if state.data.len() <= MAX_INSTALL_PAYLOAD
+                    && existing.page_physical_len(page) <= MAX_INSTALL_PAYLOAD as u64 =>
+            {
+                // An unreadable or divergent local payload may not become a delta base.
+                let Ok(before) = existing.read_chunk_state(page) else {
+                    return Ok(false);
+                };
+                PageOutcome::between(page, Some(&before), state)
             }
-            let Ok(before) = existing.read_chunk_state(page) else {
-                return Ok(false);
-            };
-            Some(before)
-        } else {
-            None
+            None if state.data.len() <= MAX_INSTALL_PAYLOAD => PageOutcome::between(page, None, state),
+            None if state.data.len() <= MAX_EXTENT_BYTES => {
+                PageOutcome::for_missing_page_install(page, state)
+            }
+            _ => return Ok(false),
         };
-        // An unreadable or divergent local payload must not become a delta base.
-        let Ok(outcome) = PageOutcome::between(page, before.as_ref(), state) else {
+        let Ok(outcome) = outcome else {
             return Ok(false);
         };
         service.mark_metadata_mutation();
