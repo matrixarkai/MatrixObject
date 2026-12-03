@@ -267,24 +267,27 @@ fn allocation_offsets_epoch_and_initializations_are_checked_before_state_changes
 fn expiration_releases_the_mutation_slot_but_preserves_durable_cleanup_ownership() {
     let c = ChunkCatalog::default();
     let mut state = NativeObjectState::default();
-    let s = start(10, None, 4);
+    let s = start(10, None, 8);
     state.begin(s.clone(), &c, 1000).unwrap();
     state
         .extend(10, 10, "writer", 1001, chunk(&s, 11, 0, 4, 0))
         .unwrap();
+    state
+        .extend(10, 11, "writer", 1002, chunk(&s, 13, 4, 4, 1))
+        .unwrap();
     let before = state.to_bytes().unwrap();
-    assert!(state.abort(10, 11, "writer", 10000, 12).is_err());
-    assert!(state.expire_stage(10, 11, 10000, 9999, 12).is_err());
+    assert!(state.abort(10, 13, "writer", 10000, 14).is_err());
+    assert!(state.expire_stage(10, 13, 10000, 9999, 14).is_err());
     assert_same(&state, &before);
-    state.expire_stage(10, 11, 10000, 10000, 12).unwrap();
+    state.expire_stage(10, 13, 10000, 10000, 14).unwrap();
     assert_eq!(state.stage_count(), 0);
     assert_eq!(state.retired_stage_count(), 1);
     let recovered = NativeObjectState::from_bytes(&state.to_bytes().unwrap()).unwrap();
-    assert_eq!(
-        recovered.retired_chunks().next().unwrap().1.allocation_id,
-        11
-    );
-    state.begin(start(13, None, 4), &c, 10000 - 1).unwrap();
+    assert_eq!(recovered.retired_allocation(10, 14, 11).unwrap().allocation_id, 11);
+    assert_eq!(recovered.retired_allocation(10, 14, 13).unwrap().allocation_id, 13);
+    assert!(recovered.retired_allocation(10, 14, 12).is_none());
+    assert!(recovered.retired_allocation(10, 15, 13).is_none());
+    state.begin(start(15, None, 4), &c, 10000 - 1).unwrap();
     assert_eq!(state.stage_count(), 1);
     assert_eq!(state.retired_stage_count(), 1);
 }
