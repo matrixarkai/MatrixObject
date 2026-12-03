@@ -480,6 +480,69 @@ struct RetiredStageImage {
     position: u64,
 }
 type VersionKey = (ObjectId, u64);
+
+#[cfg(all(test, target_os = "linux", feature = "metadata-consensus"))]
+#[test]
+#[ignore = "read pin deadline discovery benchmark"]
+fn measure_native_pin_deadline_discovery() {
+    use crate::cluster::meta_server::native_object_path_tests::allocation_measurement;
+    use crate::native_object_state_tests::{chunk, hash, publication, start};
+    use std::{hint::black_box, time::Instant};
+
+    const REPEATS: usize = 1024;
+    let stage = start(10, None, 4);
+    let manifest = publication(&stage, &[chunk(&stage, 11, 0, 4, 0)]);
+    let digest = hash(&manifest);
+    let mut catalog = ChunkCatalog::default();
+    let outcome = crate::chunk_catalog::ChunkOutcome::decide(None, manifest.clone()).unwrap();
+    catalog.apply(&outcome).unwrap();
+    for count in [128, MAX_NATIVE_READ_PINS] {
+        let mut state = NativeObjectState::default();
+        for index in 0..count {
+            state
+                .open_pin(
+                    NativeReadPin {
+                        pin_id: index as u64 + 20,
+                        bucket: manifest.bucket.clone(),
+                        key: manifest.key.clone(),
+                        generation: manifest.generation,
+                        manifest_digest: digest.clone(),
+                        expires_at_ms: if index >= count - 4 { 3000 } else { 10000 },
+                    },
+                    &catalog,
+                    1000,
+                )
+                .unwrap();
+        }
+        for (now, expected) in [(2000, 0), (3000, 4)] {
+            for indexed in [false, true] {
+                allocation_measurement::start();
+                let started = Instant::now();
+                for _ in 0..REPEATS {
+                    let state = black_box(&state);
+                    let due = if indexed {
+                        state.expired_pins(now).take(4).count()
+                    } else {
+                        state
+                            .pins
+                            .values()
+                            .filter(|pin| pin.expires_at_ms <= now)
+                            .take(4)
+                            .count()
+                    };
+                    assert_eq!(black_box(due), expected);
+                }
+                let elapsed = started.elapsed();
+                let (allocations, _) = allocation_measurement::finish();
+                eprintln!(
+                    "NATIVE_PIN_DEADLINE_DISCOVERY pins={count} due={expected} indexed={indexed} repeats={REPEATS} elapsed_ns={} allocations={allocations}",
+                    elapsed.as_nanos()
+                );
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NativeObjectState {
     stages: OrdMap<u64, Arc<Stage>>,
@@ -542,7 +605,10 @@ impl NativeObjectState {
 
     pub(crate) fn expired_pins(&self, now: u64) -> impl Iterator<Item = (u64, u64)> + '_ {
         self.pin_deadlines
-            .range(..=(now, u64::MAX))
+            .get_min()
+            .filter(|&&(expiry, _)| expiry <= now)
+            .into_iter()
+            .flat_map(move |_| self.pin_deadlines.range(..=(now, u64::MAX)))
             .map(|&(expiry, id)| (id, expiry))
     }
 
