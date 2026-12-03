@@ -52,7 +52,7 @@ fn measure_native_publication_during_repair() {
     let sizes = [128, large_corpus];
     let clusters = [Cluster::new(), Cluster::new()];
     let seed = vec![19; 32 * 1024];
-    let mut cohorts = std::array::from_fn::<_, 2, _>(|cohort| {
+    let fixtures = std::array::from_fn::<_, 2, _>(|cohort| {
         let corpus = sizes[cohort];
         let cluster = &clusters[cohort];
         let mut client = cluster.client();
@@ -73,8 +73,11 @@ fn measure_native_publication_during_repair() {
                 }
             }
         }
-        let repair = RemoteReplicaSet::connect(&endpoints, 2, 2, &options).unwrap();
-        (client, repair)
+        (client, endpoints)
+    });
+    // The large catalog prefill can outlast the idle timeout on a small cohort's repair sockets.
+    let mut cohorts = fixtures.map(|(client, endpoints)| {
+        (client, RemoteReplicaSet::connect(&endpoints, 2, 2, &options).unwrap())
     });
     let limits = sizes.map(|_| {
         transfer_rate.map(|rate| std::sync::Arc::new(RepairTransferLimit::new(rate)))
