@@ -391,6 +391,47 @@ fn small_missing_page_repair_replays_before_the_next_checkpoint() {
 }
 
 #[test]
+fn large_missing_page_repair_replays_without_a_catalog_checkpoint() {
+    use crate::cluster::state_install::StateInstall;
+
+    let dir = Directory::new();
+    let path = dir.journal();
+    let payload: Vec<_> = (0..256 * 1024).map(|offset| if offset % 2 == 0 { 0 } else { 19 }).collect();
+    let mut source = MatrixReplicaService::new();
+    source.set_keep_ec_sidecar(false);
+    source.write_chunk(page(0), 0, &payload).unwrap();
+    let head = source.head_chunk(&page(0)).unwrap();
+    {
+        let replica = server(&path, 512, 2, 1 << 20, 32);
+        let node = &replica.replica;
+        let epoch = || {
+            let node = node.lock().unwrap();
+            node.journal.as_ref().unwrap().status().unwrap().published_epoch
+        };
+        let before = epoch();
+        let token = "large-page-repair".to_string();
+        let apply_install = |request| {
+            apply(node, ReplicaRequest::StateInstall(request), MAX_PAYLOAD_BYTES).unwrap();
+        };
+        apply_install(StateInstall::begin(token.clone(), &page(0), None, &head, payload.len() as u64));
+        for (part, fragment) in payload.chunks(32 * 1024).enumerate() {
+            let mut append = StateInstall::command(2, token.clone());
+            append.offset = (part * 32 * 1024) as u64;
+            append.data = fragment.to_vec();
+            apply_install(append);
+        }
+        apply_install(StateInstall::command(3, token));
+        assert_eq!(epoch(), before);
+    }
+    let replica = server(&path, 512, 2, 1 << 20, 32);
+    for (part, expected) in payload.chunks(32 * 1024).enumerate() {
+        let actual = read(&replica.replica, 0, (part * 32 * 1024) as u64, expected.len() as u64);
+        assert_eq!(actual.data.as_slice(), expected);
+        assert_eq!(actual.write_sequence, head.write_sequence);
+    }
+}
+
+#[test]
 fn small_resident_page_repair_replays_the_delta_before_checkpoint() {
     use crate::cluster::state_install::StateInstall;
 

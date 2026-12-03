@@ -78,6 +78,23 @@ impl PageOutcome {
         before: Option<&PageState>,
         after: &PageState,
     ) -> Result<Self, ObjectError> {
+        Self::from_states(page, before, after, false)
+    }
+
+    #[cfg(feature = "replica-server")]
+    pub(crate) fn for_missing_page_install(
+        page: &PageId,
+        after: &PageState,
+    ) -> Result<Self, ObjectError> {
+        Self::from_states(page, None, after, true)
+    }
+
+    fn from_states(
+        page: &PageId,
+        before: Option<&PageState>,
+        after: &PageState,
+        full_payload: bool,
+    ) -> Result<Self, ObjectError> {
         if after.data.len() > 256 * 1024 * 1024 {
             return Err(invalid("page outcome exceeds page size limit"));
         }
@@ -90,7 +107,14 @@ impl PageOutcome {
             .map(|(state, data_etag)| chunk_local_state_checksum_with_data_etag(state, data_etag))
             .unwrap_or_default();
         let old = before.map(|s| s.data.as_slice()).unwrap_or(&[]);
-        let patches = Self::byte_patches(old, &after.data, 0);
+        let patches = if full_payload {
+            (!after.data.is_empty())
+                .then(|| BytePatch { offset: 0, data: after.data.as_ref().clone() })
+                .into_iter()
+                .collect()
+        } else {
+            Self::byte_patches(old, &after.data, 0)
+        };
         let result = Self {
             version: 1,
             volume_id: page.chunk_id.volume_id(),
