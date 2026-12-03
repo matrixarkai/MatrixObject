@@ -338,6 +338,59 @@ fn resident_cache_cold_reads_and_raw_transfer_preserve_discard_and_head_checksum
     .is_err());
 }
 #[test]
+fn small_missing_page_repair_replays_before_the_next_checkpoint() {
+    use crate::cluster::state_install::StateInstall;
+
+    let dir = Directory::new();
+    let path = dir.journal();
+    let payload = vec![0x51; 8192];
+    let concurrent_payload = vec![0x67; 8192];
+    let mut source = MatrixReplicaService::new();
+    source.set_keep_ec_sidecar(false);
+    source.write_chunk(page(0), 0, &payload).unwrap();
+    source.write_chunk(page(1), 0, &payload).unwrap();
+    {
+        let replica = server(&path, 512, 2, 65536, 32);
+        let node = &replica.replica;
+        let epoch = || {
+            let node = node.lock().unwrap();
+            node.journal.as_ref().unwrap().status().unwrap().published_epoch
+        };
+        let stage = |index, token: &str| {
+            let page = page(index);
+            let head = source.head_chunk(&page).unwrap();
+            let begin = StateInstall::begin(token.into(), &page, None, &head, payload.len() as u64);
+            let mut append = StateInstall::command(2, token.into());
+            append.data = payload.clone();
+            for request in [begin, append] {
+                apply(node, ReplicaRequest::StateInstall(request), MAX_PAYLOAD_BYTES).unwrap();
+            }
+        };
+        let before = epoch();
+        stage(0, "small-page-repair");
+        let commit = StateInstall::command(3, "small-page-repair".into());
+        apply(node, ReplicaRequest::StateInstall(commit), MAX_PAYLOAD_BYTES).unwrap();
+        assert_eq!(epoch(), before);
+        assert_eq!(read(node, 0, 0, payload.len() as u64).data, payload);
+
+        stage(1, "changed-page-repair");
+        write(node, 1, 0, &concurrent_payload).unwrap();
+        let commit = StateInstall::command(3, "changed-page-repair".into());
+        assert!(matches!(
+            apply(node, ReplicaRequest::StateInstall(commit), MAX_PAYLOAD_BYTES),
+            Err(ObjectError::PreconditionFailed(_))
+        ));
+        assert_eq!(epoch(), before);
+    }
+    let replica = server(&path, 512, 2, 65536, 32);
+    assert_eq!(read(&replica.replica, 0, 0, payload.len() as u64).data, payload);
+    assert_eq!(
+        read(&replica.replica, 1, 0, concurrent_payload.len() as u64).data,
+        concurrent_payload
+    );
+}
+
+#[test]
 fn resident_cache_repair_replaces_corrupt_cold_data_and_keeps_siblings_after_restart() {
     use crate::cluster::state_install::StateInstall;
     use std::os::unix::fs::FileExt;

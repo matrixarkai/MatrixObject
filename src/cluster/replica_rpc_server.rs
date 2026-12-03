@@ -1798,10 +1798,15 @@ fn apply_state_install(
             }
             let mut candidate = node.service.clone();
             candidate.install_chunk_state(page.clone(), state.clone())?;
-            // A complete checkpoint can exceed the bounded normal outcome record.
-            // Publish the candidate in memory only after durable replacement succeeds.
             if let Some(journal) = node.journal.as_mut() {
-                if let Err(error) = journal.checkpoint_page_install(&candidate, &page, &state) {
+                let persisted = (|| {
+                    if !existed && journal.persist_new_page_install(&mut candidate, &page, &state)? {
+                        return Ok(());
+                    }
+                    journal.checkpoint_page_install(&candidate, &page, &state)
+                })();
+                // Publish the candidate in memory only after durable replacement succeeds.
+                if let Err(error) = persisted {
                     node.health.fail();
                     return Err(ObjectError::Corruption(format!(
                         "install persistence failed; restart required: {error}"
