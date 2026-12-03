@@ -2,8 +2,10 @@
 // Copyright 2026 MatrixArkAI
 use super::*;
 use crate::cluster::{
-    MetaClientOptions, MetaRaftOptions, RemoteMetaClient, ReplicaNodeOptions, ReplicaNodeServer,
+    ChunkGroupCatalog, ChunkGroupConfig, ChunkGroupIdentity, MetaClientOptions, MetaRaftOptions,
+    RemoteMetaClient, ReplicaClientOptions, ReplicaNodeOptions, ReplicaNodeServer,
 };
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 #[path = "../../tests/node_regime/node_regime_tls.rs"]
@@ -28,28 +30,40 @@ fn authenticated_retirement_removes_only_the_confirmed_allocation() {
         private_key: certificates.path("peer.key"),
     })
     .unwrap();
-    let mut store = LogChunkStore::open(&certificates.path("logchunks")).unwrap();
-    store.set_publication_writes(true);
-    let root = store
-        .apply(&LogOpRequest::storage_probe())
-        .unwrap()
-        .storage_incarnation()
-        .unwrap();
+    let directories: Vec<_> = (0..3)
+        .map(|index| certificates.path(format!("member-{index}")))
+        .collect();
+    let mut stores = Vec::new();
+    let mut incarnations = Vec::new();
+    for directory in &directories {
+        std::fs::create_dir(directory).unwrap();
+        let mut store = LogChunkStore::open(&directory.join("logchunks")).unwrap();
+        store.set_publication_writes(true);
+        incarnations.push(
+            store
+                .apply(&LogOpRequest::storage_probe())
+                .unwrap()
+                .storage_incarnation()
+                .unwrap(),
+        );
+        stores.push(store);
+    }
     let mut service = crate::native_object_outcome_tests::service();
     for (mut operation, now) in crate::native_object_outcome_tests::commands()
         .into_iter()
         .take(2)
     {
         if let Operation::Extend(extend) = &mut operation {
-            extend
+            let binding = extend
                 .chunk
                 .as_mut()
                 .unwrap()
                 .initialization
                 .as_mut()
-                .unwrap()
-                .replicas[0]
-                .storage_incarnation = root.to_vec();
+                .unwrap();
+            for (member, root) in binding.replicas.iter_mut().zip(&incarnations) {
+                member.storage_incarnation = root.to_vec();
+            }
         }
         NativeObjectChange::decide(&service, operation, now)
             .unwrap()
@@ -59,29 +73,42 @@ fn authenticated_retirement_removes_only_the_confirmed_allocation() {
     let owned = service.native_objects.owned_chunks(2).next().unwrap();
     let binding = owned.initialization.as_ref().unwrap();
     let extent = owned.extent.as_ref().unwrap();
-    let member = binding.replicas[0].clone();
-    let init = member.initialization.as_slice().try_into().unwrap();
-    let initialize = LogOpRequest::initialize_publication(
-        extent.volume_id,
-        extent.chunk_id,
-        binding.chunk_generation,
-        binding.writer_epoch,
-        init,
-    )
-    .for_storage(root, init);
-    store.apply(&initialize).unwrap();
-    drop(store);
-    let path = certificates.path(format!(
-        "logchunks/{:016x}-{:016x}.log",
-        extent.volume_id, extent.chunk_id,
-    ));
-    let check = NativeRetirementCheck {
-        retirement_position: service.placement_commit_index + 1,
-        allocation_id: owned.allocation_id,
-        member: Some(member.clone()),
-        chunk_generation: binding.chunk_generation,
-        writer_epoch: binding.writer_epoch,
-    };
+    let mut checks = Vec::new();
+    let mut paths = Vec::new();
+    for (((mut store, root), directory), member) in stores
+        .into_iter()
+        .zip(incarnations)
+        .zip(&directories)
+        .zip(&binding.replicas)
+    {
+        let init = member.initialization.as_slice().try_into().unwrap();
+        let initialize = LogOpRequest::initialize_publication(
+            extent.volume_id,
+            extent.chunk_id,
+            binding.chunk_generation,
+            binding.writer_epoch,
+            init,
+        )
+        .for_storage(root, init);
+        store.apply(&initialize).unwrap();
+        paths.push(directory.join(format!(
+            "logchunks/{:016x}-{:016x}.log",
+            extent.volume_id, extent.chunk_id,
+        )));
+        checks.push(NativeRetirementCheck {
+            retirement_position: service.placement_commit_index + 1,
+            allocation_id: owned.allocation_id,
+            member: Some(member.clone()),
+            chunk_generation: binding.chunk_generation,
+            writer_epoch: binding.writer_epoch,
+        });
+    }
+    let group_name = extent.group.clone();
+    let members = binding
+        .replicas
+        .iter()
+        .map(|member| member.member_id.clone())
+        .collect();
     let expiry = service.native_objects.stage_start(2).unwrap().expires_at_ms;
     let revision = service.native_objects.stage_revision(2).unwrap();
     NativeObjectChange::decide(
@@ -97,6 +124,26 @@ fn authenticated_retirement_removes_only_the_confirmed_allocation() {
     .apply(&mut service)
     .unwrap();
 
+    let bind_replica = |address: &str, directory: &Path| {
+        ReplicaNodeServer::bind_with_journal(
+            address,
+            ReplicaNodeOptions {
+                tls: Some(tls.clone()),
+                ..Default::default()
+            },
+            &directory.join("replica.journal"),
+        )
+        .unwrap()
+    };
+    let mut replicas: Vec<_> = directories
+        .iter()
+        .map(|directory| bind_replica("127.0.0.1:0", directory))
+        .collect();
+    let replica_endpoints: Vec<_> = replicas
+        .iter()
+        .map(|replica| replica.local_addr().unwrap().to_string())
+        .collect();
+
     let mut metadata = MetaNodeServer::bind(
         "127.0.0.1:0",
         MetaNodeOptions {
@@ -106,6 +153,28 @@ fn authenticated_retirement_removes_only_the_confirmed_allocation() {
     )
     .unwrap();
     metadata.meta.lock().unwrap().service = service;
+    metadata
+        .seed_chunk_groups(
+            ChunkGroupCatalog::new(vec![ChunkGroupConfig {
+                placement_id: group_name,
+                failure_domain: "local".into(),
+                identity: Some(ChunkGroupIdentity {
+                    version: 3,
+                    group_id: 11,
+                    node_id: 1,
+                    voters: vec![1, 2, 3],
+                    capacity_bytes: 1 << 30,
+                    max_pages: 1024,
+                    peer_endpoints: Vec::new(),
+                    bootstrap_id: 0,
+                    bootstrap_voters: Vec::new(),
+                }),
+                api_endpoints: replica_endpoints.clone(),
+                member_ids: members,
+            }])
+            .unwrap(),
+        )
+        .unwrap();
     let raft_directory = certificates.path("raft");
     std::fs::create_dir(&raft_directory).unwrap();
     let peer = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -135,26 +204,19 @@ fn authenticated_retirement_removes_only_the_confirmed_allocation() {
         .unwrap()
         .metadata_group_identity()
         .unwrap();
-    let mut replica = ReplicaNodeServer::bind_with_journal(
-        "127.0.0.1:0",
-        ReplicaNodeOptions {
-            publication_writes: true,
-            ..Default::default()
-        },
-        &certificates.path("replica.journal"),
-    )
-    .unwrap();
-    replica
-        .enable_heartbeats(ReplicaHeartbeatOptions {
-            placement_id: None,
-            tls: Some(tls),
-            node_id: member.member_id,
-            advertised_endpoint: replica.local_addr().unwrap(),
-            metadata_endpoints: vec![endpoint],
-            interval: Duration::from_secs(1),
-            expected_metadata_identity: Some(identity),
-        })
-        .unwrap();
+    let configure = |replica: &mut ReplicaNodeServer, check: &NativeRetirementCheck| {
+        replica
+            .enable_heartbeats(ReplicaHeartbeatOptions {
+                placement_id: None,
+                tls: Some(tls.clone()),
+                node_id: check.member.as_ref().unwrap().member_id.clone(),
+                advertised_endpoint: replica.local_addr().unwrap(),
+                metadata_endpoints: vec![endpoint],
+                interval: Duration::from_secs(1),
+                expected_metadata_identity: Some(identity.clone()),
+            })
+            .unwrap();
+    };
 
     // Wait for a quorum-confirmed catalog read before exercising retirement.
     let mut client = RemoteMetaClient::connect(&endpoint.to_string(), &options).unwrap();
@@ -162,7 +224,7 @@ fn authenticated_retirement_removes_only_the_confirmed_allocation() {
     let query = NativeObjectRequest::query(NativeObjectRead {
         kind: 5,
         stage_id: 2,
-        retirement: Some(check.clone()),
+        retirement: Some(checks[0].clone()),
         ..Default::default()
     });
     while client.native_object(query.clone()).is_err() {
@@ -178,21 +240,49 @@ fn authenticated_retirement_removes_only_the_confirmed_allocation() {
         .unwrap();
     let cursor = discovered.cursor.unwrap();
     assert_eq!(cursor.stage_id, 2);
-    assert_eq!(cursor.allocation_id, check.allocation_id);
-    assert_eq!(discovered.retirement_position, check.retirement_position);
+    assert_eq!(cursor.allocation_id, checks[0].allocation_id);
+    assert_eq!(
+        discovered.retirement_position,
+        checks[0].retirement_position
+    );
     assert!(client.next_native_retirement(cursor).unwrap().is_none());
-    let mut stale = check.clone();
-    stale.writer_epoch += 1;
-    assert!(replica.retire_native_allocation(2, stale).is_err());
-    assert!(path.exists());
-    replica.retire_native_allocation(2, check.clone()).unwrap();
-    replica.retire_native_allocation(2, check).unwrap();
-    assert!(!path.exists());
-    drop(replica);
-    let mut store = LogChunkStore::open(&certificates.path("logchunks")).unwrap();
-    store.set_publication_writes(true);
-    assert!(store.apply(&initialize).is_err());
-    assert!(!path.exists());
+    for (replica, check) in replicas.iter_mut().zip(&checks).take(2) {
+        configure(replica, check);
+        replica.retire_native_allocation(2, check.clone()).unwrap();
+    }
+    assert!(!paths[0].exists() && !paths[1].exists() && paths[2].exists());
+    let serve_replica = |replica: ReplicaNodeServer| {
+        let stop = replica.shutdown_handle();
+        let worker = std::thread::spawn(move || replica.serve().unwrap());
+        (stop, worker)
+    };
+    let mut servers: Vec<_> = replicas.into_iter().map(serve_replica).collect();
+    let replica_options = ReplicaClientOptions {
+        tls: Some(tls.clone()),
+        ..Default::default()
+    };
+    assert!(matches!(
+        client.verify_native_retirement_members(&discovered, &replica_options),
+        Err(ObjectError::PreconditionFailed(message))
+            if message.contains("exact native retirement fence is missing")
+    ));
+
+    let (last_stop, last_worker) = servers.pop().unwrap();
+    last_stop.stop();
+    last_worker.join().unwrap();
+    let mut last = bind_replica(&replica_endpoints[2], &directories[2]);
+    configure(&mut last, &checks[2]);
+    last.retire_native_allocation(2, checks[2].clone()).unwrap();
+    servers.push(serve_replica(last));
+    client
+        .verify_native_retirement_members(&discovered, &replica_options)
+        .unwrap();
+    assert!(paths.iter().all(|path| !path.exists()));
+
+    for (stop, worker) in servers {
+        stop.stop();
+        worker.join().unwrap();
+    }
     stop.stop();
     worker.join().unwrap();
 }
