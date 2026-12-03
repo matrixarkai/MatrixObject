@@ -3,6 +3,7 @@
 //! Immutable chunk inventories, retained membership and placement health projection.
 use super::{ChunkGroupIdentity, ChunkMembershipHealth, MetaRequest};
 use crate::{MatrixMetaService, ObjectError};
+use imbl::OrdMap;
 use prost::Message;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -43,13 +44,13 @@ struct CatalogImage {
 pub struct ChunkGroupCatalog {
     groups: Arc<BTreeMap<String, ChunkGroupConfig>>,
     members: BTreeMap<String, String>,
-    health: Mutex<BTreeMap<String, ChunkMembershipHealth>>,
+    health: Mutex<OrdMap<String, ChunkMembershipHealth>>,
 }
 
 #[cfg(feature = "metadata-consensus")]
 pub(super) struct CheckpointCatalog {
     groups: Arc<BTreeMap<String, ChunkGroupConfig>>,
-    health: BTreeMap<String, ChunkMembershipHealth>,
+    health: OrdMap<String, ChunkMembershipHealth>,
 }
 
 #[cfg(feature = "metadata-consensus")]
@@ -61,7 +62,7 @@ impl CheckpointCatalog {
 
 fn encode_catalog(
     groups: Vec<ChunkGroupConfig>,
-    health: &BTreeMap<String, ChunkMembershipHealth>,
+    health: &OrdMap<String, ChunkMembershipHealth>,
 ) -> Result<Vec<u8>, ObjectError> {
     let image = CatalogImage {
         version: if health.is_empty() { 1 } else { 2 },
@@ -259,7 +260,7 @@ impl ChunkGroupCatalog {
         if health.keys().any(|id| !result.groups.contains_key(id)) {
             return Err(invalid("chunk catalog health names an unknown group"));
         }
-        result.health = Mutex::new(health);
+        result.health = Mutex::new(health.into_iter().collect());
         Ok(result)
     }
     // Structural decoding is also used for read replies. It never supplies a
