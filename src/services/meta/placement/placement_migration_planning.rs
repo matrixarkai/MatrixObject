@@ -125,13 +125,17 @@ impl MatrixMetaService {
                 .iter()
                 .any(|node| node == &plan.target_node_id)
             || plan
-                .after_node_ids
+                .before_node_ids
                 .iter()
-                .any(|node| node == &plan.source_node_id)
-            || !plan
-                .after_node_ids
-                .iter()
-                .any(|node| node == &plan.target_node_id)
+                .zip(&plan.after_node_ids)
+                .any(|(before, after)| {
+                    let expected = if before == &plan.source_node_id {
+                        &plan.target_node_id
+                    } else {
+                        before
+                    };
+                    after != expected
+                })
             || plan.after_node_ids.iter().collect::<BTreeSet<_>>().len()
                 != plan.after_node_ids.len()
         {
@@ -197,5 +201,69 @@ impl MatrixMetaService {
             .insert(migrated.object_id.clone(), migrated.clone());
         self.advance_commit_index();
         Ok(migrated)
+    }
+}
+
+#[cfg(test)]
+mod placement_migration_tests {
+    use super::*;
+    use crate::test_fixtures::placement_node;
+
+    #[test]
+    fn migration_preserves_replica_order_and_accounting() {
+        let mut service = MatrixMetaService::new();
+        let members = ["node-a", "node-b", "node-c", "node-d"];
+        for member in members {
+            let mut node = placement_node(member, member, 1000);
+            node.chunk_health.accepting_writes = true;
+            node.chunk_health.raft_writable = true;
+            service.register_node(node).unwrap();
+        }
+        let object_id = ObjectId::new("migration", "object");
+        let placement = service
+            .plan_object_placement(object_id.clone(), 10, 3)
+            .unwrap();
+        let current = service
+            .commit_object_placement(
+                ObjectPlacement {
+                    object_id: object_id.clone(),
+                    version: 1,
+                    length: placement.length,
+                    node_ids: placement.node_ids,
+                    group_bytes: Vec::new(),
+                    update_time_ms: 1,
+                },
+                &placement.plan_checksum,
+            )
+            .unwrap();
+        let source = &current.node_ids[1];
+        let target = members
+            .into_iter()
+            .find(|member| current.node_ids.iter().all(|node| node != *member))
+            .unwrap();
+        service.nodes.get_mut(source).unwrap().draining = true;
+        let plan = service
+            .plan_placement_migration(&object_id, source, target)
+            .unwrap();
+        assert_eq!(plan.reason, "draining");
+        let mut reordered = plan.clone();
+        reordered.after_node_ids.swap(0, 2);
+        reordered.plan_checksum = placement_migration_plan_checksum(&reordered);
+        let checksum = reordered.plan_checksum.clone();
+        assert!(service
+            .commit_placement_migration(reordered, &checksum)
+            .is_err());
+        assert_eq!(service.object_placement(&object_id).unwrap(), current);
+
+        let checksum = plan.plan_checksum.clone();
+        let updated = service.commit_placement_migration(plan, &checksum).unwrap();
+        assert_eq!(
+            updated.node_ids,
+            [current.node_ids[0].as_str(), target, current.node_ids[2].as_str()]
+        );
+        assert_eq!(service.nodes[source].committed_bytes, 0);
+        for member in &updated.node_ids {
+            assert_eq!(service.nodes[member].committed_bytes, current.length);
+        }
     }
 }
