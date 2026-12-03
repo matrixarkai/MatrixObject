@@ -496,6 +496,9 @@ fn rollover_preserves_old_bytes_and_seals_only_the_tail_under_the_admitted_epoch
         .unwrap()
         .object_incarnation
         .clone();
+    let mut stale = s.clone();
+    stale.expected_manifest_digest[0] ^= 1;
+    assert!(state.begin(stale, &c, 1000).is_err());
     state.begin(s.clone(), &c, 1000).unwrap();
     let owned = chunk(&s, 21, 6, 4, 1);
     state.extend(20, 20, "writer", 1001, owned.clone()).unwrap();
@@ -516,6 +519,8 @@ fn rollover_preserves_old_bytes_and_seals_only_the_tail_under_the_admitted_epoch
         .push(owned.initialization.clone().unwrap());
     after.validate().unwrap();
     let before = state.to_bytes().unwrap();
+    let reopened = NativeObjectState::from_bytes(&before).unwrap();
+    assert_eq!(reopened, state);
     let mut wrong = after.clone();
     wrong.extents[0].chunk_id += 1;
     assert!(state

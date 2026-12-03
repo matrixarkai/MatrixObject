@@ -202,18 +202,19 @@ struct StageImage {
     revision: u64,
 }
 impl Stage {
-    fn new(start: NativeStageStart, base: Option<Arc<ChunkManifest>>) -> Result<Self, ObjectError> {
-        start.validate()?;
+    // The caller has validated the start and authenticated the base manifest digest.
+    fn from_validated(
+        start: NativeStageStart,
+        base: Option<Arc<ChunkManifest>>,
+    ) -> Result<Self, ObjectError> {
         match (start.kind, base.as_ref()) {
             (STAGE_REPLACE, None) => {}
             (STAGE_ADD_TAIL, Some(base)) => {
-                base.validate()?;
                 if base.format_version != start.header()?.format_version
                     || base.deleted
                     || base.initialized_log.is_none()
                     || base.object_id() != start.header()?.object_id()
                     || base.generation != start.expected_generation
-                    || digest(base)? != start.expected_manifest_digest
                     || !base.same_attributes(start.header()?)
                     || base.initialized_log.as_ref().unwrap().object_incarnation
                         != start
@@ -357,12 +358,14 @@ impl Stage {
         }
     }
     fn restore(image: StageImage) -> Result<Self, ObjectError> {
-        let mut stage = Self::new(
-            image
-                .start
-                .ok_or_else(|| corrupt("native stage image lacks its start"))?,
-            image.base.map(Arc::new),
-        )?;
+        let start = image.start.ok_or_else(|| corrupt("native stage image lacks its start"))?;
+        start.validate()?;
+        if let (STAGE_ADD_TAIL, Some(base)) = (start.kind, image.base.as_ref()) {
+            if digest(base)? != start.expected_manifest_digest {
+                return Err(corrupt("native rollover base does not match its captured object"));
+            }
+        }
+        let mut stage = Self::from_validated(start, image.base.map(Arc::new))?;
         for chunk in image.chunks {
             stage.extend(chunk)?;
         }
@@ -944,7 +947,7 @@ impl NativeObjectState {
         } else {
             None
         };
-        let stage = Stage::new(start, base)?;
+        let stage = Stage::from_validated(start, base)?;
         let position = stage.start.stage_id;
         let revision = self.next_revision(position)?;
         let size = self.budget(0, stage.cost())?;
