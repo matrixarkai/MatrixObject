@@ -48,7 +48,7 @@ pub struct NativeRetirementEntry {
 #[derive(Clone, PartialEq, Eq, Message)]
 pub struct NativeObjectRead {
     /// 1: owned stage, 2: pinned manifest, 3: pin validity, 4: metadata position,
-    /// 5: retirement check, 6: next retirement entry.
+    /// 5: retirement check, 6: next retirement entry, 7: allocation route.
     #[prost(uint32, tag = "1")]
     pub kind: u32,
     #[prost(uint64, tag = "2")]
@@ -67,6 +67,8 @@ pub struct NativeObjectRead {
     pub retirement: Option<NativeRetirementCheck>,
     #[prost(message, optional, tag = "9")]
     pub retirement_cursor: Option<NativeRetirementCursor>,
+    #[prost(uint64, tag = "10")]
+    pub placement_length: u64,
 }
 /// Leader-assigned positions, clocks, allocation coordinates and resulting leases must
 /// be zero/absent on input. The TTL is separate from every persisted absolute deadline.
@@ -106,6 +108,8 @@ pub struct NativeObjectReply {
     pub lease: Option<crate::log_chunk_outcome::WriterLease>,
     #[prost(message, optional, tag = "10")]
     pub retirement_entry: Option<NativeRetirementEntry>,
+    #[prost(message, optional, tag = "11")]
+    pub placement_route: Option<super::chunk_group_route::ChunkGroupRoute>,
 }
 impl NativeObjectRequest {
     pub fn mutation(operation: Operation, ttl_ms: u64) -> Self {
@@ -153,14 +157,14 @@ impl NativeObjectRequest {
                 && crate::validate_bucket(&read.bucket).is_ok()
                 && crate::validate_key(&read.key).is_ok();
             let named = read.bucket.is_empty() && read.key.is_empty();
-            let stage = read.kind == 1
-                && read.pin_id == 0
+            let stage_owner = read.pin_id == 0
                 && !read.holder.is_empty()
                 && read.holder.len() <= 256
                 && !read.holder.contains('\0')
                 && read.request_nonce.len() == 32
-                && read.request_nonce.iter().any(|b| *b != 0)
-                && ((read.stage_id != 0 && named) || object);
+                && read.request_nonce.iter().any(|b| *b != 0);
+            let stage = read.kind == 1 && stage_owner && ((read.stage_id != 0 && named) || object);
+            let placement = read.kind == 7 && stage_owner && read.stage_id != 0 && named;
             let pin = matches!(read.kind, 2 | 3)
                 && read.pin_id != 0
                 && read.stage_id == 0
@@ -199,9 +203,12 @@ impl NativeObjectRequest {
                                     .all(|id| id.len() == 16 && id.iter().any(|&part| part != 0))
                         })
                 }
-                None => stage || pin || position || discovery,
+                None => stage || pin || position || discovery || placement,
             };
-            if !valid || (read.kind != 6 && read.retirement_cursor.is_some()) {
+            if !valid
+                || (read.kind != 6 && read.retirement_cursor.is_some())
+                || ((read.kind == 7) != (read.placement_length != 0))
+            {
                 return Err(invalid("invalid native object query"));
             }
         }
@@ -334,6 +341,52 @@ pub(super) fn read(
     super::message::check_reply_size(result.encoded_len(), limit)?;
     Ok(super::MetaReply::NativeObject(result))
 }
+pub(super) fn read_placement(
+    service: &MatrixMetaService,
+    groups: &super::ChunkGroupCatalog,
+    request: &NativeObjectRequest,
+    limit: usize,
+    now: u64,
+) -> Result<super::MetaReply, ObjectError> {
+    request.validate()?;
+    enabled(service)?;
+    let query = request.read.as_ref().filter(|read| read.kind == 7)
+        .ok_or_else(|| invalid("native placement query required"))?;
+    let start = service.native_objects.stage_start(query.stage_id)
+        .ok_or_else(|| refused("native stage is missing"))?;
+    if start.holder != query.holder || start.request_nonce != query.request_nonce {
+        return Err(refused("native stage attempt does not match"));
+    }
+    if now >= start.expires_at_ms {
+        return Err(refused("native stage has expired"));
+    }
+    let (group, _) = groups.groups()
+        .filter_map(|group| {
+            if group.member_ids.len() != 3
+                || !group.identity.as_ref().is_some_and(|id| id.is_standalone_star())
+                || !group.member_ids.iter().all(|id| {
+                    service.nodes.get(id).is_some_and(|node| node.online && !node.draining)
+                })
+            {
+                return None;
+            }
+            let node = service.nodes.get(&group.placement_id)?;
+            (MatrixMetaService::node_accepts_new_placement(node)
+                && MatrixMetaService::node_effective_capacity_bytes(node)
+                    .saturating_sub(node.committed_bytes.max(node.used_bytes))
+                    >= query.placement_length)
+                .then_some((group, node))
+        })
+        .min_by(|(_, left), (_, right)| {
+            MatrixMetaService::compare_placement_target_nodes(left, right)
+        })
+        .ok_or_else(|| refused("no eligible native allocation group has sufficient capacity"))?;
+    let mut result = reply(service, now);
+    result.placement_route = Some(groups.routing_view(&group.placement_id)?);
+    super::message::check_reply_size(result.encoded_len(), limit)?;
+    Ok(super::MetaReply::NativeObject(result))
+}
+
 pub(super) fn prepare(
     service: &MatrixMetaService,
     groups: &super::ChunkGroupCatalog,

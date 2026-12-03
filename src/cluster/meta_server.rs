@@ -1349,6 +1349,11 @@ pub(super) fn apply_with_groups(
         };
     }
     if let MetaRequest::NativeObject(command) = &request {
+        if command.read.as_ref().is_some_and(|read| read.kind == 7) {
+            return super::native_object_commands::read_placement(
+                service, groups, command, limit, super::staged_lease_sweeper::now_ms()?,
+            );
+        }
         if !command.is_read() {
             let (outcome, reply) = super::native_object_commands::prepare(service, groups, command, limit, super::staged_lease_sweeper::now_ms()?)?;
             outcome.apply(service)?;
