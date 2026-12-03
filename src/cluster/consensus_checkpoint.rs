@@ -201,6 +201,8 @@ pub(super) struct Policy {
     baseline: u64,
     observed: u64,
     checkpoint: u64,
+    #[cfg(test)]
+    benchmark_trigger: Option<std::path::PathBuf>,
 }
 impl Policy {
     pub(super) fn new(kind: u32, interval: u64) -> Result<Self, ObjectError> {
@@ -218,6 +220,14 @@ impl Policy {
             baseline: 0,
             observed: 0,
             checkpoint: 0,
+            #[cfg(test)]
+            benchmark_trigger: (kind == 1
+                && std::env::var_os("MATRIXOBJECT_NATIVE_FORCE_CHECKPOINT_OVERLAP").is_some())
+            .then(|| {
+                std::env::var_os("MATRIXOBJECT_NATIVE_PROCESS_ROOT")
+                    .map(|root| std::path::PathBuf::from(root).join("benchmark-checkpoints"))
+            })
+            .flatten(),
         })
     }
     pub(super) fn restored(&mut self, index: u64) {
@@ -238,7 +248,14 @@ impl Policy {
         }
         self.observed = index;
         let size = peer.persisted_wal_bytes()?;
-        if !membership_due && size.saturating_sub(self.baseline) < self.next_interval {
+        let interval = self.next_interval;
+        #[cfg(test)]
+        let interval = if self.benchmark_trigger.as_ref().is_some_and(|path| path.is_file()) {
+            interval.min(self.interval)
+        } else {
+            interval
+        };
+        if !membership_due && size.saturating_sub(self.baseline) < interval {
             return Ok(None);
         }
         Ok(Some((index, size)))

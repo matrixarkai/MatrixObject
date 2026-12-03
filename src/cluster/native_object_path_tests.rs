@@ -617,6 +617,17 @@ fn measure_native_publication_at_interleaved_catalogs() {
     const BODY_BYTES: usize = 4096;
     let trace_worker = std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_WORKER").is_some();
     let trace_checkpoints = std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_CHECKPOINTS").is_some();
+    let force_overlap = std::env::var_os("MATRIXOBJECT_NATIVE_FORCE_CHECKPOINT_OVERLAP").is_some();
+    if force_overlap {
+        assert!(trace_checkpoints, "forced checkpoint coverage requires checkpoint tracing");
+        assert!(
+            std::env::var("MATRIXOBJECT_NATIVE_PROCESS_CHECKPOINT_BYTES")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .is_some_and(|value| (1024..=16384).contains(&value)),
+            "forced checkpoint coverage requires a 1–16 KiB checkpoint interval"
+        );
+    }
     let trace_samples = trace_worker || trace_checkpoints;
     const PHASES: [&str; 8] = [
         "total", "begin", "allocate", "write", "publish",
@@ -677,6 +688,11 @@ fn measure_native_publication_at_interleaved_catalogs() {
     let mut small_client = small.client();
     for index in 0..sizes[0] {
         publish(&mut small_client, index, false, false);
+    }
+    if force_overlap {
+        for node in small.meta.iter().chain(&large.meta) {
+            std::fs::write(node.root.join("benchmark-checkpoints"), []).unwrap();
+        }
     }
     let clients = [&mut small_client, &mut large_client];
     let mut samples = [[[0; PAIRS]; PHASES.len()]; 3];
@@ -794,6 +810,13 @@ fn measure_native_publication_at_interleaved_catalogs() {
                 }
                 let overlapped: [bool; PAIRS] =
                     std::array::from_fn(|pair| phase_overlaps.iter().any(|hits| hits[pair]));
+                if force_overlap {
+                    let count = overlapped.iter().filter(|&&overlap| overlap).count();
+                    assert!(
+                        (8..=PAIRS - 8).contains(&count),
+                        "corpus {corpus} needs at least eight samples in both checkpoint conditions, found {count} overlaps"
+                    );
+                }
                 for checkpoint_overlap in [false, true] {
                     let mut times: Vec<_> = samples[cohort][0]
                         .into_iter()
