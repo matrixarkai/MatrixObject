@@ -731,6 +731,52 @@ fn snapshot_validation_rejects_shared_native_storage_and_live_retirement_overlap
         .validate_snapshot(&c, 12)
         .is_err());
 }
+
+#[test]
+fn snapshot_keeps_shared_extents_readable_in_a_pinned_generation() {
+    let mut catalog = ChunkCatalog::default();
+    let mut state = NativeObjectState::default();
+    let stage = start(10, None, 8);
+    let prefix = chunk(&stage, 11, 0, 4, 0);
+    let suffix = chunk(&stage, 12, 4, 4, 1);
+    let first = publication(&stage, &[prefix.clone(), suffix]);
+    catalog
+        .apply(&ChunkOutcome::decide(None, first.clone()).unwrap())
+        .unwrap();
+    state
+        .open_pin(
+            NativeReadPin {
+                pin_id: 13,
+                bucket: first.bucket.clone(),
+                key: first.key.clone(),
+                generation: first.generation,
+                manifest_digest: hash(&first),
+                expires_at_ms: 10000,
+            },
+            &catalog,
+            1000,
+        )
+        .unwrap();
+
+    let update = start(14, Some(&first), first.length);
+    let replacement = chunk(&update, 15, 4, 4, 1);
+    let mut second = publication(&update, &[prefix, replacement]);
+    second.initialized_log.as_mut().unwrap().object_incarnation =
+        first.initialized_log.as_ref().unwrap().object_incarnation.clone();
+    catalog
+        .apply(&ChunkOutcome::decide(Some(first.clone()), second.clone()).unwrap())
+        .unwrap();
+    let catalog = ChunkCatalog::from_bytes(&catalog.to_bytes().unwrap()).unwrap();
+    let restored = NativeObjectState::from_bytes(&state.to_bytes().unwrap()).unwrap();
+    restored.validate_snapshot(&catalog, 16).unwrap();
+    let pinned = restored.pinned_manifest(13, 1001).unwrap();
+    let current = catalog.get(&second.object_id()).unwrap();
+    assert_eq!(pinned.as_ref(), &first);
+    assert_eq!(current.as_ref(), &second);
+    assert_eq!(pinned.extents[0], current.extents[0]);
+    assert_ne!(pinned.extents[1].chunk_id, current.extents[1].chunk_id);
+}
+
 pub(crate) fn many_extent_manifest() -> ChunkManifest {
     let mut m = old_manifest();
     m.extents.clear();
