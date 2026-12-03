@@ -175,7 +175,7 @@ impl ObjectPlane for ChunkPlane {
         let options = self.write_options();
         let kept = current.extents.len();
         self.client
-            .append_chunk_object_from(std::borrow::Cow::Owned(current), data, &options, DEFAULT_STRIPE_BYTES)
+            .append_chunk_object(&current, data, &options, DEFAULT_STRIPE_BYTES)
             .map(|manifest| head(&manifest))
             .map_err(|error| failure(error, kept))
     }
