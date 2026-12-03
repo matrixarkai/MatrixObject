@@ -672,9 +672,15 @@ impl NativeObjectClient {
             .ok_or_else(|| invalid("chunk range is missing"))?;
         let binding = owned.initialization.as_ref()
             .ok_or_else(|| invalid("chunk initialization is missing"))?;
+        let stage_index = if stage.start.kind == STAGE_REPLACE_RANGE {
+            stage.chunks.first().and_then(|chunk| chunk.initialization.as_ref())
+                .and_then(|first| binding.extent_index.checked_sub(first.extent_index))
+        } else {
+            Some(binding.extent_index)
+        };
         if extent.length != data.len() as u64
             || binding.replicas.len() != 3
-            || stage.chunks.get(binding.extent_index as usize) != Some(owned)
+            || stage_index.and_then(|index| stage.chunks.get(index as usize)) != Some(owned)
         {
             return Err(invalid("payload does not name an owned stage range").into());
         }
