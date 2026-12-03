@@ -183,6 +183,9 @@ fn measure_concurrent_native_publication() {
     const PER_CLIENT: usize = 64;
     const PAYLOAD: [u8; 4096] = [63; 4096];
     let measure_control = std::env::var_os("MATRIXOBJECT_NATIVE_MEASURE_CONTROL_LATENCY").is_some();
+    let trace_control = measure_control
+        && std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_METADATA_READS").is_some();
+    let clock = crate::cluster::consensus_checkpoint::checkpoint_clock_ns;
     for width in [1, 8] {
         let cluster = Cluster::new();
         let clients = (0..width).map(|_| cluster.client()).collect::<Vec<_>>();
@@ -216,11 +219,18 @@ fn measure_concurrent_native_publication() {
             client.write_sealed_chunk(&stage, &chunk, &PAYLOAD, [1; 16]).unwrap();
             client.publish(&stage, false).unwrap();
             let mut samples = std::array::from_fn(|_| Vec::with_capacity(PER_CLIENT));
+            let idle_start = trace_control.then(clock);
             for _ in 0..PER_CLIENT {
                 let (_, times) = measure(client);
                 for (values, time) in samples.iter_mut().zip(times) {
                     values.push(time);
                 }
+            }
+            if let Some(start) = idle_start {
+                eprintln!(
+                    "NATIVE_METADATA_WINDOW clients={width} mode=idle start_ns={start} end_ns={}",
+                    clock(),
+                );
             }
             report_control("idle", samples);
         }
@@ -228,6 +238,7 @@ fn measure_concurrent_native_publication() {
         let writers_left = std::sync::atomic::AtomicUsize::new(width);
         let before = cluster_write_bytes(&cluster);
         let started = Instant::now();
+        let concurrent_start = trace_control.then(clock);
         let (mut samples, control_samples) = std::thread::scope(|scope| {
             let controller = control.map(|mut client| {
                 let start_gate = &start_gate;
@@ -282,6 +293,13 @@ fn measure_concurrent_native_publication() {
         });
         let elapsed = started.elapsed();
         let after = cluster_write_bytes(&cluster);
+        if let Some(start) = concurrent_start {
+            eprintln!(
+                "NATIVE_METADATA_WINDOW clients={width} mode=concurrent start_ns={start} end_ns={}",
+                clock(),
+            );
+            cluster.report_metadata_worker_trace(width);
+        }
         if let Some(samples) = control_samples {
             report_control("concurrent", samples);
         }

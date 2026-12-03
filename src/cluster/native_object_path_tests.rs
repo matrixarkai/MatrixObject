@@ -412,6 +412,20 @@ impl Cluster {
     }
 
     #[cfg(target_os = "linux")]
+    pub(super) fn report_metadata_worker_trace(&self, clients: usize) {
+        for node in &self.meta {
+            let log = std::fs::read_to_string(node.root.join("process.stderr")).unwrap();
+            for event in log.lines().filter(|line| {
+                line.starts_with("NATIVE_METADATA_READ_TRACE ")
+                    || line.starts_with("NATIVE_WORKER_STALL ")
+                    || line.starts_with("NATIVE_CHECKPOINT ")
+            }) {
+                eprintln!("NATIVE_METADATA_WORKER clients={clients} node={} {event}", node.id);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     pub(super) fn ownership_groups(&self) -> std::collections::BTreeMap<usize, usize> {
         let mut groups = std::collections::BTreeMap::new();
         for node in &self.data {
