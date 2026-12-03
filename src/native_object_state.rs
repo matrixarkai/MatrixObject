@@ -776,6 +776,16 @@ impl NativePublishedRetirement {
 }
 
 impl NativeObjectState {
+    pub(crate) fn requires_object_names(&self) -> bool {
+        !self.names.is_empty()
+    }
+
+    pub(crate) fn requires_partial_replacement(&self) -> bool {
+        !self.published_retirements.is_empty()
+            || self.stages.values().any(|stage| stage.start.kind == STAGE_REPLACE_RANGE)
+            || self.retired_stages.values().any(|stage| stage.stage.start.kind == STAGE_REPLACE_RANGE)
+    }
+
     pub fn has_physical_bindings(&self) -> bool {
         let physical = |m: &ChunkManifest| {
             m.format_version == crate::initialized_log_manifest::CHUNK_MANIFEST_PHYSICAL_FORMAT
@@ -1753,12 +1763,9 @@ impl NativeObjectState {
     }
     pub fn to_bytes(&self) -> Result<Vec<u8>, ObjectError> {
         let image = StateImage {
-            version: if !self.names.is_empty() {
+            version: if self.requires_object_names() {
                 4
-            } else if !self.published_retirements.is_empty()
-                || self.stages.values().any(|s| s.start.kind == STAGE_REPLACE_RANGE)
-                || self.retired_stages.values().any(|s| s.stage.start.kind == STAGE_REPLACE_RANGE)
-            {
+            } else if self.requires_partial_replacement() {
                 3
             } else if self.has_physical_bindings() { 2 } else { 1 },
             revision: self.revision,
@@ -1941,9 +1948,7 @@ impl NativeObjectState {
             }
             state.published_retirements.insert(allocation, Arc::new(record));
         }
-        let has_partial = !state.published_retirements.is_empty()
-            || state.stages.values().any(|s| s.start.kind == STAGE_REPLACE_RANGE)
-            || state.retired_stages.values().any(|s| s.stage.start.kind == STAGE_REPLACE_RANGE);
+        let has_partial = state.requires_partial_replacement();
         if (image_version < 4 && (image_version == 3) != has_partial)
             || (image_version < 3 && (image_version == 2) != state.has_physical_bindings())
         {

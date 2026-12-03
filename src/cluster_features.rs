@@ -82,6 +82,14 @@ impl ClusterFeatures {
         if self.declared.len() > MAX_DECLARED_VOTERS || self.declared.contains_key(&0) {
             return Err(ObjectError::Corruption("invalid cluster feature declarations".into()));
         }
+        if self.raised & (FEATURE_NATIVE_PARTIAL_REPLACEMENT | FEATURE_NATIVE_OBJECT_NAMES) != 0
+            && !self.has(FEATURE_NATIVE_OBJECT_STATE)
+        {
+            return Err(ObjectError::Corruption("native extensions require native object state readers".into()));
+        }
+        if self.has(FEATURE_NATIVE_OBJECT_STATE) && !self.has(FEATURE_UNIFIED_LOG_WRITERS) {
+            return Err(ObjectError::Corruption("native object state requires unified writer readers".into()));
+        }
         Ok(())
     }
     /// The bits every one of `voters` declares support for (zero if one has declared nothing).

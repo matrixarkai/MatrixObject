@@ -6,8 +6,15 @@ impl MetaSnapshot {
         self.writer_leases.validate()?;
         let native = self.cluster_features.has(crate::cluster_features::FEATURE_NATIVE_OBJECT_STATE);
         if native {
-            if !self.cluster_features.has(crate::cluster_features::FEATURE_UNIFIED_LOG_WRITERS) {
-                return Err(ObjectError::Corruption("native object state requires unified writer readers".into()));
+            if self.native_objects.requires_object_names()
+                && !self.cluster_features.has(crate::cluster_features::FEATURE_NATIVE_OBJECT_NAMES)
+            {
+                return Err(ObjectError::Corruption("native object names reader floor is not activated".into()));
+            }
+            if self.native_objects.requires_partial_replacement()
+                && !self.cluster_features.has(crate::cluster_features::FEATURE_NATIVE_PARTIAL_REPLACEMENT)
+            {
+                return Err(ObjectError::Corruption("native extent retirement reader floor is not activated".into()));
             }
             self.native_objects.validate_snapshot(&self.chunk_catalog, self.placement_commit_index)?;
             if self.chunk_catalog.iter().filter(|(_, m)| m.initialized_log.is_some()).any(|(id, _)| self.object_manifests.get(id).is_some())
