@@ -170,9 +170,8 @@ fn heap_releases() -> u64 {
     HEAP_RELEASES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-type CaptureWorker = std::thread::JoinHandle<
-    Result<Option<(matrixraft::peer_runtime::PreparedCheckpoint, u64)>, RaftError>,
->;
+type PreparedCapture = (matrixraft::peer_runtime::PreparedCheckpoint, u64);
+type CaptureWorker = std::thread::JoinHandle<Result<Option<PreparedCapture>, RaftError>>;
 #[cfg(test)]
 fn trace_checkpoint<T>(kind: u32, index: u64, phase: &str, action: impl FnOnce() -> T) -> T {
     if std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_CHECKPOINTS").is_none() {
@@ -195,6 +194,7 @@ pub(super) fn checkpoint_clock_ns() -> u128 {
 
 pub(super) struct Policy {
     worker: Option<(CaptureWorker, u64)>,
+    prepared: Option<PreparedCapture>,
     kind: u32,
     interval: u64,
     next_interval: u64,
@@ -211,6 +211,7 @@ impl Policy {
         }
         Ok(Self {
             worker: None,
+            prepared: None,
             kind,
             interval,
             next_interval: interval,
@@ -252,6 +253,9 @@ impl Policy {
         R: Read,
         F: FnOnce() -> Result<Option<(R, u64)>, RaftError> + Send + 'static,
     {
+        if peer.has_ready() {
+            return Ok(());
+        }
         if self
             .worker
             .as_ref()
@@ -262,40 +266,60 @@ impl Policy {
                 .join()
                 .map_err(|_| storage("checkpoint worker panicked"))??
             {
-                Some((prepared, length)) => {
-                    let index = prepared.position().index;
-                    #[cfg(test)]
-                    let installed = trace_checkpoint(self.kind, index, "install", || {
-                        peer.install_checkpoint(&prepared)
-                    });
-                    #[cfg(not(test))]
-                    let installed = peer.install_checkpoint(&prepared);
-                    if installed? {
-                        self.checkpoint = index;
-                        // Rewriting an ever larger snapshot after only a small
-                        // WAL increment amplifies writes. Amortize the next
-                        // capture over at least twice the current state size.
-                        self.next_interval = self.interval
-                            .max(length.saturating_mul(2).min(128 * 1024 * 1024));
-                        // Retained writes accumulated during capture must count
-                        // toward the next interval rather than disappearing into
-                        // the baseline of the compacted WAL.
-                        self.baseline = 0;
-                    }
-                }
+                Some(prepared) => self.prepared = Some(prepared),
                 None => {
                     self.baseline = size;
                     eprintln!("application checkpoint exceeds supported size; retaining WAL history (kind={})", self.kind);
                 }
             }
         }
+        if let Some((prepared, length)) = &self.prepared {
+            let index = prepared.position().index;
+            #[cfg(test)]
+            let result = trace_checkpoint(self.kind, index, "install", || {
+                peer.install_checkpoint(prepared)
+            });
+            #[cfg(not(test))]
+            let result = peer.install_checkpoint(prepared);
+            match result {
+                Ok(installed) => {
+                    if installed {
+                        self.checkpoint = index;
+                        // Amortize the next capture over at least twice the current state size.
+                        self.next_interval = self.interval
+                            .max(length.saturating_mul(2).min(128 * 1024 * 1024));
+                        // The retained suffix already includes writes committed during capture.
+                        self.baseline = 0;
+                    }
+                    self.prepared = None;
+                }
+                Err(RaftError::InvalidRequest(error))
+                    if error == "checkpoint requires a settled applied state within the snapshot bound" =>
+                {
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            }
+        }
         if self.worker.is_some() {
             return Ok(());
         }
+        let observed = self.observed;
         let Some((index, size)) = self.due(peer)? else {
             return Ok(());
         };
-        let ticket = peer.prepare_checkpoint()?;
+        let ticket = match peer.prepare_checkpoint() {
+            Ok(ticket) => ticket,
+            // Runtime work such as an in-flight read can still keep this
+            // position unsettled even when no local Ready can be processed.
+            Err(RaftError::InvalidRequest(error))
+                if error == "checkpoint capture requires settled applied state" =>
+            {
+                self.observed = observed;
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
         if ticket.position() != (LogId { index, term }) {
             return Err(storage("checkpoint capture position mismatch"));
         }
@@ -394,10 +418,23 @@ mod tests {
             );
             assert!(admission_policy.due(&peer).unwrap().is_none());
             let mut policy = Policy::new(kind, 1024).unwrap();
+            let term = peer.term();
+            peer.propose(vec![8]).unwrap();
+            assert!(peer.has_ready());
+            policy
+                .maybe_checkpoint_stream(&mut peer, term, |_| -> Result<TestCapture, RaftError> {
+                    panic!("checkpoint started before ready work was applied")
+                })
+                .unwrap();
+            assert!(policy.worker.is_none());
+            peer.process_ready(|_, data| {
+                assert_eq!(data, [8]);
+                Ok(())
+            })
+            .unwrap();
             let releases_before = heap_releases();
             let (started_tx, started_rx) = mpsc::channel();
             let (resume_tx, resume_rx) = mpsc::channel();
-            let term = peer.term();
             policy
                 .maybe_checkpoint_stream(&mut peer, term, move |id| {
                     Ok(move || {
@@ -434,6 +471,7 @@ mod tests {
                 })
                 .unwrap();
             assert!(policy.worker.is_none());
+            assert!(policy.prepared.is_none());
             assert!(
                 heap_releases() > releases_before,
                 "a finished checkpoint capture must hand its freed heap back"
