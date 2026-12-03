@@ -517,6 +517,33 @@ impl LogChunkStore {
         commit: bool,
     ) -> Result<LogOpReply, ObjectError> {
         request.validate()?;
+        if request.op == super::log_op::OP_RETIREMENT_STATUS {
+            #[cfg(feature = "metadata-consensus")]
+            {
+                let owner = super::native_storage_authority::StorageOwner {
+                    volume: request.volume,
+                    chunk: request.chunk,
+                    generation: request.generation,
+                    epoch: request.epoch,
+                    initialization: request.initialization_tag().unwrap().to_vec(),
+                    state: super::native_storage_authority::RETIRED,
+                };
+                self.verify_native_retirement(request.storage_incarnation().unwrap(), &owner)?;
+                return Ok(LogOpReply {
+                    publication_supported: true,
+                    publication_protocol: 5,
+                    publication_payload_limit: self.publication_payload_limit as u64,
+                    storage_hi: request.storage_hi,
+                    storage_lo: request.storage_lo,
+                    retirement_confirmed: true,
+                    ..Default::default()
+                });
+            }
+            #[cfg(not(feature = "metadata-consensus"))]
+            return Err(ObjectError::PreconditionFailed(
+                "native retirement status is unavailable".into(),
+            ));
+        }
         if request.version >= 4 && request.is_mutation() && !self.publication_writes {
             return Err(ObjectError::PreconditionFailed("publication wire writes are disabled".into()));
         }
