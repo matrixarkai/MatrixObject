@@ -13,6 +13,26 @@ fn refused(s: &str) -> ObjectError {
     ObjectError::PreconditionFailed(s.into())
 }
 const LIMIT: usize = 4 * 1024 * 1024;
+
+fn canonical_payload(value: &impl Message, payload: &[u8]) -> bool {
+    const INLINE_CAPACITY: usize = 1024;
+    let length = value.encoded_len();
+    if length != payload.len() {
+        return false;
+    }
+    if length <= INLINE_CAPACITY {
+        let mut inline = [0; INLINE_CAPACITY];
+        let mut output = &mut inline[..length];
+        value.encode_raw(&mut output);
+        debug_assert!(output.is_empty());
+        &inline[..length] == payload
+    } else {
+        let mut output = Vec::with_capacity(length);
+        value.encode_raw(&mut output);
+        output == payload
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Message)]
 pub struct NativeRetirementCheck {
     #[prost(uint64, tag = "1")]
@@ -220,7 +240,7 @@ impl NativeObjectRequest {
         }
         let value =
             Self::decode(bytes).map_err(|_| invalid("invalid native object request protobuf"))?;
-        if value.encode_to_vec() != bytes {
+        if !canonical_payload(&value, bytes) {
             return Err(invalid("noncanonical native object request"));
         }
         value.validate()?;
@@ -243,7 +263,7 @@ impl NativeObjectReply {
         if value.version != 1
             || value.commit_index == 0
             || value.now_ms == 0
-            || value.encode_to_vec() != bytes
+            || !canonical_payload(&value, bytes)
         {
             return Err(invalid("noncanonical native object reply"));
         }
@@ -681,6 +701,33 @@ pub(crate) mod tests {
             2000,
         )
     }
+    #[test]
+    fn native_canonical_payload_checks_exact_content_at_both_sizes() {
+        for length in [0, 63, 1024, 4096] {
+            let read = NativeObjectRead {
+                key: "x".repeat(length),
+                kind: 1,
+                ..Default::default()
+            };
+            let mut payload = read.encode_to_vec();
+            assert!(canonical_payload(&read, &payload));
+            payload[0] ^= 1;
+            assert!(!canonical_payload(&read, &payload));
+        }
+
+        let reply = NativeObjectReply {
+            version: 1,
+            commit_index: 2,
+            now_ms: 3,
+            ..Default::default()
+        };
+        let mut reordered = reply.encode_to_vec();
+        assert!(NativeObjectReply::from_payload(&reordered).is_ok());
+        reordered[..4].rotate_left(2);
+        assert_eq!(NativeObjectReply::decode(reordered.as_slice()).unwrap(), reply);
+        assert!(NativeObjectReply::from_payload(&reordered).is_err());
+    }
+
     #[test]
     fn native_rpc_is_canonical_and_rejects_ambiguous_requests() {
         let request = begin_request("object");
