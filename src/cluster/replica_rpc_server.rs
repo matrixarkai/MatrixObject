@@ -1222,12 +1222,7 @@ fn prepare_rpc_append(
     service.prepare_journal_append(page, offset, data)
 }
 
-fn apply_locked(
-    guard: &mut NodeReplica,
-    request: ReplicaRequest,
-    max_payload_bytes: usize,
-    sync_journal: bool,
-) -> Result<ReplicaReply, ObjectError> {
+fn check_replica_health(guard: &mut NodeReplica) -> Result<(), ObjectError> {
     if guard.health.failed() {
         return Err(ObjectError::Corruption(
             "replica journal failed; restart and recover before serving requests".to_string(),
@@ -1239,6 +1234,16 @@ fn apply_locked(
             return Err(ObjectError::Corruption(error.to_string()));
         }
     }
+    Ok(())
+}
+
+fn apply_locked(
+    guard: &mut NodeReplica,
+    request: ReplicaRequest,
+    max_payload_bytes: usize,
+    sync_journal: bool,
+) -> Result<ReplicaReply, ObjectError> {
+    check_replica_health(guard)?;
     check_page_api_request(guard, &request)?;
     if let ReplicaRequest::JournalControl(command) = request {
         use super::replica_journal_control::{ReplicaJournalControl, ReplicaJournalStatus};

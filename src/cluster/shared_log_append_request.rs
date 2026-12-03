@@ -19,7 +19,12 @@ pub(super) struct SharedLogAppendRequest<'a> {
 }
 impl<'a> SharedLogAppendRequest<'a> {
     pub(super) fn new(request: LogOpRequest, data: &'a [u8]) -> Result<Self, ObjectError> {
-        if request.op != OP_APPEND || !request.data.is_empty() || data.len() > MAX_OP_DATA {
+        if request.op != OP_APPEND
+            || !request.data.is_empty()
+            || data.len() > MAX_OP_DATA
+            || request.retirement_stage != 0
+            || request.retirement_position != 0
+        {
             return Err(ObjectError::InvalidArgument(
                 "invalid shared append frame".into(),
             ));
@@ -44,6 +49,8 @@ impl<'a> SharedLogAppendRequest<'a> {
             initialization_lo,
             storage_hi,
             storage_lo,
+            retirement_stage: _,
+            retirement_position: _,
         } = request;
         let header = LogOpRequest {
             version,
@@ -63,6 +70,8 @@ impl<'a> SharedLogAppendRequest<'a> {
             initialization_lo: 0,
             storage_hi: 0,
             storage_lo: 0,
+            retirement_stage: 0,
+            retirement_position: 0,
         };
         let suffix_message = LogOpRequest {
             version: 0,
@@ -82,6 +91,8 @@ impl<'a> SharedLogAppendRequest<'a> {
             initialization_lo,
             storage_hi,
             storage_lo,
+            retirement_stage: 0,
+            retirement_position: 0,
         };
         let mut prefix = [0; super::wire::HEADER_BYTES + 9 * 12 + 6];
         let mut suffix = [0; 7 * 12];
@@ -276,6 +287,8 @@ mod tests {
                         initialization_lo: value,
                         storage_hi: value,
                         storage_lo: 0,
+                        retirement_stage: 0,
+                        retirement_position: 0,
                     };
                     let frame =
                         SharedLogAppendRequest::new(request.clone(), &data).unwrap();
