@@ -1666,7 +1666,10 @@ pub(super) fn apply_to_meta(
             Ok(reply)
         }
         MetaRequest::ListChunkManifests(request) => {
-            let reply = MetaReply::Manifests(guard.chunk_catalog.list_page(&request)?);
+            let page = guard.chunk_catalog.list_visible_page(&request, |id| {
+                !guard.native_objects.is_unlinked_object_name(id)
+            })?;
+            let reply = MetaReply::Manifests(page);
             crate::cluster::message::check_reply_size(reply.payload_len(), max_payload_bytes)?;
             Ok(reply)
         }

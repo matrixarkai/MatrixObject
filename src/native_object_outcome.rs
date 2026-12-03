@@ -214,7 +214,7 @@ use native_operation::Operation;
 struct NativeDraft {
     state: NativeObjectState,
     publication: Option<crate::chunk_catalog::PreparedChunkPublication>,
-    unlink: Option<(crate::ObjectId, u64)>,
+    unlink: Option<(Option<crate::ObjectId>, u64)>,
     leases: crate::log_chunk_outcome::WriterLeaseTable,
 }
 fn reference(value: &NativeStageRef, before: u64) -> Result<(), ObjectError> {
@@ -591,15 +591,18 @@ impl NativeObjectChange {
                         draft.state.link_object_name(&id, command.expected(), target, after)?;
                     }
                     3 => {
-                        if let Some(canonical) = draft.state.unlink_object_name(&id, command.expected(), after, catalog)? {
+                        let removed = draft.state.unlink_object_name(&id, command.expected(), after, catalog)?;
+                        if let Some(canonical) = &removed {
                             if !service.cluster_features.has(crate::cluster_features::FEATURE_NATIVE_PARTIAL_REPLACEMENT)
                                 || draft.leases.get(&canonical.bucket, &canonical.key).is_some()
                             {
                                 return Err(refused("final native unlink requires retirement capability and no writer lease"));
                             }
+                        }
+                        if removed.is_some() || draft.state.is_unlinked_object_name(&id) {
                             let revision = catalog.revision().checked_add(1)
                                 .ok_or_else(|| refused("chunk catalog revision exhausted"))?;
-                            draft.unlink = Some((canonical, revision));
+                            draft.unlink = Some((removed, revision));
                         }
                     }
                     _ => unreachable!("name mutation already validated"),
@@ -841,7 +844,10 @@ impl NativeObjectChange {
             service.chunk_catalog.install_publication(publication);
         }
         if let Some((id, revision)) = draft.unlink {
-            service.chunk_catalog.restore_entry(&id, None, revision);
+            match id {
+                Some(id) => service.chunk_catalog.restore_entry(&id, None, revision),
+                None => service.chunk_catalog.advance_listing_revision(revision),
+            }
         }
         service.writer_leases = draft.leases;
         service.placement_commit_index = after;

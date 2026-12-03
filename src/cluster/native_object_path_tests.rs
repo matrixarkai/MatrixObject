@@ -1066,8 +1066,24 @@ fn native_names_share_writes_and_pins_through_metadata_restart() {
     let endpoints: Vec<_> = cluster.meta.iter().map(|node| node.address.clone()).collect();
     let mut legacy = RemoteMetaClient::connect_raft_catalog(&endpoints, 72, &MetaClientOptions::default()).unwrap();
     assert_eq!(legacy.read_chunk_manifest("bucket", "source").unwrap(), after.manifest);
+    let listing = crate::object_manifest::ManifestListRequest {
+        version: 2,
+        bucket: "bucket".into(),
+        after: String::new(),
+        limit: 8,
+        expected_revision: Vec::new(),
+        after_bucket: String::new(),
+    };
+    let before_unlink = legacy.list_chunk_manifests(listing.clone()).unwrap();
+    assert!(before_unlink.entries.iter().any(|entry| entry.key == "source"));
     client.unlink_name("bucket", "source", &source).unwrap();
     assert!(matches!(legacy.read_chunk_manifest("bucket", "source"), Err(crate::ObjectError::NotFound(_))));
+    let stale_listing = crate::object_manifest::ManifestListRequest {
+        expected_revision: before_unlink.revision,
+        ..listing.clone()
+    };
+    assert!(matches!(legacy.list_chunk_manifests(stale_listing), Err(crate::ObjectError::PreconditionFailed(_))));
+    assert!(legacy.list_chunk_manifests(listing).unwrap().entries.is_empty());
     drop(legacy);
 
     drop(client);
