@@ -265,6 +265,97 @@ impl NativeObjectClient {
         self.begin_stage(start, ttl_ms)
     }
 
+    /// Admit a fixed-length overwrite of a pinned sealed object. The stage covers every extent
+    /// touched by the range, including the original portions of its boundary extents.
+    pub fn begin_sealed_overwrite(
+        &mut self,
+        pinned: &NativePinnedObject,
+        offset: u64,
+        length: usize,
+        holder: &str,
+        nonce: [u8; 32],
+        ttl_ms: u64,
+    ) -> Result<NativeStageHandle, NativeObjectError> {
+        let (range, _) = Self::sealed_overwrite_span(&pinned.manifest, offset, length)?;
+        self.check_pin(&pinned.pin)?;
+        self.begin_partial_replacement(&pinned.manifest, range, holder, nonce, ttl_ms)
+    }
+
+    /// Write or resume the exact overwrite admitted by `begin_sealed_overwrite`. A retry uses
+    /// the same pinned generation, stage nonce, offset and payload.
+    pub fn write_sealed_overwrite(
+        &mut self,
+        pinned: &NativePinnedObject,
+        stage: &mut NativeStageHandle,
+        offset: u64,
+        payload: &[u8],
+        group: &str,
+    ) -> Result<(), NativeObjectError> {
+        let (range, indexes) = Self::sealed_overwrite_span(&pinned.manifest, offset, payload.len())?;
+        let header = stage.start.header()?;
+        if stage.start.kind != STAGE_REPLACE_RANGE
+            || stage.start.base_length != range.start || stage.start.replace_end != range.end
+            || stage.start.expected_manifest_digest != pinned.pin.manifest_digest
+            || header.bucket != pinned.manifest.bucket || header.key != pinned.manifest.key
+            || stage.chunks.len() > indexes.len()
+        {
+            return Err(invalid("native overwrite does not match its admitted range").into());
+        }
+        self.check_pin(&pinned.pin)?;
+        let end = offset + payload.len() as u64;
+        for (part, index) in indexes.enumerate() {
+            let extent = &pinned.manifest.extents[index];
+            let extent_end = extent.object_offset + extent.length;
+            let start = offset.max(extent.object_offset);
+            let stop = end.min(extent_end);
+            let patch = &payload[(start - offset) as usize..(stop - offset) as usize];
+            let body = if start == extent.object_offset && stop == extent_end {
+                Cow::Borrowed(patch)
+            } else {
+                let length = usize::try_from(extent.length)
+                    .map_err(|_| invalid("native overwrite extent exceeds addressable length"))?;
+                let mut original = self.read_range(pinned, extent.object_offset, length)?;
+                original[(start - extent.object_offset) as usize..(stop - extent.object_offset) as usize]
+                    .copy_from_slice(patch);
+                Cow::Owned(original)
+            };
+            let chunk = match stage.chunks.get(part) {
+                Some(chunk) => {
+                    let destination = chunk.extent.as_ref().ok_or_else(|| invalid("native overwrite allocation is incomplete"))?;
+                    if destination.object_offset != extent.object_offset || destination.length != extent.length {
+                        return Err(invalid("native overwrite allocation does not match its source extent").into());
+                    }
+                    chunk.clone()
+                }
+                None => self.allocate(stage, group, extent.length)?,
+            };
+            let write_nonce = u128::from(chunk.allocation_id).to_le_bytes();
+            self.write_sealed_chunk(stage, &chunk, &body, write_nonce)?;
+        }
+        Ok(())
+    }
+
+    fn sealed_overwrite_span(
+        manifest: &ChunkManifest,
+        offset: u64,
+        length: usize,
+    ) -> Result<(std::ops::Range<u64>, std::ops::Range<usize>), ObjectError> {
+        let end = offset.checked_add(length as u64).filter(|&end| end <= manifest.length && end > offset)
+            .ok_or_else(|| invalid("native overwrite must fit a nonempty sealed object range"))?;
+        let first = manifest.extents.partition_point(|extent| extent.object_offset <= offset)
+            .checked_sub(1).ok_or_else(|| invalid("native overwrite range has no source extent"))?;
+        let after = manifest.extents.partition_point(|extent| extent.object_offset < end);
+        let extents = manifest.extents.get(first..after)
+            .ok_or_else(|| invalid("native overwrite range is inconsistent with its source extents"))?;
+        let last = extents.last().ok_or_else(|| invalid("native overwrite range has no source extent"))?;
+        if extents.iter().any(|extent| extent.flags & CHUNK_FLAG_SEALED == 0) {
+            return Err(invalid("native overwrite requires sealed source extents"));
+        }
+        let extent_end = last.object_offset.checked_add(last.length)
+            .ok_or_else(|| invalid("native overwrite source extent exceeds object range"))?;
+        Ok((extents[0].object_offset..extent_end, first..after))
+    }
+
     fn begin_stage(
         &mut self,
         start: NativeStageStart,
