@@ -515,27 +515,32 @@ fn measure_native_pin_deadline_discovery() {
                 .unwrap();
         }
         for (now, expected) in [(2000, 0), (3000, 4)] {
-            for indexed in [false, true] {
+            for mode in ["scan", "range", "forward"] {
                 allocation_measurement::start();
                 let started = Instant::now();
                 for _ in 0..REPEATS {
                     let state = black_box(&state);
-                    let due = if indexed {
-                        state.expired_pins(now).take(4).count()
-                    } else {
-                        state
-                            .pins
+                    let due = match mode {
+                        "scan" => state.pins
                             .values()
                             .filter(|pin| pin.expires_at_ms <= now)
                             .take(4)
-                            .count()
+                            .count(),
+                        "range" => state.pin_deadlines
+                            .get_min()
+                            .filter(|&&(expiry, _)| expiry <= now)
+                            .into_iter()
+                            .flat_map(|_| state.pin_deadlines.range(..=(now, u64::MAX)))
+                            .take(4)
+                            .count(),
+                        _ => state.expired_pins(now).take(4).count(),
                     };
                     assert_eq!(black_box(due), expected);
                 }
                 let elapsed = started.elapsed();
                 let (allocations, _) = allocation_measurement::finish();
                 eprintln!(
-                    "NATIVE_PIN_DEADLINE_DISCOVERY pins={count} due={expected} indexed={indexed} repeats={REPEATS} elapsed_ns={} allocations={allocations}",
+                    "NATIVE_PIN_DEADLINE_DISCOVERY pins={count} due={expected} mode={mode} repeats={REPEATS} elapsed_ns={} allocations={allocations}",
                     elapsed.as_nanos()
                 );
             }
@@ -608,7 +613,8 @@ impl NativeObjectState {
             .get_min()
             .filter(|&&(expiry, _)| expiry <= now)
             .into_iter()
-            .flat_map(move |_| self.pin_deadlines.range(..=(now, u64::MAX)))
+            .flat_map(move |_| self.pin_deadlines.iter())
+            .take_while(move |&&(expiry, _)| expiry <= now)
             .map(|&(expiry, id)| (id, expiry))
     }
 
