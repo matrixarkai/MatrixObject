@@ -92,6 +92,19 @@ impl RemoteMetaClient {
     ) -> Result<Vec<crate::chunk_manifest::ChunkExtent>, ObjectError> {
         let page_bytes = options.page_bytes as u64;
         let stripes = crate::chunk_object::plan_stripes(data.len() as u64, page_bytes, stripe_bytes)?;
+        self.write_planned_chunk_stripes(bucket, key, data, options, &stripes, base_offset)
+    }
+
+    fn write_planned_chunk_stripes(
+        &mut self,
+        bucket: &str,
+        key: &str,
+        data: &[u8],
+        options: &ObjectWriteOptions,
+        stripes: &[crate::chunk_object::Stripe],
+        base_offset: u64,
+    ) -> Result<Vec<crate::chunk_manifest::ChunkExtent>, ObjectError> {
+        let page_bytes = options.page_bytes as u64;
         let mut extents = Vec::with_capacity(stripes.len());
         if !stripes.is_empty() {
             let count = options.target_groups.min(stripes.len() as u32).max(1) as usize;
@@ -188,6 +201,67 @@ impl RemoteMetaClient {
             }
         }
         Ok(extents)
+    }
+
+    /// Replace a fixed-length range of a paged object using fresh stripe allocations. The
+    /// generation check publishes the new stripe map atomically, and unaffected extents are reused.
+    pub fn overwrite_chunk_object_range(
+        &mut self,
+        expected: &crate::chunk_manifest::ChunkManifest,
+        offset: u64,
+        data: &[u8],
+        options: &ObjectWriteOptions,
+    ) -> Result<crate::chunk_manifest::ChunkManifest, ChunkWriteFailure> {
+        let before = ChunkWriteFailure::BeforePublication;
+        self.check_operation_deadline().map_err(before)?;
+        expected.validate().map_err(before)?;
+        let invalid = |message: &str| before(ObjectError::InvalidArgument(message.into()));
+        if expected.deleted || expected.kind != crate::chunk_manifest::CHUNK_KIND_PAGED
+            || expected.page_bytes != options.page_bytes as u64
+            || expected.length > options.max_object_bytes as u64
+        {
+            return Err(invalid("overwrite requires a live paged object and its original page size"));
+        }
+        let end = offset.checked_add(data.len() as u64)
+            .filter(|&end| end > offset && end <= expected.length)
+            .ok_or_else(|| invalid("overwrite range must be nonempty and inside the object"))?;
+        let generation = expected.generation.checked_add(1)
+            .ok_or_else(|| invalid("object generation exhausted"))?;
+        let first = expected.extents.partition_point(|extent| extent.object_offset <= offset) - 1;
+        let after_last = expected.extents.partition_point(|extent| extent.object_offset < end);
+        let affected = &expected.extents[first..after_last];
+        let base = affected[0].object_offset;
+        let last = &affected[affected.len() - 1];
+        let limit = last.object_offset + last.length;
+        let stripes: Vec<_> = affected.iter().map(|extent| crate::chunk_object::Stripe {
+            object_offset: extent.object_offset - base,
+            length: extent.length,
+        }).collect();
+        let merged;
+        let payload = if offset == base && end == limit {
+            data
+        } else {
+            let mut covering = Vec::with_capacity((limit - base) as usize);
+            if base < offset {
+                covering.extend(self.read_chunk_object_range(expected, base, offset - base, options).map_err(before)?);
+            }
+            covering.extend_from_slice(data);
+            if end < limit {
+                covering.extend(self.read_chunk_object_range(expected, end, limit - end, options).map_err(before)?);
+            }
+            merged = covering;
+            merged.as_slice()
+        };
+        let replacement = self.write_planned_chunk_stripes(
+            &expected.bucket, &expected.key, payload, options, &stripes, base,
+        ).map_err(before)?;
+        self.check_operation_deadline().map_err(before)?;
+        let mut manifest = expected.clone();
+        manifest.generation = generation;
+        manifest.modified_ms = unix_ms();
+        manifest.extents.splice(first..after_last, replacement);
+        let outcome = crate::chunk_catalog::ChunkOutcome::decide(Some(expected.clone()), manifest).map_err(before)?;
+        self.publish_chunk_outcome(&expected.bucket, &expected.key, outcome)
     }
 }
 
