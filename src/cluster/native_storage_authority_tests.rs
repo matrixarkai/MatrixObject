@@ -59,8 +59,20 @@ fn ready_and_retired_namespaces_cannot_be_recreated_or_reassigned() {
     a.begin(owner(), true).unwrap();
     let mut wrong = owner();
     wrong.generation = 2;
-    assert!(a.begin(wrong, true).is_err());
-    a.retire(3, 11).unwrap();
+    assert!(a.begin(wrong.clone(), true).is_err());
+    let incarnation = a.incarnation().unwrap();
+    assert!(a.retire(incarnation, &wrong, true).is_err());
+    let mut wrong = owner();
+    wrong.epoch += 1;
+    assert!(a.retire(incarnation, &wrong, true).is_err());
+    let mut wrong = owner();
+    wrong.initialization[0] ^= 1;
+    assert!(a.retire(incarnation, &wrong, true).is_err());
+    let mut replaced = incarnation;
+    replaced[0] ^= 1;
+    assert!(a.retire(replaced, &owner(), true).is_err());
+    a.authorize(3, 11, 1, [7; 16]).unwrap();
+    a.retire(incarnation, &owner(), true).unwrap();
     assert!(a.authorize(3, 11, 1, [7; 16]).is_err());
     assert!(a.begin(owner(), false).is_err());
     drop(a);
@@ -70,15 +82,27 @@ fn ready_and_retired_namespaces_cannot_be_recreated_or_reassigned() {
     // A reservation can reach durable storage before its first file is created.
     let pending = Directory::new();
     let mut a = NativeStorageAuthority::open(&pending.0).unwrap();
+    let incarnation = a.incarnation().unwrap();
     a.begin(owner(), false).unwrap();
     drop(a);
     let mut a = NativeStorageAuthority::open(&pending.0).unwrap();
-    a.retire(3, 11).unwrap();
+    a.retire(incarnation, &owner(), false).unwrap();
     drop(a);
     let mut a = NativeStorageAuthority::open(&pending.0).unwrap();
-    a.retire(3, 11).unwrap();
+    a.retire(incarnation, &owner(), false).unwrap();
     assert!(a.begin(owner(), false).is_err());
     assert!(a.authorize(3, 11, 1, [7; 16]).is_err());
+
+    let missing = Directory::new();
+    let mut a = NativeStorageAuthority::open(&missing.0).unwrap();
+    let incarnation = a.incarnation().unwrap();
+    assert!(a.retire(incarnation, &owner(), true).is_err());
+    assert!(!a.contains(3, 11));
+    a.retire(incarnation, &owner(), false).unwrap();
+    drop(a);
+    let mut a = NativeStorageAuthority::open(&missing.0).unwrap();
+    assert!(a.begin(owner(), false).is_err());
+    a.retire(incarnation, &owner(), false).unwrap();
 }
 #[test]
 fn unowned_existing_files_cannot_be_adopted_as_native_members() {
