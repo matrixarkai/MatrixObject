@@ -853,6 +853,26 @@ fn sealed_partial_replacement_preserves_prefix_suffix_and_pinned_view() {
     assert!(restored.next_published_retirement(0, false, &catalog).is_none());
 }
 
+#[test]
+fn native_names_roundtrip_with_native_snapshot_and_keep_their_anchor() {
+    let catalog = catalog();
+    let canonical = old_manifest().object_id();
+    let alias = crate::ObjectId::new(canonical.bucket.clone(), "alternate");
+    let mut state = NativeObjectState::default();
+    let primary = state.register_object_name(canonical.clone(), &catalog, 10).unwrap();
+    let binding = state.link_object_name(&canonical, primary, alias.clone(), 11).unwrap();
+    state.unlink_object_name(&canonical, primary, 12).unwrap();
+    let encoded = state.to_bytes().unwrap();
+    assert!(state.image_size_bound() >= encoded.len());
+    let reopened = NativeObjectState::from_bytes(&encoded).unwrap();
+    reopened.validate_snapshot(&catalog, 12).unwrap();
+    assert!(reopened.resolve_object_name(canonical.clone()).is_err());
+    assert_eq!(reopened.resolve_registered_name(&alias), Some((binding, &canonical)));
+    assert_eq!(reopened.resolve_object_name(alias.clone()).unwrap(), canonical);
+    assert!(reopened.validate_snapshot(&ChunkCatalog::default(), 12).is_err());
+    assert_eq!(reopened.to_bytes().unwrap(), encoded);
+}
+
 pub(crate) fn many_extent_manifest() -> ChunkManifest {
     let mut m = old_manifest();
     m.extents.clear();
