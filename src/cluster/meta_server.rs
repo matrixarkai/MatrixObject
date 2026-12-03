@@ -797,6 +797,16 @@ fn frame_response(
                 encode_failure(StatusCode::for_error(&err), &err.to_string())
             }
             Ok(request) => {
+                if options.tls.is_none()
+                    && matches!(&request, MetaRequest::NativeObject(command)
+                        if command.read.as_ref().is_some_and(|read| read.kind == 6))
+                {
+                    counters.failures.fetch_add(1, Ordering::Relaxed);
+                    return encode_failure(
+                        StatusCode::PreconditionFailed,
+                        "retirement discovery requires authenticated metadata transport",
+                    );
+                }
                 match apply(meta, request, options.max_payload_bytes).and_then(|reply| {
                     crate::cluster::message::check_reply_size(
                         reply.payload_len(),

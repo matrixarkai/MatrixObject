@@ -699,6 +699,26 @@ impl NativeObjectState {
     pub fn retired_stage_count(&self) -> usize {
         self.retired_stages.len()
     }
+
+    pub(crate) fn next_retired_allocation(
+        &self,
+        stage_id: u64,
+        allocation_id: u64,
+    ) -> Option<(u64, u64, Option<&NativeOwnedChunk>)> {
+        if let Some(retired) = self.retired_stages.get(&stage_id) {
+            let chunks = &retired.stage.chunks;
+            let next = match chunks.binary_search_by_key(&allocation_id, |chunk| chunk.allocation_id) {
+                Ok(index) => index + 1,
+                Err(index) => index,
+            };
+            if let Some(chunk) = chunks.get(next) {
+                return Some((stage_id, retired.position, Some(chunk.as_ref())));
+            }
+        }
+        use std::ops::Bound::{Excluded, Unbounded};
+        let (id, retired) = self.retired_stages.range((Excluded(stage_id), Unbounded)).next()?;
+        Some((*id, retired.position, retired.stage.chunks.front().map(Arc::as_ref)))
+    }
     pub fn stage_count(&self) -> usize {
         self.stages.len()
     }
