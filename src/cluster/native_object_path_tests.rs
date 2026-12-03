@@ -609,6 +609,7 @@ fn measure_native_publication_at_growing_catalogs() {
 #[test]
 #[ignore = "release-mode publication benchmark with two independent six-process clusters"]
 fn measure_native_publication_at_interleaved_catalogs() {
+    let compare_placement = std::env::var_os("MATRIXOBJECT_NATIVE_COMPARE_PLACEMENT").is_some();
     let large_corpus = std::env::var("MATRIXOBJECT_NATIVE_TEST_LARGE_CORPUS")
         .map(|value| value.parse().unwrap())
         .unwrap_or(8192);
@@ -639,7 +640,11 @@ fn measure_native_publication_at_interleaved_catalogs() {
         #[cfg(not(target_os = "linux"))]
         { (0u64, 0u64) }
     };
-    let publish = |client: &mut NativeObjectClient, index: usize, separate: bool, trace_write: bool| {
+    let publish = |client: &mut NativeObjectClient,
+                   index: usize,
+                   separate: bool,
+                   trace_write: bool,
+                   automatic: bool| {
         let body = [71; BODY_BYTES];
         let key = format!("paired-object-{index:08}");
         let attempt = (index as u128 + 1).to_le_bytes();
@@ -649,7 +654,11 @@ fn measure_native_publication_at_interleaved_catalogs() {
         let mut stage = client.begin("bucket", &key, "writer", nonce, body.len() as u64, None, 120_000).unwrap();
         let begun = Instant::now();
         let begin_alloc = alloc_snapshot();
-        let owned = client.allocate(&mut stage, "native-group", body.len() as u64).unwrap();
+        let owned = if automatic {
+            client.allocate_placed(&mut stage, BODY_BYTES as u64).unwrap()
+        } else {
+            client.allocate(&mut stage, "native-group", BODY_BYTES as u64).unwrap()
+        };
         let writing = Instant::now();
         let allocate_alloc = alloc_snapshot();
         let mut write_timings = [Duration::ZERO; 4];
@@ -679,7 +688,7 @@ fn measure_native_publication_at_interleaved_catalogs() {
     let large = Cluster::new();
     let mut large_client = large.client();
     for index in 0..sizes[1] {
-        publish(&mut large_client, index, false, false);
+        publish(&mut large_client, index, false, false, false);
         if (index + 1) % 1024 == 0 {
             eprintln!("NATIVE_INTERLEAVED_PREFILL objects={}", index + 1);
         }
@@ -687,7 +696,7 @@ fn measure_native_publication_at_interleaved_catalogs() {
     let small = Cluster::new();
     let mut small_client = small.client();
     for index in 0..sizes[0] {
-        publish(&mut small_client, index, false, false);
+        publish(&mut small_client, index, false, false, false);
     }
     if force_overlap {
         for node in small.meta.iter().chain(&large.meta) {
@@ -706,7 +715,10 @@ fn measure_native_publication_at_interleaved_catalogs() {
     #[cfg(target_os = "linux")]
     let mut phase_allocations = [[(0, 0); 4]; 2];
     let separate = std::env::var_os("MATRIXOBJECT_NATIVE_SEPARATE_PUBLICATION").is_some();
+    let mut placement_allocations = [[(0, 0); 2]; 2];
     for pair in 0..PAIRS {
+        // Use the same path in both clusters and balance both paths across cluster order.
+        let automatic = compare_placement && pair % 4 >= 2;
         for cohort in [pair % 2, 1 - pair % 2] {
             if trace_samples {
                 wall_spans[cohort][pair].0 = crate::cluster::consensus_checkpoint::checkpoint_clock_ns();
@@ -714,7 +726,7 @@ fn measure_native_publication_at_interleaved_catalogs() {
             #[cfg(target_os = "linux")]
             allocation_measurement::start();
             let (timings, _allocation_boundaries, write_timings) =
-                publish(clients[cohort], sizes[cohort] + pair, separate, trace_samples);
+                publish(clients[cohort], sizes[cohort] + pair, separate, trace_samples, automatic);
             if trace_samples {
                 write_samples[cohort][pair] = write_timings;
                 wall_spans[cohort][pair].1 = crate::cluster::consensus_checkpoint::checkpoint_clock_ns();
@@ -735,6 +747,12 @@ fn measure_native_publication_at_interleaved_catalogs() {
                     previous = current;
                 }
             }
+            if compare_placement {
+                let [begin, allocate, _] = _allocation_boundaries;
+                let costs = &mut placement_allocations[cohort][usize::from(automatic)];
+                costs.0 += allocate.0 - begin.0;
+                costs.1 += allocate.1 - begin.1;
+            }
             for (phase, elapsed) in timings.into_iter().enumerate() {
                 samples[cohort][phase][pair] = elapsed;
             }
@@ -744,6 +762,29 @@ fn measure_native_publication_at_interleaved_catalogs() {
         }
     }
     let sample_end = trace_checkpoints.then(crate::cluster::consensus_checkpoint::checkpoint_clock_ns);
+    if compare_placement {
+        for (cohort, corpus) in sizes.into_iter().enumerate() {
+            for (mode, name) in ["explicit", "automatic"].into_iter().enumerate() {
+                let (calls, requested) = placement_allocations[cohort][mode];
+                for phase in [0, 2] {
+                    let mut times: Vec<_> = samples[cohort][phase]
+                        .iter()
+                        .enumerate()
+                        .filter(|(pair, _)| pair % 4 / 2 == mode)
+                        .map(|(_, &elapsed)| elapsed)
+                        .collect();
+                    times.sort_unstable();
+                    let count = times.len();
+                    assert_eq!(count, PAIRS / 2);
+                    let percentile = |p: usize| times[(count * p).div_ceil(100) - 1];
+                    eprintln!(
+                        "NATIVE_PLACEMENT_COST corpus={corpus} mode={name} phase={} samples={count} p50_ns={} p95_ns={} p99_ns={} allocation_phase_calls={calls} allocation_phase_requested={requested}",
+                        PHASES[phase], percentile(50), percentile(95), percentile(99),
+                    );
+                }
+            }
+        }
+    }
     #[cfg(target_os = "linux")]
     for (cohort, cluster) in [&small, &large].into_iter().enumerate() {
         let (data, metadata) = cluster_write_bytes(cluster);
