@@ -338,6 +338,39 @@ fn resident_cache_cold_reads_and_raw_transfer_preserve_discard_and_head_checksum
     .is_err());
 }
 #[test]
+fn small_missing_page_repair_replays_before_the_next_checkpoint() {
+    use crate::cluster::state_install::StateInstall;
+
+    let dir = Directory::new();
+    let path = dir.journal();
+    let payload = vec![0x51; 8192];
+    let mut source = MatrixReplicaService::new();
+    source.set_keep_ec_sidecar(false);
+    source.write_chunk(page(0), 0, &payload).unwrap();
+    let head = source.head_chunk(&page(0)).unwrap();
+    {
+        let replica = server(&path, 512, 2, 65536, 32);
+        let node = &replica.replica;
+        let epoch = || node.lock().unwrap().journal.as_ref().unwrap().status().unwrap().published_epoch;
+        let before = epoch();
+        let token = "small-page-repair".to_string();
+        let mut append = StateInstall::command(2, token.clone());
+        append.data = payload.clone();
+        for request in [
+            StateInstall::begin(token.clone(), &page(0), None, &head, payload.len() as u64),
+            append,
+            StateInstall::command(3, token),
+        ] {
+            apply(node, ReplicaRequest::StateInstall(request), MAX_PAYLOAD_BYTES).unwrap();
+        }
+        assert_eq!(epoch(), before);
+        assert_eq!(read(node, 0, 0, payload.len() as u64).data, payload);
+    }
+    let replica = server(&path, 512, 2, 65536, 32);
+    assert_eq!(read(&replica.replica, 0, 0, payload.len() as u64).data, payload);
+}
+
+#[test]
 fn resident_cache_repair_replaces_corrupt_cold_data_and_keeps_siblings_after_restart() {
     use crate::cluster::state_install::StateInstall;
     use std::os::unix::fs::FileExt;

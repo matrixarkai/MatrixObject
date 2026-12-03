@@ -81,6 +81,14 @@ pub(super) trait ReplicaJournalBackend: Send {
     fn checkpoint_for_install(&mut self, service: &MatrixReplicaService) -> io::Result<()> {
         self.checkpoint(service)
     }
+    fn persist_new_page_install(
+        &mut self,
+        _service: &mut MatrixReplicaService,
+        _page: &crate::PageId,
+        _state: &crate::PageState,
+    ) -> io::Result<bool> {
+        Ok(false)
+    }
     fn checkpoint_page_install(
         &mut self,
         service: &MatrixReplicaService,

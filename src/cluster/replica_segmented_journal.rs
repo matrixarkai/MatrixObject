@@ -1050,6 +1050,24 @@ impl ReplicaJournalBackend for SegmentedReplicaJournal {
         }
         self.install(service)
     }
+    fn persist_new_page_install(
+        &mut self,
+        service: &mut MatrixReplicaService,
+        page: &crate::PageId,
+        state: &crate::PageState,
+    ) -> io::Result<bool> {
+        // Bound outcome construction even for payloads with many short patches.
+        const MAX_INSTALL_PAYLOAD: usize = 64 * 1024;
+        if state.data.len() > MAX_INSTALL_PAYLOAD {
+            return Ok(false);
+        }
+        self.page_namespace_available(&page.chunk_id).map_err(invalid)?;
+        let outcome = PageOutcome::between(page, None, state).map_err(invalid)?;
+        service.mark_metadata_mutation();
+        let context = self.capture_context(service);
+        self.append_owned(outcome, context, true)?;
+        Ok(true)
+    }
     fn checkpoint_page_install(
         &mut self,
         service: &MatrixReplicaService,
