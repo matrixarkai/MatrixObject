@@ -1570,6 +1570,13 @@ fn reusable_native_request_frame_matches_fresh_payload_encoding() {
 
 /// Lay out a complete success frame.
 pub fn encode_meta_reply(reply: &MetaReply) -> Vec<u8> {
+    if let MetaReply::NativeObject(native) = reply {
+        let length = native.encoded_len();
+        let mut frame = Vec::with_capacity(crate::cluster::wire::HEADER_BYTES + length);
+        crate::cluster::wire::put_header(&mut frame, StatusCode::Ok as u8, length);
+        native.encode_raw(&mut frame);
+        return frame;
+    }
     let manifest_length = match reply {
         MetaReply::ManifestRoutes { manifest, routes, publication_fence } =>
             Some(manifest_route_encoding::single_len(manifest, routes, *publication_fence)),
@@ -1598,6 +1605,20 @@ pub fn encode_meta_reply(reply: &MetaReply) -> Vec<u8> {
     crate::cluster::wire::put_header(&mut frame, status as u8, payload.len());
     frame.extend_from_slice(&payload);
     frame
+}
+
+#[cfg(test)]
+#[test]
+fn native_reply_frame_matches_fresh_payload_encoding() {
+    let reply = MetaReply::NativeObject(super::native_object_commands::NativeObjectReply {
+        commit_index: 42,
+        ..Default::default()
+    });
+    let payload = reply.encode_payload();
+    let mut expected = Vec::new();
+    crate::cluster::wire::put_header(&mut expected, StatusCode::Ok as u8, payload.len());
+    expected.extend_from_slice(&payload);
+    assert_eq!(encode_meta_reply(&reply), expected);
 }
 
 #[cfg(test)]
