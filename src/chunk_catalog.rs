@@ -241,6 +241,13 @@ impl ChunkCatalog {
         self.apply_manifest(after.object_id(), outcome.before.as_ref(), Cow::Borrowed(after))
     }
 
+    #[cfg(feature = "metadata-consensus")]
+    pub(crate) fn apply_owned(&mut self, outcome: ChunkOutcome) -> Result<bool, ObjectError> {
+        outcome.validate()?;
+        let after = outcome.after.ok_or_else(|| invalid("a chunk outcome has no new manifest"))?;
+        self.apply_manifest(after.object_id(), outcome.before.as_ref(), Cow::Owned(after))
+    }
+
     pub(crate) fn prepare_publication(
         &self,
         id: &ObjectId,

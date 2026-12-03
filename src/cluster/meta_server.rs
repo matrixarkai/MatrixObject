@@ -1217,7 +1217,7 @@ pub(super) fn apply_with_groups(
     if let MetaRequest::PublishChunkManifest(outcome) = &request {
         return match super::chunk_manifest_command::prepare(service, outcome)? {
             super::chunk_manifest_command::Decision::Change(outcome, manifest) => {
-                super::chunk_manifest_command::apply(service, &outcome)?;
+                super::chunk_manifest_command::apply(service, outcome)?;
                 Ok(MetaReply::ChunkManifest(manifest))
             }
             super::chunk_manifest_command::Decision::Unchanged(manifest) => Ok(MetaReply::ChunkManifest(manifest)),

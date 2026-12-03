@@ -216,4 +216,14 @@ fn a_page_cut_short_or_the_wrong_number_of_pages_is_refused() {
     assert!(verify_and_cut(extent, 8, read, digest_page, &[page(0), &page(1)[..7], page(2)]).is_err());
     // a page in the wrong place
     assert!(verify_and_cut(extent, 8, read, digest_page, &[page(1), page(0), page(2)]).is_err());
+
+    let partial = plan_read(&stored.manifest, 3, 17).unwrap();
+    let mut output = Vec::with_capacity(18);
+    output.push(42);
+    verify_and_cut_into(extent, 8, &partial[0], digest_page, &[page(0), page(1), page(2)], &mut output).unwrap();
+    assert_eq!(output[0], 42);
+    assert_eq!(&output[1..], &data[3..20]);
+    let before = output.clone();
+    assert!(verify_and_cut_into(extent, 8, &partial[0], digest_page, &[page(1), page(0), page(2)], &mut output).is_err());
+    assert_eq!(output, before);
 }

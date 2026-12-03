@@ -486,7 +486,9 @@ impl RemoteMetaClient {
             self.cache_group_connection(extent.group.clone(), route, client);
             let digest_page = if read.digest_page { fetched.pop() } else { None };
             let slices: Vec<&[u8]> = fetched.iter().map(|page| page.as_slice()).collect();
-            out.extend(crate::chunk_object::verify_and_cut(extent, page_bytes, &read, digest_page.as_deref(), &slices)?);
+            crate::chunk_object::verify_and_cut_into(
+                extent, page_bytes, &read, digest_page.as_deref(), &slices, &mut out,
+            )?;
         }
         Ok(out)
     }
