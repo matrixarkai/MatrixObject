@@ -301,6 +301,10 @@ impl Policy {
             match result {
                 Ok(installed) => {
                     if installed {
+                        #[cfg(test)]
+                        if std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_CHECKPOINTS").is_some() {
+                            eprintln!("NATIVE_CHECKPOINT_INSTALLED {} {index}", self.kind);
+                        }
                         self.checkpoint = index;
                         // Amortize the next capture over at least twice the current state size.
                         self.next_interval = self.interval

@@ -898,6 +898,76 @@ fn measure_native_publication_at_interleaved_catalogs() {
     }
 }
 
+#[test]
+#[ignore = "six-process metadata checkpoint and failover acceptance"]
+fn native_checkpoint_recovers_pins_and_stages_across_leader_failover() {
+    use crate::cluster::native_object_commands::{NativeObjectRead, NativeObjectRequest};
+
+    assert!(std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_CHECKPOINTS").is_some());
+    assert!(std::env::var_os("MATRIXOBJECT_NATIVE_FORCE_CHECKPOINT_OVERLAP").is_some());
+    let mut cluster = Cluster::new();
+    let endpoints: Vec<_> = cluster.meta.iter().map(|node| node.address.clone()).collect();
+    let leader = || {
+        let mut meta = RemoteMetaClient::connect_raft_catalog(
+            &endpoints, 71, &MetaClientOptions::default(),
+        ).unwrap();
+        meta.native_object(NativeObjectRequest::query(NativeObjectRead {
+            kind: 4,
+            ..Default::default()
+        })).unwrap();
+        endpoints.iter().position(|address| address == meta.endpoint()).unwrap()
+    };
+    let mut client = cluster.client();
+    let mut published = client.begin("bucket", "checkpoint-visible", "writer", [1; 32], 4, None, 120_000).unwrap();
+    let chunk = client.allocate(&mut published, "native-group", 4).unwrap();
+    client.write_sealed_chunk(&published, &chunk, b"base", [1; 16]).unwrap();
+    client.publish(&published, false).unwrap();
+    let pin = client.pin("bucket", "checkpoint-visible", 120_000).unwrap();
+    let pending = client.begin("bucket", "checkpoint-pending", "writer", [2; 32], 4, None, 120_000).unwrap();
+    let installed = |node: &ServerProcess| {
+        std::fs::read_to_string(node.root.join("process.stderr")).unwrap()
+            .lines()
+            .filter_map(|line| line.strip_prefix("NATIVE_CHECKPOINT_INSTALLED 1 "))
+            .filter_map(|index| index.parse::<u64>().ok())
+            .max()
+            .unwrap_or_default()
+    };
+    let prior = cluster.meta.iter().map(installed).max().unwrap();
+    for node in &cluster.meta {
+        std::fs::write(node.root.join("benchmark-checkpoints"), []).unwrap();
+    }
+    for id in 3u8..35 {
+        let key = format!("checkpoint-trigger-{id}");
+        client.begin("bucket", &key, "writer", [id; 32], 4, None, 120_000).unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !cluster.meta.iter().all(|node| installed(node) > prior) {
+        assert!(Instant::now() < deadline, "metadata voters did not install a new checkpoint");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let original = leader();
+    cluster.meta[original].halt();
+    let mut client = cluster.client();
+    let replacement = leader();
+    assert_ne!(replacement, original);
+    assert_eq!(client.read_range(&pin, 0, 4).unwrap(), b"base");
+    let mut recovered = client.recover_stage("bucket", "checkpoint-pending", "writer", [2; 32]).unwrap();
+    assert_eq!(recovered.revision, pending.revision);
+    let chunk = client.allocate(&mut recovered, "native-group", 4).unwrap();
+    client.write_sealed_chunk(&recovered, &chunk, b"next", [2; 16]).unwrap();
+    client.publish(&recovered, false).unwrap();
+
+    cluster.meta[original].restart();
+    cluster.meta[replacement].halt();
+    let mut client = cluster.client();
+    assert_eq!(client.read_range(&pin, 0, 4).unwrap(), b"base");
+    let next = client.pin("bucket", "checkpoint-pending", 120_000).unwrap();
+    assert_eq!(client.read_range(&next, 0, 4).unwrap(), b"next");
+    client.close_pin(&next).unwrap();
+    client.close_pin(&pin).unwrap();
+}
+
 fn verify_native_drain(cluster: &Cluster, client: &mut NativeObjectClient) {
     let contents = b"sealed";
     let len = contents.len() as u64;
