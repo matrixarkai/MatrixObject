@@ -41,7 +41,7 @@ pub struct NativeObjectRequest {
     pub ttl_ms: u64,
     #[prost(
         oneof = "crate::native_object_outcome::native_operation::Operation",
-        tags = "3,4,5,6,7,8,9,10,11,12,13"
+        tags = "3,4,5,6,7,8,9,10,11,12,13,15"
     )]
     pub operation: Option<Operation>,
     #[prost(message, optional, tag = "14")]
@@ -145,6 +145,9 @@ impl NativeObjectRequest {
             return Err(invalid("noncanonical native object request"));
         }
         value.validate()?;
+        if matches!(value.operation, Some(Operation::ForgetEmptyStage(_))) {
+            return Err(invalid("native stage retirement is internal"));
+        }
         Ok(value)
     }
 }
@@ -479,6 +482,7 @@ pub(super) fn prepare(
         }
         Operation::Abort(_)
         | Operation::ExpireStage(_)
+        | Operation::ForgetEmptyStage(_)
         | Operation::ClosePin(_)
         | Operation::ExpirePin(_)
         | Operation::ReleaseWriter(_) => {}

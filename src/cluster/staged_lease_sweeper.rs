@@ -2,7 +2,9 @@
 // Copyright 2026 MatrixArkAI
 //! Select a bounded set of expired ownership records, without mutating state.
 use super::native_object_commands::NativeObjectRequest;
-use crate::native_object_outcome::{native_operation::Operation, NativePinRelease, NativeStageExpiry};
+use crate::native_object_outcome::{
+    native_operation::Operation, NativeEmptyStageRetirement, NativePinRelease, NativeStageExpiry,
+};
 use crate::{staged_allocation::StagedAllocationRequest, MatrixMetaService, ObjectError};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -78,11 +80,17 @@ pub(super) fn all_commands(service: &MatrixMetaService, now: u64) -> Vec<super::
     let mut staged = commands(service, now).into_iter().map(super::MetaRequest::StagedAllocation);
     let mut readers = super::read_session_commands::expired(service, now).into_iter();
     let mut leases = super::log_chunk_commands::expired(service, now).into_iter();
-    let mut native_stages = service.native_objects.expired_stages(now).map(
+    let empty_retirements = service.native_objects.empty_retired_stages().map(
+        |(stage_id, expected_retirement)| {
+            Operation::ForgetEmptyStage(NativeEmptyStageRetirement { stage_id, expected_retirement })
+        },
+    );
+    let expired_stages = service.native_objects.expired_stages(now).map(
         |(stage_id, expected_revision, expected_expiry)| {
             Operation::ExpireStage(NativeStageExpiry { stage_id, expected_revision, expected_expiry })
         },
     );
+    let mut native_stages = empty_retirements.chain(expired_stages);
     let mut native_pins = service.native_objects.expired_pins(now).map(
         |(pin_id, expected_expiry)| Operation::ExpirePin(NativePinRelease { pin_id, expected_expiry }),
     );
@@ -177,9 +185,55 @@ mod tests {
         native_object_commands::prepare(&service, &groups, stage, 8192, 3000)
             .unwrap().0.apply(&mut service).unwrap();
         assert!(!service.native_objects.is_staged(&crate::ObjectId::new("bucket", "expired-stage")));
+        assert_eq!(service.native_objects.retired_stage_count(), 1);
         assert_eq!(service.native_objects.pin(pin.pin_id).unwrap().expires_at_ms, 4999);
+        let cleanup = all_commands(&service, 3000);
+        let [MetaRequest::NativeObject(forget)] = cleanup.as_slice() else {
+            panic!("expected an empty stage retirement");
+        };
+        assert!(matches!(forget.operation, Some(Operation::ForgetEmptyStage(_))));
+        assert!(NativeObjectRequest::from_payload(&prost::Message::encode_to_vec(forget)).is_err());
+        let (outcome, _) =
+            native_object_commands::prepare(&service, &groups, forget, 8192, 3000).unwrap();
+        crate::placement_outcome::PlacementOutcome::from_payload(&outcome.to_payload().unwrap())
+            .unwrap()
+            .apply(&mut service)
+            .unwrap();
+        assert_eq!(service.native_objects.retired_stage_count(), 0);
         assert!(all_commands(&service, 3000).is_empty());
         assert_eq!(all_commands(&service, 4999).len(), 1);
+    }
+
+    #[test]
+    fn allocated_stage_retirement_requires_storage_confirmation() {
+        use crate::native_object_outcome::NativeObjectChange;
+        use super::super::{native_object_commands, MetaRequest};
+
+        let mut service = crate::native_object_outcome_tests::service();
+        for (operation, now) in crate::native_object_outcome_tests::commands().into_iter().take(2) {
+            NativeObjectChange::decide(&service, operation, now)
+                .unwrap()
+                .apply(&mut service)
+                .unwrap();
+        }
+        let groups = Default::default();
+        let selected = all_commands(&service, 10_000);
+        let [MetaRequest::NativeObject(expire)] = selected.as_slice() else {
+            panic!("expected an expired stage");
+        };
+        native_object_commands::prepare(&service, &groups, expire, 8192, 10_000)
+            .unwrap().0.apply(&mut service).unwrap();
+        assert_eq!(service.native_objects.retired_stage_count(), 1);
+        assert!(all_commands(&service, 10_000).is_empty());
+        let forget = NativeObjectRequest::mutation(
+            Operation::ForgetEmptyStage(NativeEmptyStageRetirement {
+                stage_id: 2,
+                expected_retirement: service.placement_commit_index,
+            }),
+            0,
+        );
+        assert!(native_object_commands::prepare(&service, &groups, &forget, 8192, 10_000).is_err());
+        assert_eq!(service.native_objects.retired_stage_count(), 1);
     }
 
     #[test]
