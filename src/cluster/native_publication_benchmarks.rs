@@ -7,13 +7,19 @@ use std::time::Instant;
 #[ignore = "release-mode publication and repair interference benchmark"]
 fn measure_native_publication_during_repair() {
     use crate::cluster::meta_server::native_object_path_tests::allocation_measurement;
-    use crate::cluster::{PageRepairStatus, RemoteReplicaClient, RemoteReplicaSet, ReplicaClientOptions};
+    use crate::cluster::{
+        PageRepairStatus, RemoteReplicaClient, RemoteReplicaSet, RepairTransferLimit,
+        ReplicaClientOptions,
+    };
     use crate::{ChunkId, PageId};
     use std::time::Duration;
 
     const PAIRS: usize = 48;
     const PAGES_PER_REPAIR: usize = 4;
     const PAYLOAD: [u8; 4096] = [44; 4096];
+    let transfer_rate = std::env::var("MATRIXOBJECT_NATIVE_REPAIR_TRANSFER_MIB_PER_SEC")
+        .ok()
+        .map(|value| value.parse::<std::num::NonZeroU32>().unwrap());
     for corpus in [128, 4096] {
         let cluster = Cluster::new();
         let mut client = cluster.client();
@@ -49,11 +55,15 @@ fn measure_native_publication_during_repair() {
             }
         }
         let mut repair = RemoteReplicaSet::connect(&endpoints, 2, 2, &options).unwrap();
+        if let Some(rate) = transfer_rate {
+            repair.set_repair_transfer_limit(Some(std::sync::Arc::new(RepairTransferLimit::new(rate))));
+        }
         let mut latency = [Vec::new(), Vec::new()];
         let mut allocation_calls = [0, 0];
         let mut storage_writes = [0, 0];
         let mut metadata_writes = [0, 0];
         let mut repair_only_writes = (0, 0);
+        let mut repair_only_elapsed = Duration::ZERO;
         let repair_pages = |repair: &mut RemoteReplicaSet, batch| {
             for index in batch * PAGES_PER_REPAIR..(batch + 1) * PAGES_PER_REPAIR {
                 let report = repair.repair_chunk(&page(index)).unwrap();
@@ -97,7 +107,9 @@ fn measure_native_publication_during_repair() {
             }
             if overlaps {
                 let before = cluster_write_bytes(&cluster);
+                let repair_started = Instant::now();
                 repair_pages(&mut repair, PAIRS + pair);
+                repair_only_elapsed += repair_started.elapsed();
                 let after = cluster_write_bytes(&cluster);
                 repair_only_writes.0 += after.0 - before.0;
                 repair_only_writes.1 += after.1 - before.1;
@@ -111,8 +123,9 @@ fn measure_native_publication_during_repair() {
         }
         assert!(!latency[0].is_empty(), "no publications overlapped repair");
         eprintln!(
-            "NATIVE_REPAIR_CONTROL corpus={corpus} batches={} pages_per_batch={PAGES_PER_REPAIR} data_B={} meta_B={}",
+            "NATIVE_REPAIR_CONTROL corpus={corpus} batches={} pages_per_batch={PAGES_PER_REPAIR} data_B={} meta_B={} elapsed_ns={} limit_mib_per_sec={}",
             latency[0].len(), repair_only_writes.0, repair_only_writes.1,
+            repair_only_elapsed.as_nanos(), transfer_rate.map_or(0, |rate| rate.get()),
         );
         for (index, condition) in ["idle", "repair"].into_iter().enumerate() {
             let samples = &mut latency[index];

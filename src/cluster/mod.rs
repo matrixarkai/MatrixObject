@@ -215,6 +215,7 @@ pub use placement::{
 #[cfg(feature = "replica-server")]
 pub use replica_set::{
     PageRepairBatch, PageRepairEntry, PageRepairReport, PageRepairStatus, RemoteReplicaSet,
+    RepairTransferLimit,
 };
 #[cfg(all(feature = "replica-server", feature = "meta-server"))]
 pub use server::ReplicaHeartbeatOptions;
