@@ -502,17 +502,30 @@ impl NativeStorageAuthority {
         Ok(())
     }
     #[cfg(test)]
-    fn retire(&mut self, volume: u64, chunk: u64) -> io::Result<()> {
-        let mut owner = self
-            .owners
-            .get(&(volume, chunk))
-            .copied()
-            .ok_or_else(|| invalid("native retirement lacks its owner"))?;
-        if owner.state == RETIRED {
-            return self.healthy();
+    fn retire(
+        &mut self,
+        incarnation: [u8; 16],
+        expected: &StorageOwner,
+        file_exists: bool,
+    ) -> io::Result<()> {
+        self.verify_incarnation(incarnation)?;
+        let mut owner = OwnerState::from_wire(expected)?;
+        let key = (expected.volume, expected.chunk);
+        if let Some(current) = self.owners.get(&key) {
+            if !current.same_identity(&owner) {
+                return Err(invalid("native retirement owner differs"));
+            }
+            if current.state == RETIRED {
+                return Ok(());
+            }
+        } else {
+            // Use the existing durable transitions even if initialization
+            // has never reached this replica. A crash can leave a reservation
+            // that an exact retirement retry can complete.
+            self.reserve(key, owner.generation, owner.epoch, owner.initialization, file_exists)?;
         }
         owner.state = RETIRED;
-        self.commit((volume, chunk), owner)
+        self.commit(key, owner)
     }
 }
 #[cfg(test)]
