@@ -557,6 +557,55 @@ fn measure_native_pin_deadline_discovery() {
     }
 }
 
+#[cfg(all(test, target_os = "linux", feature = "metadata-consensus"))]
+#[test]
+#[ignore = "native read pin manifest digest benchmark"]
+fn measure_native_pin_digest_reuse() {
+    use crate::cluster::meta_server::native_object_path_tests::allocation_measurement;
+    use crate::native_object_state_tests::{chunk, many_extent_manifest, publication, start};
+    use std::{hint::black_box, time::Instant};
+
+    const SAMPLES: usize = 512;
+    let stage = start(10, None, 4);
+    let small = publication(&stage, &[chunk(&stage, 11, 0, 4, 0)]);
+    for manifest in [small, many_extent_manifest()] {
+        let object = manifest.object_id();
+        let mut catalog = ChunkCatalog::default();
+        let outcome = crate::chunk_catalog::ChunkOutcome::decide(None, manifest).unwrap();
+        catalog.apply(&outcome).unwrap();
+        let manifest = catalog.get(&object).unwrap();
+        let expected = digest(manifest).unwrap();
+        let cold = NativeObjectState::default();
+        let mut retained = cold.clone();
+        retained.open_pin(NativeReadPin {
+            pin_id: 20,
+            bucket: manifest.bucket.clone(),
+            key: manifest.key.clone(),
+            generation: manifest.generation,
+            manifest_digest: expected.clone(),
+            expires_at_ms: 10_000,
+        }, &catalog, 1000).unwrap();
+        let recovered = NativeObjectState::from_bytes(&retained.to_bytes().unwrap()).unwrap();
+        for (mode, state) in [("cold", &cold), ("retained", &retained), ("recovered", &recovered)] {
+            let mut timings = [0; SAMPLES];
+            allocation_measurement::start();
+            for time in &mut timings {
+                let start = Instant::now();
+                let got = black_box(state).pin_digest(object.clone(), black_box(manifest)).unwrap();
+                *time = start.elapsed().as_nanos();
+                assert_eq!(got, expected);
+            }
+            let (calls, requested) = allocation_measurement::finish();
+            timings.sort_unstable();
+            let percentile = |p: usize| timings[(SAMPLES * p).div_ceil(100) - 1];
+            eprintln!(
+                "NATIVE_PIN_DIGEST extents={} mode={mode} samples={SAMPLES} p50_ns={} p95_ns={} p99_ns={} calls={calls} requested={requested}",
+                manifest.extents.len(), percentile(50), percentile(95), percentile(99),
+            );
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NativeObjectState {
     stages: OrdMap<u64, Arc<Stage>>,

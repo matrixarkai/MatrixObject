@@ -726,8 +726,7 @@ fn snapshot_validation_rejects_shared_native_storage_and_live_retirement_overlap
         .validate_snapshot(&c, 12)
         .is_err());
 }
-#[test]
-fn many_read_pins_encode_one_large_retained_manifest_per_generation() {
+pub(crate) fn many_extent_manifest() -> ChunkManifest {
     let mut m = old_manifest();
     m.extents.clear();
     m.initialized_log.as_mut().unwrap().chunks.clear();
@@ -769,6 +768,12 @@ fn many_read_pins_encode_one_large_retained_manifest_per_generation() {
     }
     m.length = 4096;
     m.validate().unwrap();
+    m
+}
+
+#[test]
+fn many_read_pins_encode_one_large_retained_manifest_per_generation() {
+    let m = many_extent_manifest();
     let digest = hash(&m);
     let mut c = ChunkCatalog::default();
     c.apply(&ChunkOutcome::decide(None, m.clone()).unwrap())
