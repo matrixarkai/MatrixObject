@@ -5,7 +5,7 @@ use super::{ChunkGroupIdentity, ChunkMembershipHealth, MetaRequest};
 use crate::{MatrixMetaService, ObjectError};
 use prost::Message;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// One logical placement target bound to a permitted Raft member inventory.
 #[derive(Clone, PartialEq, Eq, Message)]
@@ -41,21 +41,21 @@ struct CatalogImage {
 }
 #[derive(Debug, Default)]
 pub struct ChunkGroupCatalog {
-    groups: BTreeMap<String, ChunkGroupConfig>,
+    groups: Arc<BTreeMap<String, ChunkGroupConfig>>,
     members: BTreeMap<String, String>,
     health: Mutex<BTreeMap<String, ChunkMembershipHealth>>,
 }
 
 #[cfg(feature = "metadata-consensus")]
 pub(super) struct CheckpointCatalog {
-    groups: Vec<ChunkGroupConfig>,
+    groups: Arc<BTreeMap<String, ChunkGroupConfig>>,
     health: BTreeMap<String, ChunkMembershipHealth>,
 }
 
 #[cfg(feature = "metadata-consensus")]
 impl CheckpointCatalog {
     pub(super) fn encode(self) -> Result<Vec<u8>, ObjectError> {
-        encode_catalog(self.groups, &self.health)
+        encode_catalog(self.groups.values().cloned().collect(), &self.health)
     }
 }
 
@@ -268,7 +268,8 @@ impl ChunkGroupCatalog {
         if groups.len() > 512 {
             return Err(invalid("chunk catalog exceeds 512 groups"));
         }
-        let mut result = Self::default();
+        let mut inventory = BTreeMap::new();
+        let mut members = BTreeMap::new();
         let mut names = BTreeSet::new();
         let mut endpoints = BTreeSet::new();
         let mut ids = BTreeSet::new();
@@ -305,11 +306,9 @@ impl ChunkGroupCatalog {
                 if !endpoints.insert(canonical_api_endpoint(endpoint)?) {
                     return Err(invalid("invalid or duplicate chunk API endpoint"));
                 }
-                result
-                    .members
-                    .insert(member.clone(), group.placement_id.clone());
+                members.insert(member.clone(), group.placement_id.clone());
             }
-            result.groups.insert(group.placement_id.clone(), group);
+            inventory.insert(group.placement_id.clone(), group);
         }
         if endpoints
             .iter()
@@ -317,7 +316,11 @@ impl ChunkGroupCatalog {
         {
             return Err(invalid("chunk API and peer sockets overlap"));
         }
-        Ok(result)
+        Ok(Self {
+            groups: Arc::new(inventory),
+            members,
+            health: Mutex::default(),
+        })
     }
     /// Check only immutable configuration when restoring a newer committed catalog.
     #[cfg(any(test, feature = "metadata-consensus"))]
@@ -424,7 +427,7 @@ impl ChunkGroupCatalog {
             .map_err(|_| invalid("catalog health lock poisoned"))?
             .clone();
         Ok(CheckpointCatalog {
-            groups: self.groups.values().cloned().collect(),
+            groups: Arc::clone(&self.groups),
             health,
         })
     }
@@ -733,6 +736,8 @@ pub(super) mod tests {
         let initial = catalog.to_bytes().unwrap();
         #[cfg(feature = "metadata-consensus")]
         let captured = catalog.capture_checkpoint().unwrap();
+        #[cfg(feature = "metadata-consensus")]
+        assert!(Arc::ptr_eq(&captured.groups, &catalog.groups));
         let mut next = health.clone();
         let status = super::super::MembershipStatus {
             version: 1,
