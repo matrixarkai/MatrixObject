@@ -1063,7 +1063,12 @@ fn native_names_share_writes_and_pins_through_metadata_restart() {
     client.write_sealed_chunk(&stage, &chunk, b"next", [2; 16]).unwrap();
     let after = client.publish(&stage, false).unwrap();
     assert_eq!(after.manifest.generation, base.manifest.generation + 1);
+    let endpoints: Vec<_> = cluster.meta.iter().map(|node| node.address.clone()).collect();
+    let mut legacy = RemoteMetaClient::connect_raft_catalog(&endpoints, 72, &MetaClientOptions::default()).unwrap();
+    assert_eq!(legacy.read_chunk_manifest("bucket", "source").unwrap(), after.manifest);
     client.unlink_name("bucket", "source", &source).unwrap();
+    assert!(matches!(legacy.read_chunk_manifest("bucket", "source"), Err(crate::ObjectError::NotFound(_))));
+    drop(legacy);
 
     drop(client);
     for node in &mut cluster.meta {

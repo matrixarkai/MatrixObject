@@ -1047,6 +1047,10 @@ impl NativeObjectState {
         Ok(name)
     }
 
+    pub(crate) fn is_unlinked_object_name(&self, name: &ObjectId) -> bool {
+        self.names.reserves(name) && self.names.resolve(name).is_none()
+    }
+
     pub(crate) fn register_object_name(
         &mut self,
         anchor: ObjectId,
