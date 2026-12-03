@@ -296,6 +296,7 @@ impl LogChunkStore {
                 "native storage authority is not initialized".into(),
             ));
         }
+        self.claim_directory()?;
         let path = self.path(owner.volume, owner.chunk);
         let io_error = |error: std::io::Error| ObjectError::Corruption(error.to_string());
         let exists = path.try_exists().map_err(io_error)?;

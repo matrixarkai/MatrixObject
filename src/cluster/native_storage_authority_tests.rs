@@ -329,6 +329,11 @@ fn create_sealed_retries_pending_ownership_but_refuses_lost_ready_files() {
         s.apply(&initialize(root)).unwrap();
         assert!(path.exists());
 
+        let mut competing = store(&d.0);
+        assert!(competing.retire_confirmed_native_member(root, &owner()).is_err());
+        assert!(path.exists());
+        drop(competing);
+
         let mut stale = owner();
         stale.epoch += 1;
         assert!(s.retire_confirmed_native_member(root, &stale).is_err());
