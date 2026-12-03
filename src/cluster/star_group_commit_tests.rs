@@ -40,6 +40,121 @@ fn base(fixture: &Fixture) {
 }
 
 #[test]
+fn queued_native_creates_share_reservation_and_completion_anchors() {
+    use crate::cluster::log_chunk_store::LogChunkStore;
+    use crate::cluster::log_op::{LogOpRequest, FLAG_CREATE_SEALED};
+
+    let fixture = Fixture::new();
+    base(&fixture);
+    let root = {
+        let mut guard = fixture.node.lock().unwrap();
+        let mut store = LogChunkStore::open(fixture.path.parent().unwrap()).unwrap();
+        store.set_publication_writes(true);
+        let probe = store.apply(&LogOpRequest::storage_probe()).unwrap();
+        guard.log_chunks = Some(store);
+        probe.storage_incarnation().unwrap()
+    };
+    let mut jobs = Vec::new();
+    let mut receivers = Vec::new();
+    for chunk in [11, 12, 13] {
+        let mut request = LogOpRequest::append_published(
+            3, chunk, 1, 9, 0, b"data".to_vec(), [3; 16], 4, [7; 16],
+        ).for_storage(root, [7; 16]);
+        request.flags = FLAG_CREATE_SEALED;
+        let (job, receive) = job(ReplicaRequest::LogOp(request), 256);
+        jobs.push(job);
+        receivers.push(receive);
+    }
+    // A page mutation exercises the journal synchronization callback after the create run.
+    let (page_job, page_reply) = job(write(0, 4, b"next", 1), 256);
+    jobs.push(page_job);
+
+    let mut reached_sync = false;
+    commit_jobs(&fixture.node, &mut jobs, MAX_PAYLOAD_BYTES, |guard| {
+        reached_sync = true;
+        assert_eq!(guard.log_chunks.as_ref().unwrap().native_anchor_commits(), 2);
+        assert!(receivers.iter().all(|receive| {
+            matches!(receive.try_recv(), Err(mpsc::TryRecvError::Empty))
+        }));
+        finish_deferred_journal(guard)
+    });
+    assert!(reached_sync);
+    for receive in receivers {
+        assert!(matches!(
+            receive.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Ok(ReplicaReply::LogOp(reply)) if reply.sealed && reply.durable_length == 4
+        ));
+    }
+    assert!(matches!(
+        page_reply.recv_timeout(Duration::from_secs(5)).unwrap(),
+        Ok(ReplicaReply::Applied)
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "release-mode filesystem comparison for ownership batching"]
+fn measure_queued_native_create_amplification() {
+    use crate::cluster::log_chunk_store::LogChunkStore;
+    use crate::cluster::log_op::{LogOpRequest, FLAG_CREATE_SEALED};
+    use std::time::Instant;
+
+    const CREATES: u64 = 128;
+    const BODY_LEN: usize = 4096;
+    let physical_writes = || -> u64 {
+        std::fs::read_to_string("/proc/self/io")
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("write_bytes:"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    };
+    for width in [1, 4, 16] {
+        let fixture = Fixture::new();
+        let root = {
+            let mut guard = fixture.node.lock().unwrap();
+            let mut store = LogChunkStore::open(fixture.path.parent().unwrap()).unwrap();
+            store.set_publication_writes(true);
+            let root = store.apply(&LogOpRequest::storage_probe()).unwrap().storage_incarnation();
+            guard.log_chunks = Some(store);
+            root.unwrap()
+        };
+        let before = physical_writes();
+        let start = Instant::now();
+        for first in (1..=CREATES).step_by(width) {
+            let mut jobs = Vec::with_capacity(width);
+            let mut receivers = Vec::with_capacity(width);
+            for chunk in first..first + width as u64 {
+                let mut request = LogOpRequest::append_published(
+                    3, chunk, 1, 9, 0, vec![33; BODY_LEN], [3; 16], BODY_LEN as u64, [7; 16],
+                ).for_storage(root, [7; 16]);
+                request.flags = FLAG_CREATE_SEALED;
+                let (job, receiver) = job(ReplicaRequest::LogOp(request), BODY_LEN + 256);
+                jobs.push(job);
+                receivers.push(receiver);
+            }
+            commit_jobs(&fixture.node, &mut jobs, MAX_PAYLOAD_BYTES, finish_deferred_journal);
+            for receiver in receivers {
+                assert!(matches!(
+                    receiver.recv_timeout(Duration::from_secs(5)).unwrap(),
+                    Ok(ReplicaReply::LogOp(reply)) if reply.sealed && reply.durable_length == BODY_LEN as u64
+                ));
+            }
+        }
+        let elapsed = start.elapsed();
+        let physical = physical_writes() - before;
+        let commits = fixture.node.lock().unwrap().log_chunks.as_ref().unwrap().native_anchor_commits();
+        assert_eq!(commits, 2 * CREATES as usize / width);
+        println!(
+            "NATIVE_CREATE_IO width={width} creates={CREATES} physical_B={physical} elapsed_us={} anchor_commits={commits}",
+            elapsed.as_micros(),
+        );
+    }
+}
+
+#[test]
 fn shared_sync_preserves_order_batch_digests_refusals_and_recovery() {
     let fixture = Fixture::new();
     base(&fixture);

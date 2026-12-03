@@ -47,13 +47,17 @@ pub(super) struct StorageOwner {
     pub state: u32,
 }
 #[derive(Clone, Copy)]
-struct OwnerState {
+pub(super) struct OwnerState {
     epoch: u64,
     initialization: [u8; 16],
     generation: u32,
     state: u32,
 }
 impl OwnerState {
+    pub(super) fn ready(self) -> Self {
+        Self { state: READY, ..self }
+    }
+
     fn from_wire(owner: &StorageOwner) -> io::Result<Self> {
         crate::ChunkId::new(owner.volume, owner.chunk)
             .map_err(|_| invalid("invalid owner coordinates"))?;
@@ -129,6 +133,8 @@ pub(super) struct NativeStorageAuthority {
     entry_buffer: Entry,
     owners: HashMap<(u64, u64), OwnerState>,
     poisoned: bool,
+    #[cfg(test)]
+    pub(super) anchor_commits: usize,
 }
 impl NativeStorageAuthority {
     pub(super) fn path(root: &Path) -> PathBuf {
@@ -298,6 +304,8 @@ impl NativeStorageAuthority {
             },
             owners,
             poisoned: false,
+            #[cfg(test)]
+            anchor_commits: 0,
         })
     }
     fn read_anchor(path: &Path) -> io::Result<Anchor> {
@@ -371,8 +379,37 @@ impl NativeStorageAuthority {
         }
     }
     fn commit(&mut self, key: (u64, u64), owner: OwnerState) -> io::Result<()> {
+        self.commit_distinct(&[(key, owner)])
+    }
+
+    pub(super) fn commit_distinct(&mut self, transitions: &[((u64, u64), OwnerState)]) -> io::Result<()> {
         self.healthy()?;
-        Self::check_transition(self.owners.get(&key), &owner)?;
+        if transitions.is_empty() {
+            return Ok(());
+        }
+        for (index, (key, owner)) in transitions.iter().enumerate() {
+            if transitions[..index].iter().any(|(previous, _)| previous == key) {
+                return Err(invalid("duplicate owner transition"));
+            }
+            Self::check_transition(self.owners.get(key), owner)?;
+        }
+        // Any partial suffix is uncommitted until its final anchor is published.
+        self.poisoned = true;
+        for &(key, owner) in transitions {
+            self.append_transition(key, owner)?;
+        }
+        self.registry.sync_all()?;
+        Self::persist_anchor(&self.paths, &self.anchor)?;
+        #[cfg(test)]
+        {
+            self.anchor_commits += 1;
+        }
+        self.owners.extend(transitions.iter().copied());
+        self.poisoned = false;
+        Ok(())
+    }
+
+    fn append_transition(&mut self, key: (u64, u64), owner: OwnerState) -> io::Result<()> {
         let sequence = self
             .anchor
             .sequence
@@ -404,16 +441,10 @@ impl NativeStorageAuthority {
             .length
             .checked_add((payload_end + 32) as u64)
             .ok_or_else(|| invalid("storage registry exhausted"))?;
-        self.poisoned = true;
         self.registry.write_all(&record[..payload_end + 32])?;
-        self.registry.sync_all()?;
-        // A failed anchor update leaves this handle poisoned until recovery.
         self.anchor.sequence = sequence;
         self.anchor.length = length;
         self.anchor.digest.copy_from_slice(&checksum);
-        Self::persist_anchor(&self.paths, &self.anchor)?;
-        self.owners.insert(key, owner);
-        self.poisoned = false;
         Ok(())
     }
     pub(super) fn incarnation(&self) -> io::Result<[u8; 16]> {
@@ -449,6 +480,21 @@ impl NativeStorageAuthority {
         initialization: [u8; 16],
         file_exists: bool,
     ) -> io::Result<bool> {
+        let Some(owner) = self.prepare_reservation(key, generation, epoch, initialization, file_exists)? else {
+            return Ok(false);
+        };
+        self.commit(key, owner)?;
+        Ok(true)
+    }
+
+    pub(super) fn prepare_reservation(
+        &self,
+        key: (u64, u64),
+        generation: u32,
+        epoch: u64,
+        initialization: [u8; 16],
+        file_exists: bool,
+    ) -> io::Result<Option<OwnerState>> {
         self.healthy()?;
         crate::ChunkId::new(key.0, key.1).map_err(|_| invalid("invalid owner coordinates"))?;
         if generation == 0 || epoch == 0 || initialization == [0; 16] {
@@ -464,15 +510,14 @@ impl NativeStorageAuthority {
                     "initialized storage cannot be recreated or reassigned",
                 ));
             }
-            return Ok(false);
+            return Ok(None);
         }
         if file_exists {
             return Err(invalid(
                 "unowned existing file cannot become native storage",
             ));
         }
-        self.commit(key, owner)?;
-        Ok(true)
+        Ok(Some(owner))
     }
     pub(super) fn complete(&mut self, volume: u64, chunk: u64) -> io::Result<()> {
         let mut owner = self

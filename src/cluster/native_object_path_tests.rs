@@ -187,11 +187,15 @@ impl ServerProcess {
             .append(true)
             .open(&log)
             .unwrap();
-        let executable = if role == "data" && id == 3 {
-            std::env::var_os("MATRIXOBJECT_NATIVE_LEGACY_TEST_BIN").map(PathBuf::from)
-        } else {
-            None
-        };
+        let executable = (role == "data")
+            .then(|| {
+                let legacy = (id == 3)
+                    .then(|| std::env::var_os("MATRIXOBJECT_NATIVE_LEGACY_TEST_BIN"))
+                    .flatten();
+                legacy.or_else(|| std::env::var_os("MATRIXOBJECT_NATIVE_DATA_TEST_BIN"))
+            })
+            .flatten()
+            .map(PathBuf::from);
         let mut child = Command::new(executable.unwrap_or_else(|| std::env::current_exe().unwrap()))
             .args([
                 "--exact",
@@ -385,18 +389,45 @@ impl Cluster {
             std::thread::sleep(Duration::from_millis(30));
         }
     }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn ownership_groups(&self) -> std::collections::BTreeMap<usize, usize> {
+        let mut groups = std::collections::BTreeMap::new();
+        for node in &self.data {
+            let log = std::fs::read_to_string(node.root.join("process.stderr")).unwrap();
+            for group in log.lines().filter_map(|line| line.strip_prefix("NATIVE_OWNERSHIP_GROUP ")) {
+                *groups.entry(group.parse::<usize>().unwrap()).or_insert(0) += 1;
+            }
+        }
+        groups
+    }
 }
 impl Drop for Cluster {
     fn drop(&mut self) {
-        if std::thread::panicking()
-            && std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_WORKER").is_some()
-        {
+        let trace_worker = std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_WORKER").is_some();
+        let trace_checkpoints = std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_CHECKPOINTS").is_some();
+        if std::thread::panicking() && (trace_worker || trace_checkpoints) {
             for node in self.meta.iter().chain(&self.data) {
                 let Ok(log) = std::fs::read_to_string(node.root.join("process.stderr")) else {
                     continue;
                 };
-                let recent: Vec<_> = log.lines().rev().take(16).collect();
-                for event in recent.into_iter().rev() {
+                let recent: Vec<_> = log
+                    .lines()
+                    .rev()
+                    .filter(|event| !event.starts_with("NATIVE_CHECKPOINT "))
+                    .take(16)
+                    .collect();
+                let checkpoints: Vec<_> = log
+                    .lines()
+                    .rev()
+                    .filter(|event| event.starts_with("NATIVE_CHECKPOINT "))
+                    .take(16)
+                    .collect();
+                for event in recent
+                    .into_iter()
+                    .rev()
+                    .chain(checkpoints.into_iter().rev())
+                {
                     let _ = writeln!(
                         std::io::stderr(),
                         "NATIVE_FAILURE role={} node={} {event}",
@@ -414,7 +445,7 @@ impl Drop for Cluster {
 }
 
 #[cfg(target_os = "linux")]
-fn cluster_write_bytes(cluster: &Cluster) -> (u64, u64) {
+pub(super) fn cluster_write_bytes(cluster: &Cluster) -> (u64, u64) {
     let sum = |nodes: &[ServerProcess]| {
         nodes.iter().map(|node| {
             std::fs::read_to_string(format!("/proc/{}/io", node.child.id()))
@@ -615,7 +646,9 @@ fn measure_native_publication_at_interleaved_catalogs() {
         }
         let written = Instant::now();
         let write_alloc = alloc_snapshot();
-        let (published, [route, verify, commit]) = client.measure_publish(&stage).unwrap();
+        let (published, [route, verify, commit]) = client
+            .measure_publish(&stage)
+            .unwrap_or_else(|error| panic!("publication failed for object {index}: {error:?}"));
         let finished = Instant::now();
         assert_eq!(published.manifest.length, body.len() as u64);
         assert_eq!(published.manifest.extents.len(), 1);
@@ -1095,7 +1128,18 @@ fn native_stage_prefixes_are_sealed_before_more_chunks_are_written() {
         assert_eq!(reply.published_length, 4);
     }
     expected.extend_from_slice(b"init");
+    #[cfg(target_os = "linux")]
+    let measure = std::env::var_os("MATRIXOBJECT_NATIVE_MEASURE_ALLOCATIONS").is_some();
+    #[cfg(target_os = "linux")]
+    if measure {
+        allocation_measurement::start();
+    }
     let published = client.publish(&stage, true).unwrap();
+    #[cfg(target_os = "linux")]
+    if measure {
+        let (calls, requested) = allocation_measurement::finish();
+        eprintln!("NATIVE_PREFIX_PUBLICATION chunks={} allocations={calls} allocated_B={requested}", count + 1);
+    }
     assert!(published.manifest.extents[..count]
         .iter()
         .all(|e| e.flags & crate::chunk_manifest::CHUNK_FLAG_SEALED != 0));
