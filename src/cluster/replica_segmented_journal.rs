@@ -1050,8 +1050,9 @@ impl ReplicaJournalBackend for SegmentedReplicaJournal {
         }
         self.install(service)
     }
-    fn persist_new_page_install(
+    fn try_persist_page_install(
         &mut self,
+        existing: Option<&MatrixReplicaService>,
         service: &mut MatrixReplicaService,
         page: &crate::PageId,
         state: &crate::PageState,
@@ -1061,8 +1062,21 @@ impl ReplicaJournalBackend for SegmentedReplicaJournal {
         if state.data.len() > MAX_INSTALL_PAYLOAD {
             return Ok(false);
         }
-        self.page_namespace_available(&page.chunk_id).map_err(invalid)?;
-        let outcome = PageOutcome::between(page, None, state).map_err(invalid)?;
+        let before = if let Some(existing) = existing {
+            if existing.page_physical_len(page) > MAX_INSTALL_PAYLOAD as u64 {
+                return Ok(false);
+            }
+            let Ok(before) = existing.read_chunk_state(page) else {
+                return Ok(false);
+            };
+            Some(before)
+        } else {
+            None
+        };
+        // An unreadable or divergent local payload must not become a delta base.
+        let Ok(outcome) = PageOutcome::between(page, before.as_ref(), state) else {
+            return Ok(false);
+        };
         service.mark_metadata_mutation();
         let context = self.capture_context(service);
         self.append_owned(outcome, context, true)?;

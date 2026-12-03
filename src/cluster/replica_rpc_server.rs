@@ -1800,7 +1800,12 @@ fn apply_state_install(
             candidate.install_chunk_state(page.clone(), state.clone())?;
             if let Some(journal) = node.journal.as_mut() {
                 let persisted = (|| {
-                    if !existed && journal.persist_new_page_install(&mut candidate, &page, &state)? {
+                    if journal.try_persist_page_install(
+                        existed.then_some(&node.service),
+                        &mut candidate,
+                        &page,
+                        &state,
+                    )? {
                         return Ok(());
                     }
                     journal.checkpoint_page_install(&candidate, &page, &state)
