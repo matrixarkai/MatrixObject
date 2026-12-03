@@ -698,6 +698,7 @@ fn measure_native_publication_at_interleaved_catalogs() {
     let mut samples = [[[0; PAIRS]; PHASES.len()]; 3];
     let mut wall_spans = [[(0, 0); PAIRS]; 2];
     let mut write_samples = [[[Duration::ZERO; 4]; PAIRS]; 2];
+    let sample_start = trace_checkpoints.then(crate::cluster::consensus_checkpoint::checkpoint_clock_ns);
     #[cfg(target_os = "linux")]
     let writes_before = [&small, &large].map(cluster_write_bytes);
     #[cfg(target_os = "linux")]
@@ -742,6 +743,7 @@ fn measure_native_publication_at_interleaved_catalogs() {
             samples[2][phase][pair] = samples[1][phase][pair] - samples[0][phase][pair];
         }
     }
+    let sample_end = trace_checkpoints.then(crate::cluster::consensus_checkpoint::checkpoint_clock_ns);
     #[cfg(target_os = "linux")]
     for (cohort, cluster) in [&small, &large].into_iter().enumerate() {
         let (data, metadata) = cluster_write_bytes(cluster);
@@ -783,11 +785,23 @@ fn measure_native_publication_at_interleaved_catalogs() {
             let corpus = sizes[cohort];
             let phases = ["snapshot", "prepare", "install"];
             let mut phase_overlaps = [[false; PAIRS]; 3];
+            let mut payloads = 0u64;
+            let mut payload_volume = 0u64;
             for node in &cluster.meta {
                 let log = std::fs::read_to_string(node.root.join("process.stderr")).unwrap();
                 for line in log.lines() {
                     if trace_worker && line.starts_with("NATIVE_WORKER_STALL ") {
                         eprintln!("NATIVE_INTERLEAVED_VOTER corpus={corpus} node={} {line}", node.id);
+                    }
+                    if let (Some(start), Some(end), Some(payload)) =
+                        (sample_start, sample_end, line.strip_prefix("NATIVE_CHECKPOINT_PAYLOAD 1 "))
+                    {
+                        let (length, completed) = payload.split_once(' ').unwrap();
+                        let completed: u128 = completed.parse().unwrap();
+                        if (start..=end).contains(&completed) {
+                            payloads += 1;
+                            payload_volume += length.parse::<u64>().unwrap();
+                        }
                     }
                     if let Some(event) = line.strip_prefix("NATIVE_CHECKPOINT ") {
                         let mut fields = event.split_ascii_whitespace().skip(2);
@@ -804,6 +818,7 @@ fn measure_native_publication_at_interleaved_catalogs() {
                 }
             }
             if trace_checkpoints {
+                eprintln!("NATIVE_INTERLEAVED_CHECKPOINT_PAYLOAD corpus={corpus} completed={payloads} payload_B={payload_volume}");
                 for (phase, hits) in phases.into_iter().zip(&phase_overlaps) {
                     let count = hits.iter().filter(|&&hit| hit).count();
                     eprintln!("NATIVE_INTERLEAVED_CHECKPOINT_PHASE corpus={corpus} phase={phase} overlap_samples={count}");

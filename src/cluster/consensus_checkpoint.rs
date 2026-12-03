@@ -360,6 +360,13 @@ impl Policy {
                     let captured = ticket
                         .capture(&mut reader, length)
                         .map(|prepared| Some((prepared, length)));
+                    #[cfg(test)]
+                    if captured.is_ok()
+                        && std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_CHECKPOINTS").is_some()
+                    {
+                        let completed = checkpoint_clock_ns();
+                        eprintln!("NATIVE_CHECKPOINT_PAYLOAD {kind} {length} {completed}");
+                    }
                     drop(reader);
                     release_freed_heap();
                     captured
