@@ -47,7 +47,8 @@ fn measure_concurrent_native_publication() {
         let baseline = std::env::var_os("MATRIXOBJECT_NATIVE_DATA_TEST_BIN").is_some();
         let groups = cluster.ownership_groups();
         samples.sort_unstable();
-        let percentile = |percent| samples[(samples.len() * percent).div_ceil(100) - 1].as_nanos();
+        let percentile =
+            |percent: usize| samples[(samples.len() * percent).div_ceil(100) - 1].as_nanos();
         eprintln!(
             "NATIVE_CONCURRENT baseline={baseline} clients={width} objects={} data_B={} meta_B={} logical_B={} elapsed_ms={} p50_ns={} p95_ns={} p99_ns={} groups={groups:?}",
             samples.len(), after.0 - before.0, after.1 - before.1, samples.len() * PAYLOAD.len(),
