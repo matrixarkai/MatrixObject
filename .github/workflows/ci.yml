@@ -122,6 +122,26 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
+      - name: Metadata maintenance failover diagnostics
+        env:
+          RUST_TEST_NOCAPTURE: "0"
+        run: |
+          set -euo pipefail
+          unset RUST_TEST_NOCAPTURE
+          cargo test --locked --features metadata-consensus --test network_metadata_consensus \
+            maintenance_repair_stays_excluded_through_metadata_failover_and_total_restart \
+            -- --exact --test-threads=1 2>&1 | tee /tmp/metadata-maintenance-failover.log
+          grep -Fxq 'test maintenance_repair_stays_excluded_through_metadata_failover_and_total_restart ... ok' /tmp/metadata-maintenance-failover.log
+          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in .+$' /tmp/metadata-maintenance-failover.log
+
+      - name: Retain metadata maintenance failover diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: metadata-maintenance-failover
+          path: /tmp/metadata-maintenance-failover.log
+          if-no-files-found: error
+
       - name: The README describes the CI it has
         run: |
           set -o pipefail
@@ -2398,7 +2418,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --lib shared_log_append_request::tests:: -- --test-threads=1 2>&1 | tee /tmp/shared-log-frame.log
-          grep -q '^test result: ok. 3 passed' /tmp/shared-log-frame.log
+          grep -q '^test result: ok. 4 passed' /tmp/shared-log-frame.log
           cargo test --locked --lib native_object_client::shared_write_tests:: -- --test-threads=1 2>&1 | tee /tmp/native-write-fanout.log
           grep -q '^test result: ok. 1 passed' /tmp/native-write-fanout.log
           cargo test --locked --all-features --lib cluster::api_tls::tests::shared_log_payload_crosses_tls_buffer_boundaries_and_keeps_the_socket_usable -- --exact --test-threads=1 2>&1 | tee /tmp/shared-log-tls.log
@@ -2420,18 +2440,46 @@ jobs:
       - name: initialized objects survive metadata and data process restarts
         run: |
           set -euo pipefail
-          cargo test --locked --features metadata-consensus --lib native_object_path_tests -- --test-threads=1 2>&1 | tee /tmp/native-object-processes.log
-          grep -q '^test result: ok. 4 passed; 0 failed; 1 ignored' /tmp/native-object-processes.log
+          unset RUST_TEST_NOCAPTURE
+          cargo test --locked --features metadata-consensus --lib native_object_path_tests -- --test-threads=1 --color never 2>&1 | tee /tmp/native-object-processes.log
+          log=/tmp/native-object-processes.log
+          [ "$(grep -Fxc 'running 9 tests' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 9 ]
+          for name in \
+            native_allocation_and_publication_fan_out_before_waiting_for_replies \
+            native_object_stages_pins_and_data_only_appends_survive_six_process_restarts \
+            native_stage_prefixes_are_sealed_before_more_chunks_are_written \
+            native_staged_write_reaches_every_member_before_waiting_for_any_acknowledgment \
+            native_writer_renewal_keeps_original_attempts_across_process_restarts
+          do
+            [ "$(grep -Fxc "test cluster::meta_server::native_object_path_tests::$name ... ok" "$log" || true)" = 1 ]
+          done
+          for name in \
+            measure_native_publication_at_growing_catalogs \
+            measure_native_publication_at_interleaved_catalogs \
+            native_object_process_node \
+            native_sealed_publication_falls_back_with_one_legacy_replica
+          do
+            [ "$(grep -Fc "test cluster::meta_server::native_object_path_tests::$name ... ignored" "$log" || true)" = 1 ]
+          done
+          [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test result: ok\. 5 passed; 0 failed; 4 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+      - name: retain initialized object process controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: initialized-object-process-controls
+          path: /tmp/native-object-processes.log
       - name: Resident tail reads, retries, recovery and bounded growth
         run: |
           set -euo pipefail
           cargo test --locked --lib log_chunk::resident_tests:: -- --test-threads=1 2>&1 | tee /tmp/resident-tail-blocks.log
-          grep -q '^test result: ok. 3 passed; 0 failed;' /tmp/resident-tail-blocks.log
+          grep -q '^test result: ok. 4 passed; 0 failed; 0 ignored;' /tmp/resident-tail-blocks.log
       - name: physical storage authority and recovery
         run: |
           set -euo pipefail
           cargo test --locked --lib cluster::native_storage_authority::tests:: -- --test-threads=1 2>&1 | tee /tmp/storage-authority.log
-          grep -q '^test result: ok. 12 passed' /tmp/storage-authority.log
+          grep -q '^test result: ok. 15 passed; 0 failed; 0 ignored;' /tmp/storage-authority.log
           cargo test --locked --lib cluster::chunk_log_tests::storage_incarnation_tests:: -- --test-threads=1 2>&1 | tee /tmp/storage-incarnation.log
           grep -q '^test result: ok. 1 passed' /tmp/storage-incarnation.log
       - name: per-member initialization survives read repair and restart
@@ -2449,8 +2497,8 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --lib cluster::log_chunk_store::guarded_wire_tests -- --test-threads=1 2>&1 | tee /tmp/log-publication-wire.log
-          grep -q '^running 21 tests$' /tmp/log-publication-wire.log
-          grep -q '^test result: ok. 21 passed' /tmp/log-publication-wire.log
+          grep -q '^running 22 tests$' /tmp/log-publication-wire.log
+          grep -q '^test result: ok. 22 passed; 0 failed; 0 ignored;' /tmp/log-publication-wire.log
       - name: guarded publication survives separate replica process restarts
         run: |
           set -euo pipefail
@@ -2463,8 +2511,8 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --lib log_chunk::publication_write_tests -- --test-threads=1 2>&1 | tee /tmp/log-publication-writes.log
-          grep -q '^running 23 tests$' /tmp/log-publication-writes.log
-          grep -q '^test result: ok. 23 passed' /tmp/log-publication-writes.log
+          grep -q '^running 29 tests$' /tmp/log-publication-writes.log
+          grep -q '^test result: ok. 29 passed; 0 failed; 0 ignored;' /tmp/log-publication-writes.log
       - name: publication queries preserve complete durable prefix observations
         run: |
           set -euo pipefail
@@ -2493,13 +2541,13 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --lib log_chunk_sealed_tests -- --test-threads=1 | tee /tmp/log-chunk-sealed.log
-          grep -q '^test result: ok. 7 passed' /tmp/log-chunk-sealed.log
+          grep -q '^test result: ok. 8 passed; 0 failed; 0 ignored;' /tmp/log-chunk-sealed.log
       - name: a replica bounds the memory of its log chunks
         run: |
           set -euo pipefail
           cargo test --locked --lib log_chunk_store::limits_tests -- --test-threads=1 | tee /tmp/log-chunk-limits.log
-          grep -q '^running 6 tests$' /tmp/log-chunk-limits.log
-          grep -q '^test result: ok. 6 passed' /tmp/log-chunk-limits.log
+          grep -q '^running 7 tests$' /tmp/log-chunk-limits.log
+          grep -q '^test result: ok. 6 passed; 0 failed; 1 ignored;' /tmp/log-chunk-limits.log
           cargo test --locked --all-features --test log_chunk_flat_memory -- --test-threads=1 | tee /tmp/log-chunk-memory.log
           grep -q '^test result: ok. 2 passed' /tmp/log-chunk-memory.log
 
