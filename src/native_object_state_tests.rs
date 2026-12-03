@@ -950,6 +950,13 @@ fn native_names_roundtrip_with_native_snapshot_and_keep_their_anchor() {
     assert_eq!(reopened.resolve_object_name(alias.clone()).unwrap(), canonical);
     assert!(reopened.validate_snapshot(&ChunkCatalog::default(), 12).is_err());
     assert_eq!(reopened.to_bytes().unwrap(), encoded);
+    let mut service = native_service();
+    service.chunk_catalog = catalog;
+    service.native_objects = reopened;
+    service.placement_commit_index = 12;
+    assert!(service.export_snapshot().to_bytes().is_err());
+    service.cluster_features.raised |= crate::cluster_features::FEATURE_NATIVE_OBJECT_NAMES;
+    service.export_snapshot().to_bytes().unwrap();
 }
 
 pub(crate) fn many_extent_manifest() -> ChunkManifest {
