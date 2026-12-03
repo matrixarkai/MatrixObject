@@ -2057,6 +2057,65 @@ mod chunk_group_tests {
     use super::*;
     use crate::cluster::{chunk_groups::tests::config, ChunkGroupCatalog};
     #[test]
+    fn native_placement_filters_raft_draining_and_full_groups() {
+        use crate::cluster::native_object_commands::{self, NativeObjectRead, NativeObjectRequest};
+
+        let mut raft = config();
+        raft.identity.as_mut().unwrap().capacity_bytes = 8192;
+        let mut star = raft.clone();
+        star.placement_id = "star".into();
+        let identity = star.identity.as_mut().unwrap();
+        identity.version = 3;
+        identity.group_id = 2;
+        identity.capacity_bytes = 4096;
+        identity.peer_endpoints.clear();
+        star.api_endpoints = (9301..=9303).map(|port| format!("127.0.0.1:{port}")).collect();
+        star.member_ids = (1..=3).map(|id| format!("star-{id}")).collect();
+
+        let groups = ChunkGroupCatalog::new(vec![raft, star]).unwrap();
+        let server = MetaNodeServer::bind("127.0.0.1:0", MetaNodeOptions::default()).unwrap();
+        server.seed_chunk_groups(groups.clone()).unwrap();
+        let mut guard = server.meta.lock().unwrap();
+        let service = &mut guard.service;
+        let native = crate::native_object_outcome_tests::service();
+        service.cluster_features = native.cluster_features;
+        service.placement_commit_index = native.placement_commit_index;
+        service.next_commit_index = native.next_commit_index;
+        for node in service.nodes.values_mut() {
+            node.online = true;
+        }
+
+        let (begin, reply) = native_object_commands::prepare(
+            service, &groups, &native_object_commands::tests::begin_request("automatic"), 8192, 1000,
+        ).unwrap();
+        begin.apply(service).unwrap();
+        let MetaReply::NativeObject(reply) = reply else { panic!("missing native stage") };
+        let start = reply.start.unwrap();
+        let selected = |service: &MatrixMetaService, placement_length| {
+            let query = NativeObjectRequest::query(NativeObjectRead {
+                kind: 7,
+                stage_id: start.stage_id,
+                holder: start.holder.clone(),
+                request_nonce: start.request_nonce.clone(),
+                placement_length,
+                ..Default::default()
+            });
+            native_object_commands::read_placement(service, &groups, &query, 8192, 1001)
+        };
+        let MetaReply::NativeObject(reply) = selected(service, 4096).unwrap() else {
+            panic!("missing native placement route");
+        };
+        assert_eq!(reply.placement_route.unwrap().group.unwrap().placement_id, "star");
+        assert!(selected(service, 4097).is_err());
+        service.nodes.get_mut("star").unwrap().used_bytes = 4096;
+        assert!(selected(service, 1).is_err());
+        service.nodes.get_mut("star").unwrap().used_bytes = 0;
+        service.nodes.get_mut("star-2").unwrap().draining = true;
+        assert!(selected(service, 1).is_err());
+        assert_eq!(service.native_objects.stage_revision(start.stage_id), Some(start.stage_id));
+    }
+
+    #[test]
     #[cfg(feature = "metadata-consensus")]
     fn live_membership_health_restores_from_local_snapshot_and_streamed_checkpoint() {
         use crate::cluster::{ChunkMembershipHealth, MembershipStatus};
