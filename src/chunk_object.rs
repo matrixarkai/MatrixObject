@@ -203,16 +203,43 @@ pub fn verify_and_cut(
     digest_page: Option<&[u8]>,
     pages: &[&[u8]],
 ) -> Result<Vec<u8>, ObjectError> {
+    let mut bytes = Vec::new();
+    verify_and_cut_into(extent, page_bytes, read, digest_page, pages, &mut bytes)?;
+    Ok(bytes)
+}
+
+/// Verify complete pages before appending the requested bytes to the caller's output.
+pub(crate) fn verify_and_cut_into(
+    extent: &ChunkExtent,
+    page_bytes: u64,
+    read: &ExtentRead,
+    digest_page: Option<&[u8]>,
+    pages: &[&[u8]],
+    output: &mut Vec<u8>,
+) -> Result<(), ObjectError> {
     if pages.len() as u64 != read.pages {
         return Err(ObjectError::Corruption("an extent read returned the wrong number of pages".into()));
     }
     chunk_integrity::verify_range(&extent.digest, digest_page, extent.length, page_bytes, read.first_page, pages)
         .map_err(|error| error.into_object_error())?;
-    let mut bytes = Vec::with_capacity(pages.iter().map(|page| page.len()).sum());
-    for page in pages {
-        bytes.extend_from_slice(page);
+    let available: usize = pages.iter().map(|page| page.len()).sum();
+    if read.skip > available || read.take > available - read.skip {
+        return Err(ObjectError::Corruption("the requested bytes exceed the verified pages".into()));
     }
-    Ok(bytes[read.skip..read.skip + read.take].to_vec())
+    output.reserve(read.take);
+    let mut skip = read.skip;
+    let mut remaining = read.take;
+    for page in pages {
+        let start = skip.min(page.len());
+        skip -= start;
+        let take = remaining.min(page.len() - start);
+        output.extend_from_slice(&page[start..start + take]);
+        remaining -= take;
+        if remaining == 0 {
+            break;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
