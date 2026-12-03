@@ -49,6 +49,38 @@ fn reservation_and_ready_identity_survive_reopen() {
     assert!(a.authorize(3, 11, 2, [7; 16]).is_err());
     assert!(a.authorize(3, 11, 1, [8; 16]).is_err());
 }
+
+#[test]
+fn an_unpublished_ownership_batch_recovers_to_the_previous_anchor() {
+    let directory = Directory::new();
+    let mut authority = NativeStorageAuthority::open(&directory.0).unwrap();
+    let pending = OwnerState::from_wire(&owner()).unwrap();
+    let first = (3, 11);
+    let second = (3, 12);
+    assert!(authority.commit_distinct(&[(first, pending), (first, pending)]).is_err());
+    assert_eq!(authority.anchor.sequence, 0);
+    authority.commit_distinct(&[(first, pending), (second, pending)]).unwrap();
+    let ready = OwnerState { state: READY, ..pending };
+
+    // Simulate a synchronized registry whose new anchor could not be installed.
+    std::fs::create_dir(&authority.paths.pending).unwrap();
+    assert!(authority.commit_distinct(&[(first, ready), (second, ready)]).is_err());
+    assert!(authority.incarnation().is_err());
+    drop(authority);
+    std::fs::remove_dir(directory.0.join(".native-authority/anchor.pending")).unwrap();
+
+    let mut authority = NativeStorageAuthority::open(&directory.0).unwrap();
+    assert_eq!(authority.anchor.sequence, 2);
+    assert!(authority.authorize(3, 11, 1, [7; 16]).is_err());
+    assert!(authority.authorize(3, 12, 1, [7; 16]).is_err());
+    authority.commit_distinct(&[(first, ready), (second, ready)]).unwrap();
+    drop(authority);
+
+    let authority = NativeStorageAuthority::open(&directory.0).unwrap();
+    assert_eq!(authority.anchor.sequence, 4);
+    authority.authorize(3, 11, 1, [7; 16]).unwrap();
+    authority.authorize(3, 12, 1, [7; 16]).unwrap();
+}
 #[test]
 fn ready_and_retired_namespaces_cannot_be_recreated_or_reassigned() {
     let d = Directory::new();

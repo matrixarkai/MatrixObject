@@ -371,8 +371,33 @@ impl NativeStorageAuthority {
         }
     }
     fn commit(&mut self, key: (u64, u64), owner: OwnerState) -> io::Result<()> {
+        self.commit_distinct(&[(key, owner)])
+    }
+
+    fn commit_distinct(&mut self, transitions: &[((u64, u64), OwnerState)]) -> io::Result<()> {
         self.healthy()?;
-        Self::check_transition(self.owners.get(&key), &owner)?;
+        if transitions.is_empty() {
+            return Ok(());
+        }
+        for (index, (key, owner)) in transitions.iter().enumerate() {
+            if transitions[..index].iter().any(|(previous, _)| previous == key) {
+                return Err(invalid("duplicate owner transition"));
+            }
+            Self::check_transition(self.owners.get(key), owner)?;
+        }
+        // Any partial suffix is uncommitted until its final anchor is published.
+        self.poisoned = true;
+        for &(key, owner) in transitions {
+            self.append_transition(key, owner)?;
+        }
+        self.registry.sync_all()?;
+        Self::persist_anchor(&self.paths, &self.anchor)?;
+        self.owners.extend(transitions.iter().copied());
+        self.poisoned = false;
+        Ok(())
+    }
+
+    fn append_transition(&mut self, key: (u64, u64), owner: OwnerState) -> io::Result<()> {
         let sequence = self
             .anchor
             .sequence
@@ -404,16 +429,10 @@ impl NativeStorageAuthority {
             .length
             .checked_add((payload_end + 32) as u64)
             .ok_or_else(|| invalid("storage registry exhausted"))?;
-        self.poisoned = true;
         self.registry.write_all(&record[..payload_end + 32])?;
-        self.registry.sync_all()?;
-        // A failed anchor update leaves this handle poisoned until recovery.
         self.anchor.sequence = sequence;
         self.anchor.length = length;
         self.anchor.digest.copy_from_slice(&checksum);
-        Self::persist_anchor(&self.paths, &self.anchor)?;
-        self.owners.insert(key, owner);
-        self.poisoned = false;
         Ok(())
     }
     pub(super) fn incarnation(&self) -> io::Result<[u8; 16]> {
