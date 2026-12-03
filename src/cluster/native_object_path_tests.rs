@@ -1078,6 +1078,23 @@ fn native_names_share_writes_and_pins_through_metadata_restart() {
     assert_eq!(client.read_range(&old, 0, 4).unwrap(), b"base");
     let current = client.pin("bucket", "alias", 120_000).unwrap();
     assert_eq!(client.read_range(&current, 0, 4).unwrap(), b"next");
+    if std::env::var_os("MATRIXOBJECT_TEST_NATIVE_PARTIAL_REPLACEMENT").is_some() {
+        client.unlink_name("bucket", "alias", &alias).unwrap();
+        assert!(client.resolve_name("bucket", "alias").is_err());
+        assert!(client.pin("bucket", "alias", 120_000).is_err());
+        drop(client);
+        for node in &mut cluster.meta {
+            node.halt();
+        }
+        for node in &mut cluster.meta {
+            node.restart();
+        }
+        client = cluster.client();
+        assert!(client.resolve_name("bucket", "alias").is_err());
+        assert!(client.pin("bucket", "source", 120_000).is_err());
+        assert_eq!(client.read_range(&old, 0, 4).unwrap(), b"base");
+        assert_eq!(client.read_range(&current, 0, 4).unwrap(), b"next");
+    }
     client.close_pin(&old).unwrap();
     client.close_pin(&current).unwrap();
 }
