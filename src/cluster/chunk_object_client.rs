@@ -252,7 +252,7 @@ impl RemoteMetaClient {
         }
         manifest.validate().map_err(before)?;
         let outcome = crate::chunk_catalog::ChunkOutcome::decide(expected.cloned(), manifest).map_err(before)?;
-        self.publish_chunk_outcome(bucket, key, outcome)
+        self.publish_chunk_outcome(outcome)
     }
 
     /// Append `data` to the live paged object `expected` and publish it one generation later.
@@ -265,6 +265,16 @@ impl RemoteMetaClient {
     pub fn append_chunk_object(
         &mut self,
         expected: &crate::chunk_manifest::ChunkManifest,
+        data: &[u8],
+        options: &ObjectWriteOptions,
+        stripe_bytes: u64,
+    ) -> Result<crate::chunk_manifest::ChunkManifest, ChunkWriteFailure> {
+        self.append_chunk_object_from(std::borrow::Cow::Borrowed(expected), data, options, stripe_bytes)
+    }
+
+    pub(crate) fn append_chunk_object_from(
+        &mut self,
+        expected: std::borrow::Cow<'_, crate::chunk_manifest::ChunkManifest>,
         data: &[u8],
         options: &ObjectWriteOptions,
         stripe_bytes: u64,
@@ -298,7 +308,8 @@ impl RemoteMetaClient {
         }
         let new_extents = self.write_chunk_stripes(&expected.bucket, &expected.key, data, options, stripe_bytes, expected.length).map_err(before)?;
         self.check_operation_deadline().map_err(before)?;
-        let mut extents = expected.extents.clone();
+        let mut extents = Vec::with_capacity(expected.extents.len() + new_extents.len());
+        extents.extend_from_slice(&expected.extents);
         extents.extend(new_extents);
         let generation = expected
             .generation
@@ -306,11 +317,11 @@ impl RemoteMetaClient {
             .ok_or_else(|| before(ObjectError::InvalidArgument("object generation exhausted".into())))?;
         let mut manifest = crate::chunk_object::build_manifest(&expected.bucket, &expected.key, generation, expected.page_bytes, extents).map_err(before)?;
         // an append keeps what the object carries
-        crate::chunk_manifest::ChunkAttributes::of(expected).put_on(&mut manifest);
+        crate::chunk_manifest::ChunkAttributes::of(&expected).put_on(&mut manifest);
         manifest.modified_ms = unix_ms();
         debug_assert_eq!(manifest.length, new_length);
-        let outcome = crate::chunk_catalog::ChunkOutcome::decide(Some(expected.clone()), manifest).map_err(before)?;
-        self.publish_chunk_outcome(&expected.bucket, &expected.key, outcome)
+        let outcome = crate::chunk_catalog::ChunkOutcome::decide(Some(expected.into_owned()), manifest).map_err(before)?;
+        self.publish_chunk_outcome(outcome)
     }
 
     /// Publish `expected` again one generation later with exactly its extents: the fence an append
@@ -327,7 +338,7 @@ impl RemoteMetaClient {
             .checked_add(1)
             .ok_or_else(|| before(ObjectError::InvalidArgument("object generation exhausted".into())))?;
         let outcome = crate::chunk_catalog::ChunkOutcome::decide(Some(expected.clone()), again).map_err(before)?;
-        self.publish_chunk_outcome(&expected.bucket, &expected.key, outcome)
+        self.publish_chunk_outcome(outcome)
     }
 
     /// Publish `expected` again one generation later with `attributes` in place of the ones it carries and exactly its
@@ -350,7 +361,7 @@ impl RemoteMetaClient {
             .checked_add(1)
             .ok_or_else(|| before(ObjectError::InvalidArgument("object generation exhausted".into())))?;
         let outcome = crate::chunk_catalog::ChunkOutcome::decide(Some(expected.clone()), again).map_err(before)?;
-        self.publish_chunk_outcome(&expected.bucket, &expected.key, outcome)
+        self.publish_chunk_outcome(outcome)
     }
 
     /// Publish the manifest `source` under another key of its bucket: the same extents, attributes and length, a new
@@ -378,7 +389,7 @@ impl RemoteMetaClient {
         alias.generation = generation;
         alias.validate().map_err(before)?;
         let outcome = crate::chunk_catalog::ChunkOutcome::decide(expected.cloned(), alias).map_err(before)?;
-        self.publish_chunk_outcome(&source.bucket, to_key, outcome)
+        self.publish_chunk_outcome(outcome)
     }
 
     /// Publish a decided outcome. A refusal the leader decided (the generation moved, the catalog is
@@ -386,8 +397,6 @@ impl RemoteMetaClient {
     /// it is called anything, and never replayed.
     fn publish_chunk_outcome(
         &mut self,
-        bucket: &str,
-        key: &str,
         outcome: crate::chunk_catalog::ChunkOutcome,
     ) -> Result<crate::chunk_manifest::ChunkManifest, ChunkWriteFailure> {
         match self.publish_chunk_manifest_retaining(outcome) {
@@ -396,9 +405,11 @@ impl RemoteMetaClient {
                 Err(ChunkWriteFailure::BeforePublication(error))
             }
             Err((error, outcome)) => {
-                if let Ok(current) = self.read_chunk_manifest(bucket, key) {
-                    if outcome.after().ok() == Some(&current) {
-                        return Ok(current);
+                if let Ok(after) = outcome.after() {
+                    if let Ok(current) = self.read_chunk_manifest(&after.bucket, &after.key) {
+                        if after == &current {
+                            return Ok(current);
+                        }
                     }
                 }
                 Err(ChunkWriteFailure::PublicationUnconfirmed { error, outcome })
@@ -431,7 +442,7 @@ impl RemoteMetaClient {
             ..Default::default()
         };
         let outcome = crate::chunk_catalog::ChunkOutcome::decide(Some(current.clone()), tombstone).map_err(before)?;
-        self.publish_chunk_outcome(bucket, key, outcome)
+        self.publish_chunk_outcome(outcome)
     }
 
     /// Read `offset..offset + length` of the object `manifest` describes. Every page that comes back
