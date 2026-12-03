@@ -363,6 +363,12 @@ pub(super) fn prepare(
                     "native allocation members do not match the configured group",
                 ));
             }
+            if std::iter::once(&group.placement_id)
+                .chain(&group.member_ids)
+                .any(|id| service.nodes.get(id).is_some_and(|node| node.draining))
+            {
+                return Err(refused("native allocation group is draining"));
+            }
             chunk.allocation_id = after;
             let (volume, id) = crate::object_manifest::chunk_identity_of_index(after);
             extent.volume_id = volume;

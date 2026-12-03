@@ -722,6 +722,53 @@ fn measure_native_publication_at_interleaved_catalogs() {
     }
 }
 
+fn verify_native_drain(cluster: &Cluster, client: &mut NativeObjectClient) {
+    let contents = b"sealed";
+    let len = contents.len() as u64;
+    let mut stage = client
+        .begin("bucket", "before-drain", "writer", [1; 32], len, None, 120_000)
+        .unwrap();
+    let owned = client.allocate(&mut stage, "native-group", len).unwrap();
+    client
+        .write_sealed_chunk(&stage, &owned, contents, [3; 16])
+        .unwrap();
+    client.publish(&stage, false).unwrap();
+
+    let endpoints: Vec<_> = cluster.meta.iter().map(|node| node.address.clone()).collect();
+    let mut meta = RemoteMetaClient::connect_raft_catalog(
+        &endpoints,
+        71,
+        &MetaClientOptions::default(),
+    )
+    .unwrap();
+    let heartbeat = meta
+        .heartbeat_placement_node("native-2", 0, 1 << 30, true, true, 1)
+        .unwrap();
+    assert!(heartbeat.draining);
+
+    let mut pending = client
+        .begin("bucket", "during-drain", "writer", [2; 32], len, None, 120_000)
+        .unwrap();
+    let revision = pending.revision;
+    let error = client.allocate(&mut pending, "native-group", len).err().unwrap();
+    assert!(
+        matches!(error, NativeObjectError::Unknown(detail) if detail.to_string().contains("draining"))
+    );
+    assert_eq!(pending.revision, revision);
+    let recovered = client
+        .recover_stage("bucket", "during-drain", "writer", [2; 32])
+        .unwrap();
+    assert_eq!(recovered.revision, revision);
+    let pin = client.pin("bucket", "before-drain", 120_000).unwrap();
+    assert_eq!(client.read_range(&pin, 0, contents.len()).unwrap(), contents);
+    client.close_pin(&pin).unwrap();
+    let heartbeat = meta
+        .heartbeat_placement_node("native-2", 0, 1 << 30, false, true, 2)
+        .unwrap();
+    assert!(!heartbeat.draining);
+    client.allocate(&mut pending, "native-group", len).unwrap();
+}
+
 #[test]
 fn native_object_stages_pins_and_data_only_appends_survive_six_process_restarts() {
     let mut cluster = Cluster::new();
@@ -898,6 +945,7 @@ fn native_object_stages_pins_and_data_only_appends_survive_six_process_restarts(
     );
     client.close_pin(&pin).unwrap();
     println!("NATIVE_OBJECT_PROCESS_EVIDENCE metadata=3 data=3 restarts=6 steady_appends=64 steady_metadata_commits=0 exact_bytes={} original_pending_retry=passed released_pin=refused",expected.len());
+    verify_native_drain(&cluster, &mut client);
 }
 
 #[test]
