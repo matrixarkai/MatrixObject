@@ -391,6 +391,11 @@ impl Cluster {
     }
 
     #[cfg(target_os = "linux")]
+    pub(super) fn data_endpoints(&self) -> Vec<String> {
+        self.data.iter().map(|node| node.address.clone()).collect()
+    }
+
+    #[cfg(target_os = "linux")]
     pub(super) fn ownership_groups(&self) -> std::collections::BTreeMap<usize, usize> {
         let mut groups = std::collections::BTreeMap::new();
         for node in &self.data {

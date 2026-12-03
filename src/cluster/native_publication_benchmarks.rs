@@ -4,6 +4,119 @@ use super::native_object_path_tests::{cluster_write_bytes, Cluster};
 use std::time::Instant;
 
 #[test]
+#[ignore = "release-mode publication and repair interference benchmark"]
+fn measure_native_publication_during_repair() {
+    use crate::cluster::meta_server::native_object_path_tests::allocation_measurement;
+    use crate::cluster::{PageRepairStatus, RemoteReplicaClient, RemoteReplicaSet, ReplicaClientOptions};
+    use crate::{ChunkId, PageId};
+    use std::time::Duration;
+
+    const PAIRS: usize = 48;
+    const PAGES_PER_REPAIR: usize = 4;
+    const PAYLOAD: [u8; 4096] = [44; 4096];
+    for corpus in [128, 4096] {
+        let cluster = Cluster::new();
+        let mut client = cluster.client();
+        let publish = |client: &mut crate::cluster::native_object_client::NativeObjectClient, index: usize| {
+            let key = format!("repair-publish-{index:08}");
+            let attempt = (index as u128 + 1).to_le_bytes();
+            let mut nonce = [0; 32];
+            nonce[..16].copy_from_slice(&attempt);
+            let mut stage = client.begin("bucket", &key, "writer", nonce, PAYLOAD.len() as u64, None, 120_000).unwrap();
+            let owned = client.allocate(&mut stage, "native-group", PAYLOAD.len() as u64).unwrap();
+            client.write_sealed_chunk(&stage, &owned, &PAYLOAD, attempt).unwrap();
+            let published = client.publish(&stage, false).unwrap();
+            assert_eq!(published.manifest.length, PAYLOAD.len() as u64);
+        };
+        for index in 0..corpus {
+            publish(&mut client, index);
+        }
+        let endpoints = cluster.data_endpoints();
+        let options = ReplicaClientOptions {
+            max_payload_bytes: 64 * 1024,
+            read_timeout: Duration::from_secs(5),
+            ..Default::default()
+        };
+        let page = |index| PageId {
+            chunk_id: ChunkId::new(81, 1).unwrap(),
+            page_index: index as u64,
+        };
+        let seed = vec![19; 32 * 1024];
+        for endpoint in &endpoints[..2] {
+            let mut replica = RemoteReplicaClient::connect(endpoint, &options).unwrap();
+            for index in 0..PAIRS * PAGES_PER_REPAIR {
+                replica.write_chunk(page(index), 0, &seed).unwrap();
+            }
+        }
+        let mut repair = RemoteReplicaSet::connect(&endpoints, 2, 2, &options).unwrap();
+        let mut latency = [Vec::new(), Vec::new()];
+        let mut allocation_calls = [0, 0];
+        let mut storage_writes = [0, 0];
+        let mut metadata_writes = [0, 0];
+        for pair in 0..PAIRS {
+            let mut reports = [(0, 0, 0, 0); 2];
+            let mut overlaps = false;
+            for condition in [pair % 2, 1 - pair % 2] {
+                let index = corpus + pair * 2 + condition;
+                let before = cluster_write_bytes(&cluster);
+                let measure = |client: &mut _| {
+                    allocation_measurement::start();
+                    let start = Instant::now();
+                    publish(client, index);
+                    let end = Instant::now();
+                    let calls = allocation_measurement::finish().0;
+                    (start, end, calls)
+                };
+                let (start, end, calls) = if condition == 0 {
+                    measure(&mut client)
+                } else {
+                    let gate = std::sync::Barrier::new(2);
+                    std::thread::scope(|scope| {
+                        let worker = scope.spawn(|| {
+                            gate.wait();
+                            let started = Instant::now();
+                            for page_index in pair * PAGES_PER_REPAIR..(pair + 1) * PAGES_PER_REPAIR {
+                                let report = repair.repair_chunk(&page(page_index)).unwrap();
+                                assert_eq!(report.members[2], PageRepairStatus::Installed);
+                            }
+                            (started, Instant::now())
+                        });
+                        gate.wait();
+                        let publication = measure(&mut client);
+                        let (repair_start, repair_end) = worker.join().unwrap();
+                        overlaps = publication.0 < repair_end && repair_start < publication.1;
+                        publication
+                    })
+                };
+                let after = cluster_write_bytes(&cluster);
+                reports[condition] = ((end - start).as_nanos(), calls, after.0 - before.0, after.1 - before.1);
+            }
+            if overlaps {
+                for (condition, (elapsed, calls, data, meta)) in reports.into_iter().enumerate() {
+                    latency[condition].push(elapsed);
+                    allocation_calls[condition] += calls;
+                    storage_writes[condition] += data;
+                    metadata_writes[condition] += meta;
+                }
+            }
+        }
+        assert!(!latency[0].is_empty(), "no publications overlapped repair");
+        for (index, condition) in ["idle", "repair"].into_iter().enumerate() {
+            let samples = &mut latency[index];
+            samples.sort_unstable();
+            let count = samples.len();
+            let p95 = samples[(count * 95).div_ceil(100) - 1];
+            eprintln!(
+                "NATIVE_PUBLICATION_REPAIR corpus={corpus} condition={condition} pairs={count} p50_ns={} p95_ns={p95} max_ns={} allocations={} data_B={} meta_B={} logical_B={}",
+                samples[(count * 50).div_ceil(100) - 1], samples[count - 1],
+                allocation_calls[index], storage_writes[index], metadata_writes[index],
+                count * PAYLOAD.len(),
+            );
+        }
+    }
+}
+
+#[test]
 #[ignore = "release-mode publication benchmark with concurrent network clients"]
 fn measure_concurrent_native_publication() {
     const PER_CLIENT: usize = 64;
