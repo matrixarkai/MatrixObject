@@ -1796,30 +1796,38 @@ fn apply_state_install(
                     "install exceeds byte capacity".into(),
                 ));
             }
-            let mut candidate = node.service.clone();
-            candidate.install_chunk_state(page.clone(), state.clone())?;
-            if let Some(journal) = node.journal.as_mut() {
-                let persisted = (|| {
-                    if journal.try_persist_page_install(
-                        existed.then_some(&node.service),
-                        &mut candidate,
-                        &page,
-                        &state,
-                    )? {
-                        return Ok(());
-                    }
+            if let Some(error) = node.service.writable_admission_error() {
+                return Err(error);
+            }
+            let outcome = node.journal.as_ref().and_then(|journal| {
+                journal.plan_page_install(existed.then_some(&node.service), &page, &state)
+            });
+            let persisted = if let Some(outcome) = outcome {
+                let journal = node.journal.as_mut().unwrap();
+                // The replica lock excludes readers until sync completes. A failed
+                // append fences this replica before releasing that lock.
+                node.service.install_chunk_state(page.clone(), state)?;
+                node.service.mark_metadata_mutation();
+                let context = journal.capture_context(&node.service);
+                journal.append_owned(outcome, context, true).map(|_| ())
+            } else {
+                let mut candidate = node.service.clone();
+                candidate.install_chunk_state(page.clone(), state.clone())?;
+                let result = node.journal.as_mut().map_or(Ok(()), |journal| {
                     journal.checkpoint_page_install(&candidate, &page, &state)
-                })();
-                // Publish the candidate in memory only after durable replacement succeeds.
-                if let Err(error) = persisted {
-                    node.health.fail();
-                    return Err(ObjectError::Corruption(format!(
-                        "install persistence failed; restart required: {error}"
-                    )));
+                });
+                if result.is_ok() {
+                    node.service = candidate;
                 }
+                result
+            };
+            if let Err(error) = persisted {
+                node.health.fail();
+                return Err(ObjectError::Corruption(format!(
+                    "install persistence failed; restart required: {error}"
+                )));
             }
             node.used_bytes.set(used);
-            node.service = candidate;
             node.track_resident_mutation(&page, existed)?;
             node.trim_residency()?;
         }
