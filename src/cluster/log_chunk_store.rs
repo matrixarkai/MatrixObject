@@ -560,6 +560,10 @@ impl LogChunkStore {
             }
         });
         self.native_authority()?.commit_distinct(&prepared).map_err(io_error)?;
+        #[cfg(test)]
+        if std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_BATCHES").is_some() {
+            eprintln!("NATIVE_OWNERSHIP_GROUP {}", prepared.len());
+        }
         Ok(Some(replies))
     }
 
