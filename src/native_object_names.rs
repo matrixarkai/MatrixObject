@@ -81,6 +81,19 @@ impl NativeObjectNames {
             .is_some_and(|identity| !self.name_counts.contains_key(identity))
     }
 
+    /// Drop the canonical key reservation after no pinned generation can refer to it.
+    pub(crate) fn forget_retired_anchor(&mut self, name: &ObjectId) -> usize {
+        let Some(&identity) = self.anchor_names.get(name) else { return 0 };
+        if self.name_counts.contains_key(&identity) {
+            return 0;
+        }
+        self.anchor_names.remove(name);
+        self.anchors.remove(&identity);
+        let removed = record_bound(name);
+        self.encoded_bound -= removed;
+        removed
+    }
+
     pub(crate) fn register(
         &mut self,
         anchor: ObjectId,

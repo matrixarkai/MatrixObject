@@ -1113,6 +1113,9 @@ impl NativeObjectState {
             if manifest.extents.iter().any(|extent| extent.flags & CHUNK_FLAG_SEALED == 0) {
                 return Err(refused("final native unlink requires sealed extents"));
             }
+            if !self.has_retained_generations(&canonical) {
+                names.forget_retired_anchor(&canonical);
+            }
             self.prepare_published_retirements(manifest, 0..manifest.extents.len(), position)?
         } else {
             (Vec::new(), 0)
@@ -1516,6 +1519,10 @@ impl NativeObjectState {
             .any(|(_, retained)| Self::manifest_names_retirement(&retained.manifest, extent))
     }
 
+    fn has_retained_generations(&self, object: &ObjectId) -> bool {
+        self.retained.range((object.clone(), 0)..=(object.clone(), u64::MAX)).next().is_some()
+    }
+
     /// Return a replaced allocation only after all retained views have released it.
     pub fn eligible_published_retirement(
         &self,
@@ -1733,7 +1740,7 @@ impl NativeObjectState {
             } else {
                 0
             };
-        let size = self.budget(remove, 0)?;
+        let mut size = self.budget(remove, 0)?;
         let revision = self.next_revision(position)?;
         retained.readers = retained
             .readers
@@ -1741,6 +1748,9 @@ impl NativeObjectState {
             .ok_or_else(|| corrupt("native pin retention count underflow"))?;
         if retained.readers == 0 {
             self.retained.remove(&key);
+            if self.names.is_retired_anchor(&key.0) && !self.has_retained_generations(&key.0) {
+                size -= self.names.forget_retired_anchor(&key.0);
+            }
             if !self.published_retirements.is_empty() {
                 for extent in &retained.manifest.extents {
                     let allocation = (extent.volume_id << 32) | extent.chunk_id;
