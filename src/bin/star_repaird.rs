@@ -96,10 +96,17 @@ mod worker {
             let workers = number("MATRIXOBJECT_REPAIR_WORKERS", 4, 1, 16)? as usize;
             let active_groups = number("MATRIXOBJECT_REPAIR_ACTIVE_GROUPS", 32, 1, 128)? as usize;
             let batch_pages = number("MATRIXOBJECT_REPAIR_BATCH_PAGES", 16, 1, 64)? as usize;
-            let transfer_limit = std::num::NonZeroU32::new(
+            let aggregate_rate = std::num::NonZeroU32::new(
                 number("MATRIXOBJECT_REPAIR_TRANSFER_MIB_PER_SEC", 0, 0, 65_536)? as u32,
-            )
-            .map(|rate| Arc::new(RepairTransferLimit::new(rate)));
+            );
+            let destination_rate = std::num::NonZeroU32::new(
+                number("MATRIXOBJECT_REPAIR_DESTINATION_MIB_PER_SEC", 0, 0, 65_536)? as u32,
+            );
+            let transfer_limit = if let Some(rate) = destination_rate {
+                Some(Arc::new(RepairTransferLimit::with_destination_limit(aggregate_rate, rate)))
+            } else {
+                aggregate_rate.map(|rate| Arc::new(RepairTransferLimit::new(rate)))
+            };
             let interval =
                 Duration::from_millis(number("MATRIXOBJECT_REPAIR_INTERVAL_MS", 500, 100, 60_000)?);
             let sweep_interval = Duration::from_millis(number(
