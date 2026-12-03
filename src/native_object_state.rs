@@ -486,6 +486,7 @@ pub struct NativeObjectState {
     retired_stages: OrdMap<u64, RetiredStage>,
     owners: OrdMap<ObjectId, u64>,
     pins: OrdMap<u64, NativeReadPin>,
+    pin_deadlines: OrdSet<(u64, u64)>,
     retained: OrdMap<VersionKey, Retained>,
     revision: u64,
     last_position: u64,
@@ -540,9 +541,9 @@ impl NativeObjectState {
     }
 
     pub(crate) fn expired_pins(&self, now: u64) -> impl Iterator<Item = (u64, u64)> + '_ {
-        self.pins.iter().filter_map(move |(&id, pin)| {
-            (pin.expires_at_ms <= now).then_some((id, pin.expires_at_ms))
-        })
+        self.pin_deadlines
+            .range(..=(now, u64::MAX))
+            .map(|&(expiry, id)| (id, expiry))
     }
 
     pub(crate) fn empty_retired_stages(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
@@ -1071,6 +1072,7 @@ impl NativeObjectState {
         retained.readers += 1;
         self.retained.insert(key, retained);
         self.last_position = pin.pin_id;
+        self.pin_deadlines.insert((pin.expires_at_ms, pin.pin_id));
         self.pins.insert(pin.pin_id, pin);
         self.revision = revision;
         self.body_bytes = size;
@@ -1130,6 +1132,8 @@ impl NativeObjectState {
         next.expires_at_ms = expires;
         let size = self.budget(bytes_cost(pin), bytes_cost(&next))?;
         let revision = self.next_revision(position)?;
+        self.pin_deadlines.remove(&(expected_expiry, id));
+        self.pin_deadlines.insert((expires, id));
         self.pins.insert(id, next);
         self.last_position = position;
         self.revision = revision;
@@ -1184,6 +1188,7 @@ impl NativeObjectState {
         } else {
             self.retained.insert(key, retained);
         }
+        self.pin_deadlines.remove(&(expected_expiry, id));
         self.pins.remove(&id);
         self.last_position = position;
         self.revision = revision;
@@ -1350,6 +1355,7 @@ impl NativeObjectState {
             }
             retained.readers += 1;
             state.body_bytes = state.budget(0, bytes_cost(&pin))?;
+            state.pin_deadlines.insert((pin.expires_at_ms, pin.pin_id));
             state.pins.insert(pin.pin_id, pin);
         }
         if state.retained.values().any(|r| r.readers == 0) {
