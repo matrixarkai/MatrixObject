@@ -202,6 +202,10 @@ impl LogChunkStore {
     /// Explicit integration/deployment guard, disabled by default. This is not fresh-allocation,
     /// membership or metadata lease authorization; the upper protocol must provide those.
     pub(crate) fn set_publication_writes(&mut self, enabled: bool) { self.publication_writes = enabled; }
+    #[cfg(test)]
+    pub(super) fn native_anchor_commits(&self) -> usize {
+        self.native_authority.as_ref().unwrap().anchor_commits
+    }
     pub(crate) fn set_publication_payload_limit(&mut self, limit: usize) { self.publication_payload_limit = limit; }
 
     pub(super) fn recover_native_authority_for_serving(&mut self) -> std::io::Result<()> {

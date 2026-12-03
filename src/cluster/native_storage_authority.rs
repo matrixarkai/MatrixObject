@@ -133,6 +133,8 @@ pub(super) struct NativeStorageAuthority {
     entry_buffer: Entry,
     owners: HashMap<(u64, u64), OwnerState>,
     poisoned: bool,
+    #[cfg(test)]
+    pub(super) anchor_commits: usize,
 }
 impl NativeStorageAuthority {
     pub(super) fn path(root: &Path) -> PathBuf {
@@ -302,6 +304,8 @@ impl NativeStorageAuthority {
             },
             owners,
             poisoned: false,
+            #[cfg(test)]
+            anchor_commits: 0,
         })
     }
     fn read_anchor(path: &Path) -> io::Result<Anchor> {
@@ -396,6 +400,10 @@ impl NativeStorageAuthority {
         }
         self.registry.sync_all()?;
         Self::persist_anchor(&self.paths, &self.anchor)?;
+        #[cfg(test)]
+        {
+            self.anchor_commits += 1;
+        }
         self.owners.extend(transitions.iter().copied());
         self.poisoned = false;
         Ok(())
