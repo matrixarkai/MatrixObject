@@ -1764,7 +1764,7 @@ fn apply_state_install(
             let stage = node.staged.as_ref().ok_or_else(|| {
                 ObjectError::PreconditionFailed("no page install is staged".into())
             })?;
-            if stage.begin.token != request.token {
+            if stage.token() != request.token {
                 return Err(ObjectError::PreconditionFailed(
                     "install token differs from staged operation".into(),
                 ));
