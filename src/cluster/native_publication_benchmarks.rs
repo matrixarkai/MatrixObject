@@ -178,6 +178,109 @@ fn measure_native_publication_during_repair() {
 }
 
 #[test]
+#[ignore = "release-mode repair pacing with two concurrent destinations"]
+fn measure_repair_pacing_across_destinations() {
+    use crate::cluster::{
+        native_object_client::NativeObjectClient, PageRepairStatus, RemoteReplicaClient,
+        RemoteReplicaSet, RepairTransferLimit, ReplicaClientOptions,
+    };
+    use crate::{ChunkId, PageId};
+    use std::{num::NonZeroU32, sync::{Arc, Barrier}, time::Duration};
+
+    const PAGES: usize = 16;
+    const PARTS: usize = 8;
+    const PART: [u8; 32 * 1024] = [19; 32 * 1024];
+    let page = |index: usize| PageId {
+        chunk_id: ChunkId::new(81, 1).unwrap(),
+        page_index: index as u64,
+    };
+    let options = ReplicaClientOptions {
+        max_payload_bytes: 64 * 1024,
+        read_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+    let publish = |client: &mut NativeObjectClient, index: usize| {
+        let payload = [41; 4096];
+        let key = format!("repair-pacing-publication-{index:08}");
+        let attempt = (index as u128 + 1).to_le_bytes();
+        let mut nonce = [0; 32];
+        nonce[..16].copy_from_slice(&attempt);
+        let mut stage = client.begin("bucket", &key, "writer", nonce, 4096, None, 120_000).unwrap();
+        let chunk = client.allocate(&mut stage, "native-group", 4096).unwrap();
+        client.write_sealed_chunk(&stage, &chunk, &payload, attempt).unwrap();
+        assert_eq!(client.publish(&stage, false).unwrap().manifest.length, 4096);
+    };
+
+    let groups = [Cluster::new(), Cluster::new()];
+    let mut foreground = groups[0].client();
+    for (index, cluster) in groups.iter().enumerate() {
+        let endpoints = cluster.data_endpoints();
+        for endpoint in &endpoints[..2] {
+            let mut node = RemoteReplicaClient::connect(endpoint, &options).unwrap();
+            for index in 0..2 * PAGES {
+                for part in 0..PARTS {
+                    node.write_chunk(page(index), (part * PART.len()) as u64, &PART).unwrap();
+                }
+            }
+        }
+        assert_eq!(endpoints.len(), 3, "group {index} is missing a repair destination");
+    }
+    let rate = NonZeroU32::new(1).unwrap();
+    for (case, mode) in ["aggregate", "destination"].into_iter().enumerate() {
+        let limit = Arc::new(if case == 0 {
+            RepairTransferLimit::new(rate)
+        } else {
+            RepairTransferLimit::with_destination_limit(None, rate)
+        });
+        let replica_sets: Vec<_> = groups.iter().map(|cluster| {
+            let endpoints = cluster.data_endpoints();
+            let mut replicas = RemoteReplicaSet::connect(&endpoints, 2, 2, &options).unwrap();
+            replicas.set_repair_transfer_limit(Some(Arc::clone(&limit)));
+            replicas
+        }).collect();
+        let gate = Barrier::new(replica_sets.len() + 1);
+        let (repairs, mut publications) = std::thread::scope(|scope| {
+            let workers: Vec<_> = replica_sets.into_iter().map(|mut replicas| {
+                let gate = &gate;
+                scope.spawn(move || {
+                    gate.wait();
+                    let start = Instant::now();
+                    for index in case * PAGES..(case + 1) * PAGES {
+                        let report = replicas.repair_chunk(&page(index)).unwrap();
+                        assert_eq!(report.members[2], PageRepairStatus::Installed);
+                    }
+                    (start, Instant::now())
+                })
+            }).collect();
+            gate.wait();
+            let publications: Vec<_> = (0..32).map(|index| {
+                let start = Instant::now();
+                publish(&mut foreground, case * 32 + index);
+                (start, Instant::now())
+            }).collect();
+            let repairs: Vec<_> = workers.into_iter().map(|worker| worker.join().unwrap()).collect();
+            (repairs, publications)
+        });
+        let (first, last) = (
+            repairs.iter().map(|(start, _)| *start).min().unwrap(),
+            repairs.iter().map(|(_, end)| *end).max().unwrap(),
+        );
+        let min_slots = if case == 0 { 2 * PAGES - 1 } else { PAGES - 1 };
+        assert!(last.duration_since(first) >= Duration::from_millis(250 * min_slots as u64));
+        publications.retain(|(start, end)| repairs.iter().all(|(left, right)| start < right && left < end));
+        assert!(publications.len() >= 16, "insufficient publications overlapping both destinations");
+        let mut elapsed: Vec<_> = publications.iter().map(|(start, end)| end.duration_since(*start)).collect();
+        elapsed.sort_unstable();
+        let samples = elapsed.len();
+        let p95 = elapsed[(samples * 95).div_ceil(100) - 1].as_nanos();
+        eprintln!(
+            "NATIVE_REPAIR_DESTINATIONS mode={mode} destinations=2 payload_B={} elapsed_ns={} publication_samples={samples} publication_p95_ns={p95}",
+            2 * PAGES * PARTS * PART.len(), last.duration_since(first).as_nanos(),
+        );
+    }
+}
+
+#[test]
 #[ignore = "release-mode publication benchmark with concurrent network clients"]
 fn measure_concurrent_native_publication() {
     const PER_CLIENT: usize = 64;
