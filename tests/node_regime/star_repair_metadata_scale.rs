@@ -104,6 +104,12 @@ fn exercise(pages: u64) {
     let mut repaired = 0;
     let mut batches = 0;
     loop {
+        // The next page still has two stale replicas. Serve the current
+        // range from the quorum while those replicas are in maintenance.
+        assert_eq!(
+            set.read_chunk(&page(repaired), 64, 32).unwrap().data,
+            payload(repaired, 2)[64..96]
+        );
         let batch = set.repair_inventory_batch(after.as_ref(), 7).unwrap();
         assert!(!batch.blocked);
         assert!(!batch.pages.is_empty());
