@@ -45,6 +45,14 @@ use resident_data::ResidentData;
 /// buffer an open of a sealed chunk needs, however large the chunk is.
 const REPLAY_PIECE: usize = 256 * 1024;
 
+pub(crate) fn sync_log_directory(directory: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    File::open(directory)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = directory;
+    Ok(())
+}
+
 #[cfg(unix)]
 fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
     std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
@@ -1486,6 +1494,18 @@ impl LogChunk {
         data: &[u8],
         attempt: [u8; 16],
     ) -> Result<(), LogError> {
+        self.initialize_and_seal_publication_file(epoch, initialization, data, attempt)?;
+        self.sync_initialization_directory()
+    }
+
+    /// Flush the file. The caller must sync the directory before acknowledging the creation.
+    pub(crate) fn initialize_and_seal_publication_file(
+        &mut self,
+        epoch: u64,
+        initialization: [u8; 16],
+        data: &[u8],
+        attempt: [u8; 16],
+    ) -> Result<(), LogError> {
         if data.is_empty() || data.len() > MAX_RECORD_DATA || data.len() as u64 > self.max_length {
             return Err(LogError::Bounds("initial publication record size"));
         }
@@ -1495,8 +1515,7 @@ impl LogChunk {
         } else {
             self.append_and_seal_publication(epoch, 0, data, attempt)?;
         }
-        // Sealing has already flushed the file. This persists its directory entry.
-        self.sync_initialization_directory()
+        Ok(())
     }
     /// The durable initialization identity recovered from the file. Authoritative replica
     /// qualification, metadata incarnation and writer ownership remain the caller's duty.
@@ -1538,15 +1557,12 @@ impl LogChunk {
     }
     fn sync_initialization_directory(&mut self) -> Result<(), LogError> {
         // Follow the journal creation contract: Unix must persist the new directory entry.
-        #[cfg(unix)]
-        if let Err(error) = File::open(
+        if let Err(error) = sync_log_directory(
             self.path
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or(Path::new(".")),
-        )
-        .and_then(|directory| directory.sync_all())
-        {
+        ) {
             self.failed = true;
             return Err(error.into());
         }
