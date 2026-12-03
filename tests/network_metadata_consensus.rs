@@ -867,6 +867,24 @@ fn a_chunk_object_round_trips_through_a_star_quorum_and_a_wrong_digest_fails_its
     assert_eq!(client.read_chunk_manifest("chunk", "many").unwrap().extents.len(), 3);
     assert_eq!(client.read_chunk_manifest("chunk", "tiny").unwrap().extents.len(), 1);
 
+    let paged = client.read_chunk_manifest("chunk", "many").unwrap();
+    let original = bytes(40_000, 40_000);
+    let offset = stripe as usize - 2;
+    let patch = b"edit";
+    let updated = client.overwrite_chunk_object_range(&paged, offset as u64, patch, &options).unwrap();
+    assert_eq!(updated.generation, paged.generation + 1);
+    assert_eq!(updated.extents[2], paged.extents[2]);
+    assert_ne!(updated.extents[0], paged.extents[0]);
+    assert_ne!(updated.extents[1], paged.extents[1]);
+    let mut changed = original.clone();
+    changed[offset..offset + patch.len()].copy_from_slice(patch);
+    assert_eq!(client.read_chunk_object("chunk", "many", &options).unwrap().1, changed);
+    assert_eq!(client.read_chunk_object_range(&paged, 0, paged.length, &options).unwrap(), original);
+    assert!(matches!(client.overwrite_chunk_object_range(&paged, offset as u64, patch, &options),
+        Err(ChunkWriteFailure::BeforePublication(ObjectError::PreconditionFailed(_)))));
+    assert!(matches!(client.overwrite_chunk_object_range(&updated, updated.length - 1, patch, &options),
+        Err(ChunkWriteFailure::BeforePublication(ObjectError::InvalidArgument(_)))));
+
     // an overwrite is one generation later, and one decided from a stale manifest is refused
     let first = client.read_chunk_manifest("chunk", "few").unwrap();
     let second_data = bytes(5000, 7);
