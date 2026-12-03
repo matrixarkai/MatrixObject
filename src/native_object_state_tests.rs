@@ -790,9 +790,9 @@ fn native_names_roundtrip_with_native_snapshot_and_keep_their_anchor() {
     assert!(state.image_size_bound() >= encoded.len());
     let reopened = NativeObjectState::from_bytes(&encoded).unwrap();
     reopened.validate_snapshot(&catalog, 12).unwrap();
-    assert!(reopened.resolve_object_name(&canonical).is_err());
+    assert!(reopened.resolve_object_name(canonical.clone()).is_err());
     assert_eq!(reopened.resolve_registered_name(&alias), Some((binding, &canonical)));
-    assert_eq!(reopened.resolve_object_name(&alias).unwrap(), canonical);
+    assert_eq!(reopened.resolve_object_name(alias.clone()).unwrap(), canonical);
     assert!(reopened.validate_snapshot(&ChunkCatalog::default(), 12).is_err());
     assert_eq!(reopened.to_bytes().unwrap(), encoded);
 }

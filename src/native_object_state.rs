@@ -894,14 +894,14 @@ impl NativeObjectState {
         self.names.resolve(name)
     }
 
-    pub(crate) fn resolve_object_name(&self, name: &ObjectId) -> Result<ObjectId, ObjectError> {
-        if let Some((_, anchor)) = self.names.resolve(name) {
+    pub(crate) fn resolve_object_name(&self, name: ObjectId) -> Result<ObjectId, ObjectError> {
+        if let Some((_, anchor)) = self.names.resolve(&name) {
             return Ok(anchor.clone());
         }
-        if self.names.reserves(name) {
+        if self.names.reserves(&name) {
             return Err(refused("native object name was unlinked"));
         }
-        Ok(name.clone())
+        Ok(name)
     }
 
     pub(crate) fn register_object_name(

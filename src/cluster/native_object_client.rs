@@ -189,8 +189,8 @@ impl NativeObjectClient {
             .map_or(0, |m| m.generation)
             .checked_add(1)
             .ok_or_else(|| invalid("object generation exhausted"))?;
-        if expected.is_some_and(|m| m.bucket != bucket || m.key != key) {
-            return Err(invalid("expected object names differ").into());
+        if expected.is_some_and(|m| m.bucket != bucket) {
+            return Err(invalid("expected object belongs to a different bucket").into());
         }
         let mut header = ChunkManifest {
             format_version: CHUNK_MANIFEST_PHYSICAL_FORMAT,
@@ -237,6 +237,71 @@ impl NativeObjectClient {
             chunks: reply.chunks,
         })
     }
+    /// Query the committed identity and binding position for a registered native name.
+    pub fn resolve_name(
+        &mut self,
+        bucket: &str,
+        key: &str,
+    ) -> Result<super::native_object_commands::NativeNameResolution, NativeObjectError> {
+        self.call(NativeObjectRequest::query(NativeObjectRead {
+            kind: 8,
+            bucket: bucket.into(),
+            key: key.into(),
+            ..Default::default()
+        }))?.0.name.ok_or_else(|| invalid("native name lookup omitted the binding").into())
+    }
+
+    /// Register a live object as the canonical record for shared names.
+    pub fn register_name(&mut self, bucket: &str, key: &str) -> Result<(), NativeObjectError> {
+        self.change_name(crate::native_object_outcome::NativeNameMutation {
+            action: 1, bucket: bucket.into(), key: key.into(),
+            ..Default::default()
+        })
+    }
+
+    /// Link an unused name to the exact resolved source binding.
+    pub fn link_name(
+        &mut self,
+        bucket: &str,
+        source: &str,
+        target: &str,
+        expected: &super::native_object_commands::NativeNameResolution,
+    ) -> Result<(), NativeObjectError> {
+        self.change_name(crate::native_object_outcome::NativeNameMutation {
+            action: 2,
+            bucket: bucket.into(),
+            key: source.into(),
+            target_key: target.into(),
+            expected_identity: expected.object_identity,
+            expected_binding: expected.binding_position,
+        })
+    }
+
+    /// Remove exactly the named binding without disturbing another name or an existing read pin.
+    pub fn unlink_name(
+        &mut self,
+        bucket: &str,
+        name: &str,
+        expected: &super::native_object_commands::NativeNameResolution,
+    ) -> Result<(), NativeObjectError> {
+        self.change_name(crate::native_object_outcome::NativeNameMutation {
+            action: 3,
+            bucket: bucket.into(),
+            key: name.into(),
+            expected_identity: expected.object_identity,
+            expected_binding: expected.binding_position,
+            ..Default::default()
+        })
+    }
+
+    fn change_name(
+        &mut self,
+        command: crate::native_object_outcome::NativeNameMutation,
+    ) -> Result<(), NativeObjectError> {
+        self.call(NativeObjectRequest::mutation(Operation::Name(command), 0))?;
+        Ok(())
+    }
+
     pub fn recover_stage(
         &mut self,
         bucket: &str,

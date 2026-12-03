@@ -325,7 +325,8 @@ pub(super) fn read(
             let start = if command.stage_id != 0 {
                 state.stage_start(command.stage_id)
             } else {
-                state.stage_for_object(&ObjectId::new(&command.bucket, &command.key))
+                let object = state.resolve_object_name(ObjectId::new(&command.bucket, &command.key))?;
+                state.stage_for_object(&object)
             }
             .ok_or_else(|| refused("native stage is missing"))?;
             if start.holder != command.holder || start.request_nonce != command.request_nonce {
@@ -491,9 +492,14 @@ pub(super) fn prepare(
                     "native network objects require physical member bindings",
                 ));
             }
+            let object = service.native_objects.resolve_object_name(header.object_id())?;
+            if header.bucket != object.bucket.as_str() || header.key != object.key.as_str() {
+                header.bucket = object.bucket.to_string();
+                header.key = object.key.to_string();
+            }
             if service
                 .chunk_catalog
-                .get(&header.object_id())
+                .get(&object)
                 .is_some_and(|m| {
                     m.extents
                         .last()
@@ -646,7 +652,11 @@ pub(super) fn prepare(
             {
                 return Err(invalid("native pin view and deadline are leader assigned"));
             }
-            let object = ObjectId::new(&pin.bucket, &pin.key);
+            let object = service.native_objects.resolve_object_name(ObjectId::new(&pin.bucket, &pin.key))?;
+            if pin.bucket != object.bucket.as_str() || pin.key != object.key.as_str() {
+                pin.bucket = object.bucket.to_string();
+                pin.key = object.key.to_string();
+            }
             let manifest = service.chunk_catalog.get(&object)
                 .ok_or_else(|| refused("native pinned object is missing"))?;
             if manifest.deleted

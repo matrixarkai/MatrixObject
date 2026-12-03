@@ -595,6 +595,9 @@ impl NativeObjectChange {
             Operation::Begin(command) => {
                 let start = command.start.as_ref().unwrap();
                 let id = start.header()?.object_id();
+                if draft.state.resolve_registered_name(&id).is_some_and(|(_, anchor)| anchor != &id) {
+                    return Err(invalid("native begin outcome must name its canonical object"));
+                }
                 if service.object_manifests.get(&id).is_some()
                     || service.object_manifests.names_key(&id)
                     || service.placements.contains_key(&id)
