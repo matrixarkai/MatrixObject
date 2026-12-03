@@ -45,6 +45,7 @@ fn queued_native_creates_share_reservation_and_completion_anchors() {
     use crate::cluster::log_op::{LogOpRequest, FLAG_CREATE_SEALED};
 
     let fixture = Fixture::new();
+    base(&fixture);
     let root = {
         let mut guard = fixture.node.lock().unwrap();
         let mut store = LogChunkStore::open(fixture.path.parent().unwrap()).unwrap();
@@ -64,20 +65,30 @@ fn queued_native_creates_share_reservation_and_completion_anchors() {
         jobs.push(job);
         receivers.push(receive);
     }
+    // A page mutation exercises the journal synchronization callback after the create run.
+    let (page_job, page_reply) = job(write(0, 4, b"next", 1), 256);
+    jobs.push(page_job);
 
+    let mut reached_sync = false;
     commit_jobs(&fixture.node, &mut jobs, MAX_PAYLOAD_BYTES, |guard| {
+        reached_sync = true;
         assert_eq!(guard.log_chunks.as_ref().unwrap().native_anchor_commits(), 2);
         assert!(receivers.iter().all(|receive| {
             matches!(receive.try_recv(), Err(mpsc::TryRecvError::Empty))
         }));
         finish_deferred_journal(guard)
     });
+    assert!(reached_sync);
     for receive in receivers {
         assert!(matches!(
             receive.recv_timeout(Duration::from_secs(5)).unwrap(),
             Ok(ReplicaReply::LogOp(reply)) if reply.sealed && reply.durable_length == 4
         ));
     }
+    assert!(matches!(
+        page_reply.recv_timeout(Duration::from_secs(5)).unwrap(),
+        Ok(ReplicaReply::Applied)
+    ));
 }
 
 #[test]
