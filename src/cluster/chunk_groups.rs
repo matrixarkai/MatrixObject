@@ -45,6 +45,46 @@ pub struct ChunkGroupCatalog {
     members: BTreeMap<String, String>,
     health: Mutex<BTreeMap<String, ChunkMembershipHealth>>,
 }
+
+#[cfg(feature = "metadata-consensus")]
+pub(super) struct CheckpointCatalog {
+    groups: Vec<ChunkGroupConfig>,
+    health: BTreeMap<String, ChunkMembershipHealth>,
+}
+
+#[cfg(feature = "metadata-consensus")]
+impl CheckpointCatalog {
+    pub(super) fn encode(self) -> Result<Vec<u8>, ObjectError> {
+        encode_catalog(self.groups, &self.health)
+    }
+}
+
+fn encode_catalog(
+    groups: Vec<ChunkGroupConfig>,
+    health: &BTreeMap<String, ChunkMembershipHealth>,
+) -> Result<Vec<u8>, ObjectError> {
+    let image = CatalogImage {
+        version: if health.is_empty() { 1 } else { 2 },
+        groups,
+        health: health
+            .iter()
+            .map(|(id, state)| CatalogHealth {
+                placement_id: id.clone(),
+                state: state.to_bytes(),
+            })
+            .collect(),
+    };
+    let length = image.encoded_len();
+    if length > 2 * 1024 * 1024 {
+        return Err(invalid("chunk group catalog exceeds size bound"));
+    }
+    let mut bytes = Vec::with_capacity(length + 4);
+    bytes.extend_from_slice(b"MOGC");
+    image
+        .encode(&mut bytes)
+        .map_err(|_| invalid("chunk group catalog encoding failed"))?;
+    Ok(bytes)
+}
 impl Clone for ChunkGroupCatalog {
     fn clone(&self) -> Self {
         Self {
@@ -374,23 +414,19 @@ impl ChunkGroupCatalog {
             .health
             .lock()
             .map_err(|_| invalid("catalog health lock poisoned"))?;
-        let image = CatalogImage {
-            version: if health.is_empty() { 1 } else { 2 },
+        encode_catalog(self.groups.values().cloned().collect(), &health)
+    }
+    #[cfg(feature = "metadata-consensus")]
+    pub(super) fn capture_checkpoint(&self) -> Result<CheckpointCatalog, ObjectError> {
+        let health = self
+            .health
+            .lock()
+            .map_err(|_| invalid("catalog health lock poisoned"))?
+            .clone();
+        Ok(CheckpointCatalog {
             groups: self.groups.values().cloned().collect(),
-            health: health
-                .iter()
-                .map(|(id, state)| CatalogHealth {
-                    placement_id: id.clone(),
-                    state: state.to_bytes(),
-                })
-                .collect(),
-        };
-        if image.encoded_len() > 2 * 1024 * 1024 {
-            return Err(invalid("chunk group catalog exceeds size bound"));
-        }
-        let mut bytes = b"MOGC".to_vec();
-        bytes.extend(image.encode_to_vec());
-        Ok(bytes)
+            health,
+        })
     }
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ObjectError> {
         if bytes.len() > 2 * 1024 * 1024 + 4 || !bytes.starts_with(b"MOGC") {
@@ -695,6 +731,8 @@ pub(super) mod tests {
         )
         .unwrap();
         let initial = catalog.to_bytes().unwrap();
+        #[cfg(feature = "metadata-consensus")]
+        let captured = catalog.capture_checkpoint().unwrap();
         let mut next = health.clone();
         let status = super::super::MembershipStatus {
             version: 1,
@@ -725,6 +763,11 @@ pub(super) mod tests {
             .is_err());
         let encoded = catalog.to_bytes().unwrap();
         assert_ne!(encoded, initial);
+        #[cfg(feature = "metadata-consensus")]
+        {
+            assert_eq!(captured.encode().unwrap(), initial);
+            assert_eq!(catalog.capture_checkpoint().unwrap().encode().unwrap(), encoded);
+        }
         let restored = ChunkGroupCatalog::from_bytes(&encoded).unwrap();
         assert_eq!(restored.to_bytes().unwrap(), encoded);
         let bootstrap = ChunkGroupCatalog::from_bytes(&initial).unwrap();
