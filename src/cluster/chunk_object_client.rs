@@ -87,11 +87,10 @@ impl RemoteMetaClient {
         key: &str,
         data: &[u8],
         options: &ObjectWriteOptions,
-        stripe_bytes: u64,
+        stripes: &[crate::chunk_object::Stripe],
         base_offset: u64,
     ) -> Result<Vec<crate::chunk_manifest::ChunkExtent>, ObjectError> {
         let page_bytes = options.page_bytes as u64;
-        let stripes = crate::chunk_object::plan_stripes(data.len() as u64, page_bytes, stripe_bytes)?;
         let mut extents = Vec::with_capacity(stripes.len());
         if !stripes.is_empty() {
             let count = options.target_groups.min(stripes.len() as u32).max(1) as usize;
@@ -103,7 +102,7 @@ impl RemoteMetaClient {
                 .plan_object_placement(bucket, key, group_bytes.iter().copied().max().unwrap_or(0), count as u64)
                 ?;
             if plan.node_ids.len() != count
-                || plan.node_ids.iter().collect::<std::collections::BTreeSet<_>>().len() != count
+                || (count > 1 && plan.node_ids.iter().collect::<std::collections::BTreeSet<_>>().len() != count)
             {
                 return Err(ObjectError::Corruption("placement returned invalid data groups".into()));
             }
@@ -243,7 +242,8 @@ impl RemoteMetaClient {
             None => 1,
         };
         let page_bytes = options.page_bytes as u64;
-        let extents = self.write_chunk_stripes(bucket, key, data, options, stripe_bytes, 0).map_err(before)?;
+        let stripes = crate::chunk_object::plan_stripes(data.len() as u64, page_bytes, stripe_bytes).map_err(before)?;
+        let extents = self.write_chunk_stripes(bucket, key, data, options, &stripes, 0).map_err(before)?;
         self.check_operation_deadline().map_err(before)?;
         let mut manifest = crate::chunk_object::build_manifest(bucket, key, generation, page_bytes, extents).map_err(before)?;
         attributes.put_on(&mut manifest);
@@ -298,7 +298,8 @@ impl RemoteMetaClient {
             .checked_add(data.len() as u64)
             .filter(|length| *length <= options.max_object_bytes as u64)
             .ok_or_else(|| before(ObjectError::InvalidArgument("the appended object would be larger than the size limit".into())))?;
-        let added = crate::chunk_object::plan_stripes(data.len() as u64, expected.page_bytes, stripe_bytes).map_err(before)?.len();
+        let stripes = crate::chunk_object::plan_stripes(data.len() as u64, expected.page_bytes, stripe_bytes).map_err(before)?;
+        let added = stripes.len();
         if expected.extents.len() + added > crate::chunk_manifest::MAX_CHUNK_EXTENTS {
             return Err(before(ObjectError::InvalidArgument(format!(
                 "append refused: the object already holds {} extents and this append adds {added}; a manifest names at most {}",
@@ -306,7 +307,7 @@ impl RemoteMetaClient {
                 crate::chunk_manifest::MAX_CHUNK_EXTENTS
             ))));
         }
-        let new_extents = self.write_chunk_stripes(&expected.bucket, &expected.key, data, options, stripe_bytes, expected.length).map_err(before)?;
+        let new_extents = self.write_chunk_stripes(&expected.bucket, &expected.key, data, options, &stripes, expected.length).map_err(before)?;
         self.check_operation_deadline().map_err(before)?;
         let mut extents = Vec::with_capacity(expected.extents.len() + new_extents.len());
         extents.extend_from_slice(&expected.extents);
