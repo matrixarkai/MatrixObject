@@ -184,12 +184,15 @@ impl StateInstall {
 
 #[cfg(feature = "replica-server")]
 pub(super) struct StagedState {
-    pub begin: StateInstall,
+    begin: StateInstall,
     data: Vec<u8>,
     touched: std::time::Instant,
 }
 #[cfg(feature = "replica-server")]
 impl StagedState {
+    pub fn token(&self) -> &str {
+        &self.begin.token
+    }
     pub fn expired(&self) -> bool {
         self.touched.elapsed() >= std::time::Duration::from_secs(60)
     }
@@ -245,9 +248,12 @@ impl StagedState {
                 })
                 .collect(),
         };
-        crate::validate_chunk_state(&state)?;
-        if state.checksum() != head.checksum
-            || crate::chunk_state_handoff_checksum(&page, &state, &state.checksum())
+        // Begin validated the layout and the completed buffer exactly matches
+        // its data length. This state has no parity sidecars, and its digest
+        // was computed from the completed buffer above.
+        let checksum = state.checksum();
+        if checksum != head.checksum
+            || crate::chunk_state_handoff_checksum(&page, &state, &checksum)
                 != head.state_checksum
         {
             return Err(ObjectError::Corruption(
@@ -318,6 +324,12 @@ mod tests {
         let (_, state, _) = stage.finish().unwrap();
         assert_eq!(state.data.as_slice(), b"hello");
         assert!(StagedState::new(begin.clone()).unwrap().finish().is_err());
+        let mut invalid_handoff = begin.clone();
+        invalid_handoff.head.as_mut().unwrap().state_checksum = "wrong".into();
+        let mut stage = StagedState::new(invalid_handoff).unwrap();
+        stage.append(&append).unwrap();
+        assert!(stage.finish().is_err());
+
         let mut stage = StagedState::new(begin).unwrap();
         append.data = b"wrong".to_vec();
         stage.append(&append).unwrap();
