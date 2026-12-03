@@ -969,6 +969,25 @@ impl NativeObjectState {
         }
         self.forget_retired_stage(id, expected_retirement, position)
     }
+
+    /// Apply a completion admitted by the storage verifier for the full retired stage.
+    pub(crate) fn complete_retired_stage(
+        &mut self,
+        id: u64,
+        expected_retirement: u64,
+        allocation_count: u32,
+        position: u64,
+    ) -> Result<(), ObjectError> {
+        if allocation_count == 0
+            || !self.retired_stages.get(&id).is_some_and(|retired| {
+                retired.position == expected_retirement
+                    && retired.stage.chunks.len() == allocation_count as usize
+            })
+        {
+            return Err(refused("native retirement completion does not match the full stage"));
+        }
+        self.forget_retired_stage(id, expected_retirement, position)
+    }
     pub fn publish(
         &mut self,
         id: u64,
