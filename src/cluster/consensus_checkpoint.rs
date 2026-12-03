@@ -307,18 +307,27 @@ impl Policy {
         })?;
         #[cfg(not(test))]
         let capture = snapshot(ticket.position())?;
+        #[cfg(test)]
+        let kind = self.kind;
         let worker = std::thread::Builder::new()
             .name("node-checkpoint".into())
             .spawn(move || {
-                let Some((mut reader, length)) = capture()? else {
-                    return Ok(None);
+                let prepare = || {
+                    let Some((mut reader, length)) = capture()? else {
+                        return Ok(None);
+                    };
+                    let captured = ticket
+                        .capture(&mut reader, length)
+                        .map(|prepared| Some((prepared, length)));
+                    drop(reader);
+                    release_freed_heap();
+                    captured
                 };
-                let captured = ticket
-                    .capture(&mut reader, length)
-                    .map(|prepared| Some((prepared, length)));
-                drop(reader);
-                release_freed_heap();
-                captured
+                #[cfg(test)]
+                let prepared = trace_checkpoint(kind, index, "prepare", prepare);
+                #[cfg(not(test))]
+                let prepared = prepare();
+                prepared
             })
             .map_err(storage)?;
         self.worker = Some((worker, size));

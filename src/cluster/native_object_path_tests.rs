@@ -725,7 +725,8 @@ fn measure_native_publication_at_interleaved_catalogs() {
     if trace_samples {
         for (cohort, cluster) in [&small, &large].into_iter().enumerate() {
             let corpus = sizes[cohort];
-            let mut overlapped = [false; PAIRS];
+            let phases = ["snapshot", "prepare", "install"];
+            let mut phase_overlaps = [[false; PAIRS]; 3];
             for node in &cluster.meta {
                 let log = std::fs::read_to_string(node.root.join("process.stderr")).unwrap();
                 for line in log.lines() {
@@ -733,11 +734,13 @@ fn measure_native_publication_at_interleaved_catalogs() {
                         eprintln!("NATIVE_INTERLEAVED_VOTER corpus={corpus} node={} {line}", node.id);
                     }
                     if let Some(event) = line.strip_prefix("NATIVE_CHECKPOINT ") {
-                        let mut fields = event.split_ascii_whitespace().skip(3);
+                        let mut fields = event.split_ascii_whitespace().skip(2);
+                        let phase = fields.next().unwrap();
+                        let phase_index = phases.iter().position(|name| *name == phase).unwrap();
                         let start: u128 = fields.next().unwrap().parse().unwrap();
                         let end: u128 = fields.next().unwrap().parse().unwrap();
                         for (overlapped, &(from, to)) in
-                            overlapped.iter_mut().zip(&wall_spans[cohort])
+                            phase_overlaps[phase_index].iter_mut().zip(&wall_spans[cohort])
                         {
                             *overlapped |= from < end && start < to;
                         }
@@ -745,6 +748,12 @@ fn measure_native_publication_at_interleaved_catalogs() {
                 }
             }
             if trace_checkpoints {
+                for (phase, hits) in phases.into_iter().zip(&phase_overlaps) {
+                    let count = hits.iter().filter(|&&hit| hit).count();
+                    eprintln!("NATIVE_INTERLEAVED_CHECKPOINT_PHASE corpus={corpus} phase={phase} overlap_samples={count}");
+                }
+                let overlapped: [bool; PAIRS] =
+                    std::array::from_fn(|pair| phase_overlaps.iter().any(|hits| hits[pair]));
                 for checkpoint_overlap in [false, true] {
                     let mut times: Vec<_> = samples[cohort][0]
                         .into_iter()
