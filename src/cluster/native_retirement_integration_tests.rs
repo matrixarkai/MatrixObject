@@ -172,18 +172,15 @@ fn authenticated_retirement_removes_only_the_confirmed_allocation() {
         );
         std::thread::sleep(Duration::from_millis(25));
     }
-    let discover = |cursor| NativeObjectRequest::query(NativeObjectRead {
-        kind: 6,
-        retirement_cursor: Some(cursor),
-        ..Default::default()
-    });
-    let discovered = client.native_object(discover(NativeRetirementCursor::default()))
-        .unwrap().retirement_entry.unwrap();
+    let discovered = client
+        .next_native_retirement(NativeRetirementCursor::default())
+        .unwrap()
+        .unwrap();
     let cursor = discovered.cursor.unwrap();
     assert_eq!(cursor.stage_id, 2);
     assert_eq!(cursor.allocation_id, check.allocation_id);
     assert_eq!(discovered.retirement_position, check.retirement_position);
-    assert!(client.native_object(discover(cursor)).unwrap().retirement_entry.is_none());
+    assert!(client.next_native_retirement(cursor).unwrap().is_none());
     let mut stale = check.clone();
     stale.writer_epoch += 1;
     assert!(replica.retire_native_allocation(2, stale).is_err());
