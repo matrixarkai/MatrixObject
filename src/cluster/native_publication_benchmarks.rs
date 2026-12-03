@@ -14,8 +14,12 @@ fn measure_native_publication_during_repair() {
     use crate::{ChunkId, PageId};
     use std::time::Duration;
 
-    const PAIRS: usize = 48;
-    const PAGES_PER_REPAIR: usize = 4;
+    let extended = std::env::var_os("MATRIXOBJECT_NATIVE_EXTENDED_REPAIR_CATALOG").is_some();
+    let (large_corpus, pairs, pages_per_repair) = if extended {
+        (16_384, 128, 2)
+    } else {
+        (4096, 48, 4)
+    };
     const PAYLOAD: [u8; 4096] = [44; 4096];
     let transfer_rate = std::env::var("MATRIXOBJECT_NATIVE_REPAIR_TRANSFER_MIB_PER_SEC")
         .ok()
@@ -24,8 +28,8 @@ fn measure_native_publication_during_repair() {
     assert!(!interleave || transfer_rate.is_some(), "interleaving requires a repair limit");
     let conditions = if interleave { 3 } else { 2 };
     let repair_cases = conditions - 1;
-    let seed_writes = if interleave { 8 } else { 1 };
-    for corpus in [128, 4096] {
+    let seed_writes = if interleave || extended { 8 } else { 1 };
+    for corpus in [128, large_corpus] {
         let cluster = Cluster::new();
         let mut client = cluster.client();
         let publish = |client: &mut crate::cluster::native_object_client::NativeObjectClient, index: usize| {
@@ -41,6 +45,9 @@ fn measure_native_publication_during_repair() {
         };
         for index in 0..corpus {
             publish(&mut client, index);
+            if extended && (index + 1) % 1024 == 0 {
+                eprintln!("NATIVE_REPAIR_PREFILL corpus={corpus} objects={}", index + 1);
+            }
         }
         let endpoints = cluster.data_endpoints();
         let options = ReplicaClientOptions {
@@ -55,7 +62,7 @@ fn measure_native_publication_during_repair() {
         let seed = vec![19; 32 * 1024];
         for endpoint in &endpoints[..2] {
             let mut replica = RemoteReplicaClient::connect(endpoint, &options).unwrap();
-            for index in 0..2 * PAIRS * repair_cases * PAGES_PER_REPAIR {
+            for index in 0..2 * pairs * repair_cases * pages_per_repair {
                 for part in 0..seed_writes {
                     replica
                         .write_chunk(page(index), (part * seed.len()) as u64, &seed)
@@ -75,12 +82,12 @@ fn measure_native_publication_during_repair() {
         let mut repair_only_writes = [(0, 0); 3];
         let mut repair_only_elapsed = [Duration::ZERO; 3];
         let repair_pages = |repair: &mut RemoteReplicaSet, batch| {
-            for index in batch * PAGES_PER_REPAIR..(batch + 1) * PAGES_PER_REPAIR {
+            for index in batch * pages_per_repair..(batch + 1) * pages_per_repair {
                 let report = repair.repair_chunk(&page(index)).unwrap();
                 assert_eq!(report.members[2], PageRepairStatus::Installed);
             }
         };
-        for pair in 0..PAIRS {
+        for pair in 0..pairs {
             let mut reports = [(0, 0, 0, 0); 3];
             let mut overlaps = true;
             for offset in 0..conditions {
@@ -124,7 +131,7 @@ fn measure_native_publication_during_repair() {
                     repair.set_repair_transfer_limit(limit_for(condition));
                     let before = cluster_write_bytes(&cluster);
                     let repair_started = Instant::now();
-                    repair_pages(&mut repair, (PAIRS + pair) * repair_cases + condition - 1);
+                    repair_pages(&mut repair, (pairs + pair) * repair_cases + condition - 1);
                     repair_only_elapsed[condition] += repair_started.elapsed();
                     let after = cluster_write_bytes(&cluster);
                     repair_only_writes[condition].0 += after.0 - before.0;
@@ -140,12 +147,17 @@ fn measure_native_publication_during_repair() {
                 }
             }
         }
-        assert!(!latency[0].is_empty(), "no publications overlapped repair");
+        let minimum_pairs = if extended { 100 } else { 1 };
+        assert!(
+            latency[0].len() >= minimum_pairs,
+            "corpus {corpus} produced only {} overlapping repair comparisons",
+            latency[0].len(),
+        );
         for index in 1..conditions {
             let (data, meta) = repair_only_writes[index];
             let rate = if interleave && index == 1 { None } else { transfer_rate };
             eprintln!(
-                "NATIVE_REPAIR_CONTROL corpus={corpus} batches={} pages_per_batch={PAGES_PER_REPAIR} page_kib={} data_B={data} meta_B={meta} elapsed_ns={} limit_mib_per_sec={}",
+                "NATIVE_REPAIR_CONTROL corpus={corpus} batches={} pages_per_batch={pages_per_repair} page_kib={} data_B={data} meta_B={meta} elapsed_ns={} limit_mib_per_sec={}",
                 latency[0].len(), seed_writes * seed.len() / 1024,
                 repair_only_elapsed[index].as_nanos(), rate.map_or(0, |rate| rate.get()),
             );
@@ -154,10 +166,10 @@ fn measure_native_publication_during_repair() {
             let samples = &mut latency[index];
             samples.sort_unstable();
             let count = samples.len();
-            let p95 = samples[(count * 95).div_ceil(100) - 1];
+            let percentile = |p: usize| samples[(count * p).div_ceil(100) - 1];
             eprintln!(
-                "NATIVE_PUBLICATION_REPAIR corpus={corpus} condition={condition} pairs={count} p50_ns={} p95_ns={p95} max_ns={} allocations={} data_B={} meta_B={} logical_B={}",
-                samples[(count * 50).div_ceil(100) - 1], samples[count - 1],
+                "NATIVE_PUBLICATION_REPAIR corpus={corpus} condition={condition} pairs={count} p50_ns={} p95_ns={} p99_ns={} max_ns={} allocations={} data_B={} meta_B={} logical_B={}",
+                percentile(50), percentile(95), percentile(99), samples[count - 1],
                 allocation_calls[index], storage_writes[index], metadata_writes[index],
                 count * PAYLOAD.len(),
             );
