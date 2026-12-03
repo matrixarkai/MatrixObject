@@ -1034,6 +1034,15 @@ fn native_partial_replacement_publishes_only_changed_chunks() {
     assert_eq!(client.read_range(&old, 0, 12).unwrap(), b"leftprevlast");
     let current = client.pin("bucket", "partial-object", 120_000).unwrap();
     assert_eq!(client.read_range(&current, 0, 12).unwrap(), b"leftnextlast");
+    let mut overwrite = client.begin_sealed_overwrite(&current, 3, 4, "writer", [3; 32], 120_000).unwrap();
+    client.write_sealed_overwrite(&current, &mut overwrite, 3, b"1234", "native-group").unwrap();
+    let overwrite = client.recover_stage("bucket", "partial-object", "writer", [3; 32]).unwrap();
+    let changed = client.publish_partial_replacement(&overwrite, &current.manifest).unwrap();
+    assert_eq!(changed.manifest.extents[2], current.manifest.extents[2]);
+    let latest = client.pin("bucket", "partial-object", 120_000).unwrap();
+    assert_eq!(client.read_range(&latest, 0, 12).unwrap(), b"lef1234tlast");
+    assert_eq!(client.read_range(&current, 0, 12).unwrap(), b"leftnextlast");
+    client.close_pin(&latest).unwrap();
     client.close_pin(&old).unwrap();
     client.close_pin(&current).unwrap();
 }
