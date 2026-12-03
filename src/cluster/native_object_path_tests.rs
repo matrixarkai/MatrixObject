@@ -358,6 +358,20 @@ impl Cluster {
         assert_eq!(pids.len(), 6);
         result
     }
+    fn report_placement_ready(&self) {
+        let endpoints: Vec<_> = self.meta.iter().map(|node| node.address.clone()).collect();
+        let mut meta = RemoteMetaClient::connect_raft_catalog(
+            &endpoints, 71, &MetaClientOptions::default(),
+        ).unwrap();
+        for index in 1..=self.data.len() {
+            let member = format!("native-{index}");
+            let heartbeat = meta.heartbeat_placement_node(
+                &member, 0, 1 << 30, false, true, 1,
+            ).unwrap();
+            assert!(heartbeat.online && !heartbeat.draining);
+        }
+    }
+
     pub(crate) fn client(&self) -> NativeObjectClient {
         let options = MetaClientOptions {
             read_timeout: Duration::from_secs(10),
@@ -687,6 +701,9 @@ fn measure_native_publication_at_interleaved_catalogs() {
 
     let large = Cluster::new();
     let mut large_client = large.client();
+    if compare_placement {
+        large.report_placement_ready();
+    }
     for index in 0..sizes[1] {
         publish(&mut large_client, index, false, false, false);
         if (index + 1) % 1024 == 0 {
@@ -695,6 +712,9 @@ fn measure_native_publication_at_interleaved_catalogs() {
     }
     let small = Cluster::new();
     let mut small_client = small.client();
+    if compare_placement {
+        small.report_placement_ready();
+    }
     for index in 0..sizes[0] {
         publish(&mut small_client, index, false, false, false);
     }
@@ -969,6 +989,7 @@ fn native_checkpoint_recovers_pins_and_stages_across_leader_failover() {
 }
 
 fn verify_native_drain(cluster: &Cluster, client: &mut NativeObjectClient) {
+    cluster.report_placement_ready();
     let contents = b"sealed";
     let len = contents.len() as u64;
     let mut stage = client
@@ -988,7 +1009,7 @@ fn verify_native_drain(cluster: &Cluster, client: &mut NativeObjectClient) {
     )
     .unwrap();
     let heartbeat = meta
-        .heartbeat_placement_node("native-2", 0, 1 << 30, true, true, 1)
+        .heartbeat_placement_node("native-2", 0, 1 << 30, true, true, 2)
         .unwrap();
     assert!(heartbeat.draining);
 
@@ -1011,7 +1032,7 @@ fn verify_native_drain(cluster: &Cluster, client: &mut NativeObjectClient) {
     assert_eq!(client.read_range(&pin, 0, contents.len()).unwrap(), contents);
     client.close_pin(&pin).unwrap();
     let heartbeat = meta
-        .heartbeat_placement_node("native-2", 0, 1 << 30, false, true, 2)
+        .heartbeat_placement_node("native-2", 0, 1 << 30, false, true, 3)
         .unwrap();
     assert!(!heartbeat.draining);
     let owned = client.allocate_placed(&mut pending, len).unwrap();
