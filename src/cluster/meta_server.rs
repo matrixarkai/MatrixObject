@@ -46,11 +46,11 @@ struct NodeMeta {
     snapshot_bound: SnapshotBound,
     #[cfg(feature = "metadata-consensus")]
     consensus: Option<Arc<super::meta_consensus::MetaConsensus>>,
-    #[cfg(feature = "metadata-consensus")]
+    #[cfg(all(feature = "metadata-consensus", feature = "replica-server"))]
     retirement_progress: Arc<Mutex<Option<RetirementProgress>>>,
 }
 
-#[cfg(feature = "metadata-consensus")]
+#[cfg(all(feature = "metadata-consensus", feature = "replica-server"))]
 #[derive(Clone, Copy)]
 struct RetirementProgress {
     stage_id: u64,
@@ -355,7 +355,7 @@ impl MetaNodeServer {
                 snapshot_bound: SnapshotBound::new(),
                 #[cfg(feature = "metadata-consensus")]
                 consensus: None,
-                #[cfg(feature = "metadata-consensus")]
+                #[cfg(all(feature = "metadata-consensus", feature = "replica-server"))]
                 retirement_progress: Arc::default(),
             })),
             options,
@@ -847,9 +847,9 @@ fn dispatch_with_retirement_verification(
 
     if let MetaRequest::NativeObject(command) = &request {
         if let Some(Operation::VerifyStageRetirement(target)) = &command.operation {
-            #[cfg(feature = "metadata-consensus")]
+            #[cfg(all(feature = "metadata-consensus", feature = "replica-server"))]
             return verify_retirement_step(meta, options, target);
-            #[cfg(not(feature = "metadata-consensus"))]
+            #[cfg(not(all(feature = "metadata-consensus", feature = "replica-server")))]
             {
                 let _ = target;
                 return Err(ObjectError::PreconditionFailed("retirement requires metadata consensus".into()));
@@ -859,7 +859,7 @@ fn dispatch_with_retirement_verification(
     apply(meta, request, options.max_payload_bytes)
 }
 
-#[cfg(feature = "metadata-consensus")]
+#[cfg(all(feature = "metadata-consensus", feature = "replica-server"))]
 fn verify_retirement_step(
     meta: &Arc<Mutex<NodeMeta>>,
     options: &MetaNodeOptions,

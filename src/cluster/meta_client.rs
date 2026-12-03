@@ -371,6 +371,7 @@ impl RemoteMetaClient {
     }
 
     /// Check durable removal independently on every member recorded for an allocation.
+    #[cfg(feature = "replica-server")]
     pub fn verify_native_retirement_members(
         &mut self,
         entry: &super::native_object_commands::NativeRetirementEntry,
@@ -383,10 +384,44 @@ impl RemoteMetaClient {
         })
     }
 
+    /// Apply a discovered retirement to every recorded storage member.
+    #[cfg(feature = "replica-server")]
+    pub fn apply_native_retirement_members(
+        &mut self,
+        entry: &super::native_object_commands::NativeRetirementEntry,
+        replica_options: &super::ReplicaClientOptions,
+    ) -> Result<(), ObjectError> {
+        Self::visit_native_retirement_members(entry, replica_options, |group| {
+            self.read_chunk_route(group)?.group.ok_or_else(|| {
+                ObjectError::PreconditionFailed("retirement group has no permitted member inventory".into())
+            })
+        }, |client, check, stage_id, _, _| {
+            client.retire_native_allocation(stage_id, check)
+        })
+    }
+
+    #[cfg(feature = "replica-server")]
     pub(super) fn verify_native_retirement_with_route(
         entry: &super::native_object_commands::NativeRetirementEntry,
         replica_options: &super::ReplicaClientOptions,
         route: impl FnOnce(&str) -> Result<super::ChunkGroupConfig, ObjectError>,
+    ) -> Result<(), ObjectError> {
+        Self::visit_native_retirement_members(entry, replica_options, route, |client, check, _, root, initialization| {
+            let (volume, chunk) = crate::object_manifest::chunk_identity_of_index(check.allocation_id);
+            client.log_retirement_status(volume, chunk, check.chunk_generation, check.writer_epoch, root, initialization)
+        })
+    }
+
+    #[cfg(feature = "replica-server")]
+    fn visit_native_retirement_members(
+        entry: &super::native_object_commands::NativeRetirementEntry,
+        replica_options: &super::ReplicaClientOptions,
+        route: impl FnOnce(&str) -> Result<super::ChunkGroupConfig, ObjectError>,
+        mut action: impl FnMut(
+            &mut super::RemoteReplicaClient,
+            &super::native_object_commands::NativeRetirementCheck,
+            u64, [u8; 16], [u8; 16],
+        ) -> Result<(), super::LogCallError>,
     ) -> Result<(), ObjectError> {
         let refused = |message: &str| ObjectError::PreconditionFailed(message.into());
         if replica_options.tls.is_none() {
@@ -424,19 +459,38 @@ impl RemoteMetaClient {
             let mut client = super::RemoteReplicaClient::connect_for_native_control(
                 endpoint, replica_options,
             )?;
-            client.log_retirement_status(
-                extent.volume_id,
-                extent.chunk_id,
-                binding.chunk_generation,
-                binding.writer_epoch,
-                root,
-                initialization,
-            ).map_err(|error| match error {
+            let check = super::native_object_commands::NativeRetirementCheck {
+                retirement_position: entry.retirement_position,
+                allocation_id: cursor.allocation_id,
+                member: Some(member.clone()),
+                chunk_generation: binding.chunk_generation,
+                writer_epoch: binding.writer_epoch,
+            };
+            action(&mut client, &check, cursor.stage_id, root, initialization).map_err(|error| match error {
                 super::LogCallError::Refused(error) | super::LogCallError::Transport(error) => error,
                 _ => refused("retirement member did not confirm removal"),
             })?;
         }
         Ok(())
+    }
+
+    /// Advance server-side retirement verification by one allocation or commit completion.
+    pub fn advance_native_retirement(
+        &mut self,
+        stage_id: u64,
+        retirement_position: u64,
+    ) -> Result<bool, ObjectError> {
+        use super::native_object_commands::NativeObjectRequest;
+        use crate::native_object_outcome::{native_operation::Operation, NativeEmptyStageRetirement};
+
+        let reply = self.native_object(NativeObjectRequest::mutation(
+            Operation::VerifyStageRetirement(NativeEmptyStageRetirement {
+                stage_id,
+                expected_retirement: retirement_position,
+            }),
+            0,
+        ))?;
+        Ok(reply.retirement_entry.is_none())
     }
 
     /// Lease `bucket/key` for log writing to `holder` and, if no chunk is open, open one in `group`.

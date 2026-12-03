@@ -31,6 +31,14 @@ cargo run --release --features metadata-consensus --bin star_repaird
 | `MATRIXOBJECT_REPAIR_INTERVAL_MS` | 500 | 100–60,000 ms between batches and retries |
 | `MATRIXOBJECT_REPAIR_SWEEP_INTERVAL_MS` | 300,000 | 1,000–86,400,000 ms after a completed sweep |
 | `MATRIXOBJECT_REPAIR_SCRUB_INTERVAL_SECS` | 86,400 | 3,600–604,800 seconds between completed payload scrubs |
+| `MATRIXOBJECT_REPAIR_RETIREMENT_IDENTITY_FILE` | unset | optional pinned metadata group identity for native retirement in all-groups mode |
+
+When the retirement identity file is configured, the worker uses mutual TLS
+and processes one retired allocation per interval. It waits for all recorded
+replica incarnations to confirm durable removal before it asks metadata to
+complete a stage. Unavailable members keep the stage eligible for a later
+retry. Enable this only after every participating replica and metadata voter
+supports the retirement protocol.
 
 `MATRIXOBJECT_CLIENT` API TLS settings apply to both metadata and chunk
 connections. The worker checks the metadata route before each batch and starts
