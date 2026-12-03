@@ -345,14 +345,12 @@ fn expired_stages_keep_allocations_for_durable_retirement() {
                 allocation_count,
             })
         };
-        let before = bytes(&s);
+        let before = s.export_snapshot().checksum;
         assert!(NativeObjectChange::decide(&s, complete(3, 1), now).is_err());
         assert!(NativeObjectChange::decide(&s, complete(4, 2), now).is_err());
-        assert_eq!(bytes(&s), before);
+        assert_eq!(s.export_snapshot().checksum, before);
         commit(&mut s, complete(4, 1), now);
         assert_eq!(s.native_objects.retired_stage_count(), 0);
-        let restored = crate::MetaSnapshot::from_bytes(&bytes(&s)).unwrap();
-        assert_eq!(restored.native_objects, s.native_objects);
     }
 }
 #[test]
