@@ -370,6 +370,64 @@ impl RemoteMetaClient {
         Ok(Some(entry))
     }
 
+    /// Check durable removal independently on every member recorded for an allocation.
+    pub fn verify_native_retirement_members(
+        &mut self,
+        entry: &super::native_object_commands::NativeRetirementEntry,
+        replica_options: &super::ReplicaClientOptions,
+    ) -> Result<(), ObjectError> {
+        let refused = |message: &str| ObjectError::PreconditionFailed(message.into());
+        if replica_options.tls.is_none() {
+            return Err(refused("retirement verification requires authenticated storage"));
+        }
+        let (Some(cursor), Some(chunk)) = (&entry.cursor, &entry.chunk) else {
+            return Err(refused("retirement verification requires a physical allocation"));
+        };
+        let (Some(extent), Some(binding)) = (&chunk.extent, &chunk.initialization) else {
+            return Err(refused("retirement allocation lacks its member binding"));
+        };
+        let coordinates = crate::object_manifest::chunk_identity_of_index(chunk.allocation_id);
+        if cursor.stage_id == 0
+            || cursor.allocation_id <= cursor.stage_id
+            || cursor.allocation_id != chunk.allocation_id
+            || cursor.allocation_id >= entry.retirement_position
+            || coordinates != (extent.volume_id, extent.chunk_id)
+            || binding.replicas.is_empty()
+        {
+            return Err(refused("retirement allocation identity differs"));
+        }
+        let group = self.read_chunk_route(&extent.group)?
+            .group.ok_or_else(|| refused("retirement group has no permitted member inventory"))?;
+        let mut witnessed = std::collections::BTreeSet::new();
+        for member in &binding.replicas {
+            let endpoint = group.member_ids.iter().zip(&group.api_endpoints)
+                .find_map(|(id, endpoint)| (id == &member.member_id).then_some(endpoint))
+                .ok_or_else(|| refused("retirement member is missing from the permitted inventory"))?;
+            if !witnessed.insert(&member.member_id) {
+                return Err(refused("retirement allocation repeats a member"));
+            }
+            let root = member.storage_incarnation.as_slice().try_into()
+                .map_err(|_| refused("retirement member lacks a storage incarnation"))?;
+            let initialization = member.initialization.as_slice().try_into()
+                .map_err(|_| refused("retirement member lacks an initialization identity"))?;
+            let mut client = super::RemoteReplicaClient::connect_for_native_control(
+                endpoint, replica_options,
+            )?;
+            client.log_retirement_status(
+                extent.volume_id,
+                extent.chunk_id,
+                binding.chunk_generation,
+                binding.writer_epoch,
+                root,
+                initialization,
+            ).map_err(|error| match error {
+                super::LogCallError::Refused(error) | super::LogCallError::Transport(error) => error,
+                _ => refused("retirement member did not confirm removal"),
+            })?;
+        }
+        Ok(())
+    }
+
     /// Lease `bucket/key` for log writing to `holder` and, if no chunk is open, open one in `group`.
     pub fn grant_log_chunk(&mut self, bucket: &str, key: &str, holder: &str, ttl_ms: u64, group: &str) -> Result<super::LogChunkReply, ObjectError> {
         self.log_chunk_call(super::LogChunkRequest::grant(bucket, key, holder, ttl_ms, group))
