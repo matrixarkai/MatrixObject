@@ -10,6 +10,7 @@ pub(crate) struct NativeObjectNames {
     anchors: OrdMap<u64, ObjectId>,
     anchor_names: OrdMap<ObjectId, u64>,
     names: OrdMap<ObjectId, NameBinding>,
+    encoded_bound: usize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -47,7 +48,19 @@ fn validate_name(id: &ObjectId) -> Result<(), ObjectError> {
     crate::validate_key(&id.key)
 }
 
+fn record_bound(id: &ObjectId) -> usize {
+    id.bucket.len() + id.key.len() + 64
+}
+
 impl NativeObjectNames {
+    pub(crate) fn encoded_bound(&self) -> usize {
+        self.encoded_bound
+    }
+
+    pub(crate) fn anchors(&self) -> impl Iterator<Item = &ObjectId> {
+        self.anchors.values()
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.anchors.is_empty()
     }
@@ -74,6 +87,7 @@ impl NativeObjectNames {
             return Err(refused("native object identity or name already belongs to a record"));
         }
         let binding = NameBinding { object_identity: position, position };
+        self.encoded_bound += 2 * record_bound(&anchor);
         self.anchors.insert(position, anchor.clone());
         self.anchor_names.insert(anchor.clone(), position);
         self.names.insert(anchor, binding);
@@ -96,6 +110,7 @@ impl NativeObjectNames {
             return Err(refused("native source changed or destination name is unavailable"));
         }
         let binding = NameBinding { object_identity: current.object_identity, position };
+        self.encoded_bound += record_bound(&name);
         self.names.insert(name, binding);
         Ok(binding)
     }
@@ -108,6 +123,7 @@ impl NativeObjectNames {
         if self.names.get(name) != Some(&expected) {
             return Err(refused("native name binding changed"));
         }
+        self.encoded_bound -= record_bound(name);
         self.names.remove(name);
         Ok(())
     }
@@ -140,6 +156,7 @@ impl NativeObjectNames {
                 return Err(invalid());
             }
             previous = record.position;
+            table.encoded_bound += record_bound(&id);
             table.anchor_names.insert(id.clone(), record.position);
             table.anchors.insert(record.position, id);
         }
@@ -159,6 +176,7 @@ impl NativeObjectNames {
             }
             previous = Some(id.clone());
             positions.insert(record.position);
+            table.encoded_bound += record_bound(&id);
             table.names.insert(id, NameBinding {
                 object_identity: record.object_identity, position: record.position,
             });
