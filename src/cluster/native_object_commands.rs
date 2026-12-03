@@ -14,8 +14,22 @@ fn refused(s: &str) -> ObjectError {
 }
 const LIMIT: usize = 4 * 1024 * 1024;
 #[derive(Clone, PartialEq, Eq, Message)]
+pub struct NativeRetirementCheck {
+    #[prost(uint64, tag = "1")]
+    pub retirement_position: u64,
+    #[prost(uint64, tag = "2")]
+    pub allocation_id: u64,
+    #[prost(message, optional, tag = "3")]
+    pub member: Option<crate::initialized_log_manifest::InitializedReplica>,
+    #[prost(uint32, tag = "4")]
+    pub chunk_generation: u32,
+    #[prost(uint64, tag = "5")]
+    pub writer_epoch: u64,
+}
+
+#[derive(Clone, PartialEq, Eq, Message)]
 pub struct NativeObjectRead {
-    /// 1: owned stage, 2: pinned manifest, 3: pin validity, 4: metadata position.
+    /// 1: owned stage, 2: pinned manifest, 3: pin validity, 4: metadata position, 5: retirement check.
     #[prost(uint32, tag = "1")]
     pub kind: u32,
     #[prost(uint64, tag = "2")]
@@ -30,6 +44,8 @@ pub struct NativeObjectRead {
     pub holder: String,
     #[prost(bytes = "vec", tag = "7")]
     pub request_nonce: Vec<u8>,
+    #[prost(message, optional, tag = "8")]
+    pub retirement: Option<NativeRetirementCheck>,
 }
 /// Leader-assigned positions, clocks, allocation coordinates and resulting leases must
 /// be zero/absent on input. The TTL is separate from every persisted absolute deadline.
@@ -129,7 +145,29 @@ impl NativeObjectRequest {
                 && named
                 && read.holder.is_empty()
                 && read.request_nonce.is_empty();
-            if !(stage || pin || position) {
+            let valid = match &read.retirement {
+                Some(check) => {
+                    read.kind == 5
+                        && read.stage_id != 0
+                        && read.pin_id == 0
+                        && named
+                        && read.holder.is_empty()
+                        && read.request_nonce.is_empty()
+                        && check.allocation_id > read.stage_id
+                        && check.retirement_position > check.allocation_id
+                        && check.chunk_generation != 0
+                        && check.writer_epoch != 0
+                        && check.member.as_ref().is_some_and(|member| {
+                            !member.member_id.is_empty()
+                                && member.member_id.len() <= 256
+                                && [&member.storage_incarnation, &member.initialization]
+                                    .into_iter()
+                                    .all(|id| id.len() == 16 && id.iter().any(|&part| part != 0))
+                        })
+                }
+                None => stage || pin || position,
+            };
+            if !valid {
                 return Err(invalid("invalid native object query"));
             }
         }
@@ -227,6 +265,20 @@ pub(super) fn read(
             result.pin = Some(pin.clone());
         }
         4 => {}
+        5 => {
+            let check = command.retirement.as_ref().unwrap();
+            let confirmed = state
+                .retired_allocation(command.stage_id, check.retirement_position, check.allocation_id)
+                .and_then(|chunk| chunk.initialization.as_ref())
+                .is_some_and(|binding| {
+                    binding.chunk_generation == check.chunk_generation
+                        && binding.writer_epoch == check.writer_epoch
+                        && binding.replicas.contains(check.member.as_ref().unwrap())
+                });
+            if !confirmed {
+                return Err(refused("native member retirement is unconfirmed"));
+            }
+        }
         _ => return Err(invalid("invalid native query action")),
     }
     super::message::check_reply_size(result.encoded_len(), limit)?;
@@ -702,5 +754,74 @@ mod publication_grant_tests {
                 .as_ref(),
             Some(lease)
         );
+    }
+}
+
+#[cfg(test)]
+mod retirement_check_tests {
+    use super::*;
+    use crate::native_object_outcome::NativeStageExpiry;
+
+    #[test]
+    fn metadata_confirms_only_the_exact_retired_storage_member() {
+        let mut service = crate::native_object_outcome_tests::service();
+        for (operation, now) in crate::native_object_outcome_tests::commands().into_iter().take(2) {
+            NativeObjectChange::decide(&service, operation, now)
+                .unwrap()
+                .apply(&mut service)
+                .unwrap();
+        }
+        let stage = service.native_objects.stage_start(2).unwrap();
+        let expiry = stage.expires_at_ms;
+        let revision = service.native_objects.stage_revision(2).unwrap();
+        let owned = service.native_objects.owned_chunks(2).next().unwrap();
+        let binding = owned.initialization.as_ref().unwrap();
+        let retired_at = service.placement_commit_index + 1;
+        let query = NativeObjectRequest::query(NativeObjectRead {
+            kind: 5,
+            stage_id: 2,
+            retirement: Some(NativeRetirementCheck {
+                retirement_position: retired_at,
+                allocation_id: owned.allocation_id,
+                member: Some(binding.replicas[0].clone()),
+                chunk_generation: binding.chunk_generation,
+                writer_epoch: binding.writer_epoch,
+            }),
+            ..Default::default()
+        });
+        let query = NativeObjectRequest::from_payload(&query.encode_to_vec()).unwrap();
+        assert!(read(&service, &query, 8192, expiry).is_err());
+        NativeObjectChange::decide(
+            &service,
+            Operation::ExpireStage(NativeStageExpiry {
+                stage_id: 2,
+                expected_revision: revision,
+                expected_expiry: expiry,
+            }),
+            expiry,
+        )
+        .unwrap()
+        .apply(&mut service)
+        .unwrap();
+        let super::super::MetaReply::NativeObject(reply) =
+            read(&service, &query, 8192, expiry).unwrap()
+        else {
+            panic!("expected native confirmation");
+        };
+        assert_eq!(reply.commit_index, retired_at);
+        assert!(reply.chunks.is_empty());
+
+        for field in 0..4 {
+            let mut stale = query.clone();
+            let check = stale.read.as_mut().unwrap().retirement.as_mut().unwrap();
+            let member = check.member.as_mut().unwrap();
+            match field {
+                0 => check.retirement_position += 1,
+                1 => check.writer_epoch += 1,
+                2 => member.storage_incarnation[0] ^= 1,
+                _ => member.initialization[0] ^= 1,
+            }
+            assert!(read(&service, &stale, 8192, expiry).is_err());
+        }
     }
 }
