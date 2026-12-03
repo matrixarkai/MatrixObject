@@ -1375,7 +1375,7 @@ impl NativeObjectState {
         catalog: &mut ChunkCatalog,
     ) -> Result<(), ObjectError> {
         if let Some(publication) = self.prepare_publish(
-            id, expected_revision, holder, now, position, after, catalog, None,
+            id, expected_revision, holder, now, position, after, catalog, None, false,
         )? {
             catalog.install_publication(publication);
         }
@@ -1392,6 +1392,7 @@ impl NativeObjectState {
         after: ChunkManifest,
         catalog: &ChunkCatalog,
         admission: Option<usize>,
+        retire_full_replacement: bool,
     ) -> Result<Option<PreparedChunkPublication>, ObjectError> {
         let stage = self.live_stage(id, expected_revision, holder, now)?;
         stage.check_publication(&after)?;
@@ -1399,12 +1400,20 @@ impl NativeObjectState {
         let before = Self::expected(&stage.start, &object, catalog)?;
         let cost = stage.cost();
         let revision = self.next_revision(position)?;
-        let (additions, added) = match &stage.replacement {
-            Some(range) => self.prepare_published_retirements(
-                stage.base.as_ref().unwrap(), range.clone(), position,
-            )?,
-            None => (Vec::new(), 0),
+        let retirement = if let Some(range) = &stage.replacement {
+            Some((stage.base.as_ref().unwrap().as_ref(), range.clone()))
+        } else if retire_full_replacement && stage.start.kind == STAGE_REPLACE {
+            before.as_deref().filter(|manifest| {
+                manifest.initialized_log.is_some()
+                    && manifest.extents.iter().all(|extent| extent.flags & CHUNK_FLAG_SEALED != 0)
+            }).map(|manifest| (manifest, 0..manifest.extents.len()))
+        } else {
+            None
         };
+        let (additions, added) = retirement.map_or_else(
+            || Ok((Vec::new(), 0)),
+            |(base, range)| self.prepare_published_retirements(base, range, position),
+        )?;
         let size = self.budget(cost, added)?;
         let publication = catalog.prepare_publication(&object, before.as_deref(), after, admission)?;
         self.install_published_retirements(&object, additions);

@@ -696,6 +696,7 @@ impl NativeObjectChange {
                     manifest.clone(),
                     catalog,
                     admission,
+                    service.cluster_features.has(crate::cluster_features::FEATURE_NATIVE_PARTIAL_REPLACEMENT),
                 )?;
                 if manifest
                     .extents

@@ -854,6 +854,39 @@ fn sealed_partial_replacement_preserves_prefix_suffix_and_pinned_view() {
 }
 
 #[test]
+fn full_native_replacement_retires_sealed_storage_after_the_pin_closes() {
+    let initial = start(10, None, 4);
+    let mut original = publication(&initial, &[chunk(&initial, 11, 0, 4, 0)]);
+    original.extents[0].flags = CHUNK_FLAG_SEALED;
+    let mut catalog = ChunkCatalog::default();
+    catalog.apply(&ChunkOutcome::decide(None, original.clone()).unwrap()).unwrap();
+    let mut state = NativeObjectState::default();
+    state.open_pin(NativeReadPin {
+        pin_id: 12,
+        bucket: original.bucket.clone(),
+        key: original.key.clone(),
+        generation: original.generation,
+        manifest_digest: hash(&original),
+        expires_at_ms: 10_000,
+    }, &catalog, 1000).unwrap();
+    let stage = start(13, Some(&original), 4);
+    let replacement = chunk(&stage, 14, 0, 4, 0);
+    state.begin(stage.clone(), &catalog, 1000).unwrap();
+    state.extend(13, 13, "writer", 1001, replacement.clone()).unwrap();
+    let next = publication(&stage, &[replacement]);
+    let outcome = state.prepare_publish(13, 14, "writer", 1002, 15, next,
+        &catalog, None, true).unwrap().unwrap();
+    catalog.install_publication(outcome);
+    assert_eq!(state.pinned_manifest(12, 1003).unwrap().as_ref(), &original);
+    assert!(state.eligible_published_retirement(11, &catalog).is_none());
+    let mut state = NativeObjectState::from_bytes(&state.to_bytes().unwrap()).unwrap();
+    state.validate_snapshot(&catalog, 15).unwrap();
+    state.close_pin(12, 10_000, 16).unwrap();
+    assert_eq!(state.next_published_retirement(0, false, &catalog).unwrap().0, 11);
+    assert!(state.eligible_published_retirement(14, &catalog).is_none());
+}
+
+#[test]
 fn final_native_name_unlink_retires_sealed_storage_after_the_pin_closes() {
     let initial = start(10, None, 8);
     let mut manifest = publication(&initial, &[
