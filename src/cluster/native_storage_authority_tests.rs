@@ -98,19 +98,42 @@ fn fresh_sealed_batch_commits_distinct_owners_and_preserves_retry_checks() {
     };
     let first = request(11);
     let second = request(12);
+    let third = request(13);
+    let fourth = request(14);
     assert!(initial.apply_fresh_sealed_batch(&[&first, &first]).unwrap().is_none());
     assert!(!directory.0.join("0000000000000003-000000000000000b.log").exists());
-    let replies = initial.apply_fresh_sealed_batch(&[&first, &second]).unwrap().unwrap();
+    let mut directory_syncs = 0;
+    let replies = initial
+        .apply_fresh_sealed_batch_with_sync(&[&first, &second], |path| {
+            directory_syncs += 1;
+            assert_eq!(path.canonicalize().unwrap(), directory.0.canonicalize().unwrap());
+            crate::log_chunk::sync_log_directory(path)
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(directory_syncs, 1);
     assert_eq!(replies.len(), 2);
     for reply in replies {
         assert!(reply.unwrap().sealed);
     }
+    assert!(initial.apply_fresh_sealed_batch_with_sync(&[&third, &fourth], |_| {
+        Err(std::io::Error::other("injected directory sync failure"))
+    }).is_err());
     drop(initial);
+    let authority = NativeStorageAuthority::open(&directory.0).unwrap();
+    assert!(authority.is_ready(3, 11));
+    assert!(authority.is_ready(3, 12));
+    assert!(!authority.is_ready(3, 13));
+    assert!(!authority.is_ready(3, 14));
+    drop(authority);
+    std::fs::remove_file(directory.0.join("0000000000000003-000000000000000e.log")).unwrap();
 
     let mut reopened = store(&directory.0);
     assert!(reopened.apply_fresh_sealed_batch(&[&first, &second]).unwrap().is_none());
     assert!(reopened.apply(&first).unwrap().sealed);
     assert!(reopened.apply(&second).unwrap().sealed);
+    assert!(reopened.apply(&third).unwrap().sealed);
+    assert!(reopened.apply(&fourth).unwrap().sealed);
 }
 #[test]
 fn ready_and_retired_namespaces_cannot_be_recreated_or_reassigned() {

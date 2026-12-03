@@ -8,7 +8,7 @@
 use super::log_op::{
     LogOpReply, LogOpRequest, FLAG_SEAL_SHA256, OP_APPEND, OP_IDENTITY, OP_READ, OP_SEAL, OP_TAIL, OP_TRUNCATE, OP_INITIALIZE, OP_FENCE, OP_STORAGE,
 };
-use crate::log_chunk::{LogChunk, LogChunkOpenMode, LogError, RecordCache};
+use crate::log_chunk::{sync_log_directory, LogChunk, LogChunkOpenMode, LogError, RecordCache};
 use crate::ObjectError;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
@@ -577,6 +577,14 @@ impl LogChunkStore {
         &mut self,
         requests: &[&LogOpRequest],
     ) -> Result<Option<Vec<Result<LogOpReply, ObjectError>>>, ObjectError> {
+        self.apply_fresh_sealed_batch_with_sync(requests, sync_log_directory)
+    }
+
+    pub(super) fn apply_fresh_sealed_batch_with_sync(
+        &mut self,
+        requests: &[&LogOpRequest],
+        sync_directory: impl FnOnce(&Path) -> std::io::Result<()>,
+    ) -> Result<Option<Vec<Result<LogOpReply, ObjectError>>>, ObjectError> {
         use super::log_op::FLAG_CREATE_SEALED;
 
         if requests.len() < 2 || !self.publication_writes || !self.native_authority_present {
@@ -635,6 +643,10 @@ impl LogChunkStore {
                 false
             }
         });
+        if !prepared.is_empty() {
+            // Each file is durable. Publish the shared directory before any owner is ready.
+            sync_directory(&self.dir).map_err(io_error)?;
+        }
         self.native_authority()?.commit_distinct(&prepared).map_err(io_error)?;
         #[cfg(test)]
         if std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_BATCHES").is_some() {
@@ -652,7 +664,7 @@ impl LogChunkStore {
     ) -> Result<LogOpReply, ObjectError> {
         let key = (request.volume, request.chunk);
         let mut dirtied = false;
-        let reply = self.apply_inner(request, commit, &mut dirtied, initialization);
+        let reply = self.apply_inner(request, commit, &mut dirtied, initialization, complete_owner);
         if request.seals_chunk()
             && !self.used.contains_key(&key)
             && self.chunks.get(&key).is_some_and(|chunk| chunk.sealed().is_some())
@@ -685,6 +697,7 @@ impl LogChunkStore {
         commit: bool,
         dirtied: &mut bool,
         initialization: Option<(PathBuf, bool)>,
+        sync_initialized_file_parent: bool,
     ) -> Result<LogOpReply, ObjectError> {
         let key = (request.volume, request.chunk);
         let writes_enabled = self.publication_writes;
@@ -729,7 +742,12 @@ impl LogChunkStore {
                 if commit { chunk.commit().map_err(to_object_error)?; } else { *dirtied=true; }
             }
             OP_APPEND if request.initializes_chunk() && !(completed_creation && chunk.sealed().is_some()) => {
-                chunk.initialize_and_seal_publication(request.epoch,
+                let seal = if sync_initialized_file_parent {
+                    LogChunk::initialize_and_seal_publication
+                } else {
+                    LogChunk::initialize_and_seal_publication_file
+                };
+                seal(chunk, request.epoch,
                     request.initialization_tag().expect("validated initialization"), &request.data,
                     request.attempt_tag().expect("validated identified append")).map_err(to_object_error)?;
             }
