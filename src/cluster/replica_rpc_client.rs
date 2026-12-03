@@ -1432,14 +1432,42 @@ impl RemoteReplicaClient {
         &mut self,
         request: super::state_install::StateInstall,
     ) -> Result<(), ObjectError> {
-        request.validate()?;
-        match self.call(ReplicaRequest::StateInstall(request))? {
+        self.call_state_install(&ReplicaRequest::StateInstall(request))
+    }
+
+    fn call_state_install(&mut self, request: &ReplicaRequest) -> Result<(), ObjectError> {
+        let ReplicaRequest::StateInstall(command) = request else {
+            unreachable!("staged installation requires an install request")
+        };
+        command.validate()?;
+        match self.call_ref(request)? {
             ReplicaReply::Applied => Ok(()),
             other => Err(unexpected_reply(
                 "a state installation acknowledgement",
                 &other,
             )),
         }
+    }
+
+    pub(super) fn append_staged_chunk_state(
+        &mut self,
+        token: &str,
+        payload: &[u8],
+        frame_data_limit: usize,
+    ) -> Result<(), ObjectError> {
+        let mut request = ReplicaRequest::StateInstall(
+            super::state_install::StateInstall::command(2, token.into()),
+        );
+        for (index, data) in payload.chunks(frame_data_limit).enumerate() {
+            let ReplicaRequest::StateInstall(append) = &mut request else {
+                unreachable!()
+            };
+            append.offset = (index * frame_data_limit) as u64;
+            append.data.clear();
+            append.data.extend_from_slice(data);
+            self.call_state_install(&request)?;
+        }
+        Ok(())
     }
 
     /// Install validated page state on a standalone node using a caller-unique token.
@@ -1478,12 +1506,7 @@ impl RemoteReplicaClient {
             &head,
             state.data.len() as u64,
         ))?;
-        for (index, data) in state.data.chunks(size).enumerate() {
-            let mut request = super::state_install::StateInstall::command(2, token.into());
-            request.offset = (index * size) as u64;
-            request.data = data.to_vec();
-            self.stage_chunk_state(request)?;
-        }
+        self.append_staged_chunk_state(token, &state.data, size)?;
         self.stage_chunk_state(super::state_install::StateInstall::command(3, token.into()))
     }
 

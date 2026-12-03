@@ -2225,13 +2225,7 @@ impl RemoteReplicaSet {
                     &source,
                     state.data.len() as u64,
                 ))?;
-                for (part, data) in state.data.chunks(size).enumerate() {
-                    let mut append = StateInstall::command(2, token.clone());
-                    append.offset = (part * size) as u64;
-                    append.data = data.to_vec();
-                    target.stage_chunk_state(append)?;
-                }
-                Ok(())
+                target.append_staged_chunk_state(&token, &state.data, size)
             })();
             if let Err(error) = staged {
                 let _ = self.replicas[index].stage_chunk_state(StateInstall::command(4, token));
