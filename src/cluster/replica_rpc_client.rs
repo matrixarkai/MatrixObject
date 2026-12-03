@@ -491,6 +491,10 @@ impl RemoteReplicaClient {
         !self.connection_usable && self.catalog.is_none() && self.group_identity.is_none()
     }
 
+    pub(super) fn reusable_standalone_socket(&self) -> bool {
+        self.connection_usable && self.writer.peer_has_closed().is_ok_and(|closed| !closed)
+    }
+
     /// Connect to a fixed catalog of one through seven chunk API IP sockets.
     /// Only typed pre-admission refusals allow a mutation to move between voters.
     /// Reads may also move after transport failure. Each call visits the catalog once.
@@ -672,10 +676,6 @@ impl RemoteReplicaClient {
     /// The currently selected endpoint; catalogs use canonical IP sockets.
     pub fn endpoint(&self) -> &str {
         &self.endpoint
-    }
-
-    pub(in crate::cluster) fn into_endpoint(mut self) -> String {
-        std::mem::take(&mut self.endpoint)
     }
 
     /// This end of the connection.

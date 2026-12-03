@@ -128,6 +128,7 @@ struct AdmittedWriteRoute {
     allocation_id: u64,
     group: String,
     endpoints: [String; 3],
+    clients: [RemoteReplicaClient; 3],
 }
 impl NativeObjectClient {
     pub fn new(meta: RemoteMetaClient, replica: ReplicaClientOptions) -> Self {
@@ -409,9 +410,9 @@ impl NativeObjectClient {
         let mut replicas = Vec::with_capacity(3);
         let mut endpoints = std::array::from_fn(|_| String::new());
         for (index, ((client, result), member_id)) in
-            clients.into_iter().zip(replies).zip(group.member_ids).enumerate()
+            clients.iter().zip(replies).zip(group.member_ids).enumerate()
         {
-            let probe = member_log_reply(result.unwrap(), &client)?;
+            let probe = member_log_reply(result.unwrap(), client)?;
             let root = probe
                 .storage_incarnation()
                 .ok_or_else(|| invalid("storage probe omitted its incarnation"))?;
@@ -423,7 +424,7 @@ impl NativeObjectClient {
                 storage_incarnation: root.to_vec(),
                 ..Default::default()
             });
-            endpoints[index] = client.into_endpoint();
+            endpoints[index] = client.endpoint().to_owned();
         }
         let offset = stage
             .chunks
@@ -476,6 +477,7 @@ impl NativeObjectClient {
             allocation_id: owned.allocation_id,
             group: group.placement_id,
             endpoints,
+            clients,
         });
         Ok(owned)
     }
@@ -542,13 +544,18 @@ impl NativeObjectClient {
             .ok_or_else(|| invalid("stage range overflow"))? < stage.start.target_length;
         // Admission has already checked this fixed route. Reuse it once for
         // the matching allocation, while still probing each storage incarnation.
-        let endpoints = match self.admitted_write_route.take() {
+        let (endpoints, mut clients) = match self.admitted_write_route.take() {
             Some(route) if route.stage_id == stage.start.stage_id
                 && route.allocation_id == owned.allocation_id
-                && route.group == extent.group => route.endpoints,
-            _ => self.group(&extent.group)?.api_endpoints.try_into().unwrap(),
+                && route.group == extent.group => (
+                    route.endpoints,
+                    route.clients.map(|client| client.reusable_standalone_socket().then_some(client)),
+                ),
+            _ => (
+                self.group(&extent.group)?.api_endpoints.try_into().unwrap(),
+                std::array::from_fn(|_| None),
+            ),
         };
-        let mut clients: [Option<RemoteReplicaClient>; 3] = std::array::from_fn(|_| None);
         let mut requests: [Option<LogOpRequest>; 3] = std::array::from_fn(|_| None);
         let mut identities = [([0; 16], [0; 16]); 3];
         let mut capacity = super::log_op::MAX_OP_DATA;
@@ -566,7 +573,9 @@ impl NativeObjectClient {
                 .as_slice()
                 .try_into()
                 .map_err(|_| invalid("invalid storage initialization"))?;
-            clients[i] = Some(RemoteReplicaClient::connect_for_native_control(endpoint, &self.replica)?);
+            if clients[i].is_none() {
+                clients[i] = Some(RemoteReplicaClient::connect_for_native_control(endpoint, &self.replica)?);
+            }
             identities[i] = (root, init);
             requests[i] = Some(
                 LogOpRequest::initialize_publication(
