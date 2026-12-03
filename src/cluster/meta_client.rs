@@ -32,15 +32,17 @@ use std::time::{Duration, Instant};
 
 use crate::cluster::message::{check_stamp, decode_failure};
 use crate::cluster::meta_message::{
-    encode_meta_request, CommittedPlacement, MetaReply, MetaRequest, PlacementAssignment,
+    encode_meta_request, encode_native_request_frame, CommittedPlacement, MetaReply, MetaRequest, PlacementAssignment,
     PlacementNodeSummary,
 };
 use crate::cluster::meta_wire::MetaRequestCode;
 use crate::cluster::wire::{StatusCode, HEADER_BYTES, MAX_PAYLOAD_BYTES};
 use crate::ObjectError;
+use prost::Message;
 
 /// How long a read may be asked to wait before the client gives up on it.
 pub const SHORT_READ: Duration = Duration::from_secs(30);
+const MAX_RETAINED_NATIVE_REQUEST_PAYLOAD: usize = 4 * 1024;
 
 /// How a metaserver client is bounded.
 #[derive(Clone, Debug)]
@@ -108,6 +110,7 @@ pub struct RemoteMetaClient {
     endpoint: String,
     reader: BufReader<super::api_tls::ApiSocket>,
     writer: super::api_tls::ApiSocket,
+    native_request_frame: Vec<u8>,
     max_payload_bytes: usize,
     live: bool,
     reconnect_options: MetaClientOptions,
@@ -174,6 +177,7 @@ impl RemoteMetaClient {
             endpoint: endpoint.to_string(),
             reader: BufReader::new(stream),
             writer,
+            native_request_frame: Vec::new(),
             max_payload_bytes: options.max_payload_bytes,
             live: true,
             reconnect_options: options.clone(),
@@ -1231,6 +1235,7 @@ impl RemoteMetaClient {
         next.read_protection_fence = self.read_protection_fence;
         next.read_grace = self.read_grace.take();
         next.short_read = self.short_read;
+        next.native_request_frame = std::mem::take(&mut self.native_request_frame);
         // Settings and short-lived memory of the caller outlive the connection they ran on.
         next.confirmed_allocation = self.confirmed_allocation.take();
         #[cfg(feature = "replica-server")]
@@ -1290,10 +1295,26 @@ impl RemoteMetaClient {
         request: &MetaRequest,
         code: MetaRequestCode,
     ) -> Result<Result<MetaReply, ObjectError>, ObjectError> {
-        let frame = encode_meta_request(request);
+        let owned_frame;
+        let frame = match request {
+            MetaRequest::NativeObject(native) => {
+                let length = native.encoded_len();
+                if length <= MAX_RETAINED_NATIVE_REQUEST_PAYLOAD {
+                    encode_native_request_frame(native, length, &mut self.native_request_frame);
+                    self.native_request_frame.as_slice()
+                } else {
+                    owned_frame = encode_meta_request(request);
+                    owned_frame.as_slice()
+                }
+            }
+            _ => {
+                owned_frame = encode_meta_request(request);
+                owned_frame.as_slice()
+            }
+        };
         write_before(
             &mut self.writer,
-            &frame,
+            frame,
             Instant::now()
                 .checked_add(self.write_timeout)
                 .map(|deadline| self.deadline.map_or(deadline, |limit| limit.min(deadline)))

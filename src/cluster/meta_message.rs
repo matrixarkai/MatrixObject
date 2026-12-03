@@ -1526,6 +1526,12 @@ fn take_placement(cursor: &mut Cursor<'_>) -> Result<CommittedPlacement, ObjectE
 
 /// Lay out a complete request frame: header then payload.
 pub fn encode_meta_request(request: &MetaRequest) -> Vec<u8> {
+    if let MetaRequest::NativeObject(native) = request {
+        let length = native.encoded_len();
+        let mut frame = Vec::with_capacity(crate::cluster::wire::HEADER_BYTES + length);
+        encode_native_request_frame(native, length, &mut frame);
+        return frame;
+    }
     let payload = request.encode_payload();
     let mut frame = Vec::with_capacity(crate::cluster::wire::HEADER_BYTES + payload.len());
     crate::cluster::wire::put_header(&mut frame, request.code() as u8, payload.len());
@@ -1533,8 +1539,44 @@ pub fn encode_meta_request(request: &MetaRequest) -> Vec<u8> {
     frame
 }
 
+pub(super) fn encode_native_request_frame(
+    request: &super::native_object_commands::NativeObjectRequest,
+    payload_len: usize,
+    frame: &mut Vec<u8>,
+) {
+    frame.clear();
+    frame.reserve(crate::cluster::wire::HEADER_BYTES + payload_len);
+    crate::cluster::wire::put_header(frame, MetaRequestCode::NativeObject as u8, payload_len);
+    request.encode_raw(frame);
+}
+
+#[cfg(test)]
+#[test]
+fn reusable_native_request_frame_matches_fresh_payload_encoding() {
+    use super::native_object_commands::{NativeObjectRead, NativeObjectRequest};
+    let request = NativeObjectRequest::query(NativeObjectRead { kind: 4, ..Default::default() });
+    let payload = request.encode_to_vec();
+    let mut expected = Vec::new();
+    crate::cluster::wire::put_header(&mut expected, MetaRequestCode::NativeObject as u8, payload.len());
+    expected.extend_from_slice(&payload);
+
+    let mut reused = vec![0xaa; 4096];
+    let capacity = reused.capacity();
+    encode_native_request_frame(&request, payload.len(), &mut reused);
+    assert_eq!(reused.capacity(), capacity);
+    assert_eq!(reused, expected);
+    assert_eq!(encode_meta_request(&MetaRequest::NativeObject(request)), expected);
+}
+
 /// Lay out a complete success frame.
 pub fn encode_meta_reply(reply: &MetaReply) -> Vec<u8> {
+    if let MetaReply::NativeObject(native) = reply {
+        let length = native.encoded_len();
+        let mut frame = Vec::with_capacity(crate::cluster::wire::HEADER_BYTES + length);
+        crate::cluster::wire::put_header(&mut frame, StatusCode::Ok as u8, length);
+        native.encode_raw(&mut frame);
+        return frame;
+    }
     let manifest_length = match reply {
         MetaReply::ManifestRoutes { manifest, routes, publication_fence } =>
             Some(manifest_route_encoding::single_len(manifest, routes, *publication_fence)),
@@ -1563,6 +1605,20 @@ pub fn encode_meta_reply(reply: &MetaReply) -> Vec<u8> {
     crate::cluster::wire::put_header(&mut frame, status as u8, payload.len());
     frame.extend_from_slice(&payload);
     frame
+}
+
+#[cfg(test)]
+#[test]
+fn native_reply_frame_matches_fresh_payload_encoding() {
+    let reply = MetaReply::NativeObject(super::native_object_commands::NativeObjectReply {
+        commit_index: 42,
+        ..Default::default()
+    });
+    let payload = reply.encode_payload();
+    let mut expected = Vec::new();
+    crate::cluster::wire::put_header(&mut expected, StatusCode::Ok as u8, payload.len());
+    expected.extend_from_slice(&payload);
+    assert_eq!(encode_meta_reply(&reply), expected);
 }
 
 #[cfg(test)]
