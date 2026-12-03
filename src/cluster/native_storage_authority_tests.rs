@@ -319,6 +319,29 @@ fn create_sealed_retries_pending_ownership_but_refuses_lost_ready_files() {
         assert!(s.apply(&request).is_err());
         assert!(!path.exists());
     }
+
+    #[cfg(feature = "metadata-consensus")]
+    {
+        let d = Directory::new();
+        let path = d.0.join("0000000000000003-000000000000000b.log");
+        let mut s = store(&d.0);
+        let root = probe_storage(&mut s);
+        s.apply(&initialize(root)).unwrap();
+        assert!(path.exists());
+
+        let mut stale = owner();
+        stale.epoch += 1;
+        assert!(s.retire_confirmed_native_member(root, &stale).is_err());
+        assert!(path.exists());
+        s.retire_confirmed_native_member(root, &owner()).unwrap();
+        assert!(!path.exists());
+        drop(s);
+
+        let mut s = store(&d.0);
+        assert!(s.apply(&initialize(root)).is_err());
+        s.retire_confirmed_native_member(root, &owner()).unwrap();
+        assert!(!path.exists());
+    }
 }
 
 #[test]

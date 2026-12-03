@@ -23,6 +23,7 @@
 //! | `MATRIXOBJECT_REPLICA_ADDR` | `127.0.0.1:17300` | address to bind; port `0` lets the kernel choose |
 //! | `MATRIXOBJECT_CHUNK_NODE_ID` | *(unset)* | configured metadata roster ID; enables reports with the catalog |
 //! | `MATRIXOBJECT_CHUNK_METADATA_ENDPOINTS` | *(unset)* | comma-separated metaserver API IP sockets, 1..7 |
+//! | `MATRIXOBJECT_NATIVE_RETIREMENT_REQUEST` | *(unset)* | apply one local retirement from a request file, then exit |
 //! | `MATRIXOBJECT_CHUNK_ADVERTISE_ADDR` | bound address | socket address matching the metadata roster |
 //! | `MATRIXOBJECT_CHUNK_HEARTBEAT_MS` | `3000` | report interval, 100..60000 ms |
 //! | `MATRIXOBJECT_REPLICA_MAINTENANCE` | `false` | standalone repair mode; refuse ordinary writes and report offline |
@@ -478,6 +479,41 @@ fn main() {
                 eprintln!("invalid chunk heartbeat configuration: {error}");
                 std::process::exit(2);
             }
+        }
+    }
+
+    if let Some(path) = std::env::var_os("MATRIXOBJECT_NATIVE_RETIREMENT_REQUEST") {
+        #[cfg(not(feature = "metadata-consensus"))]
+        {
+            let _ = path;
+            eprintln!("native retirement requires the metadata-consensus feature");
+            std::process::exit(2);
+        }
+        #[cfg(feature = "metadata-consensus")]
+        {
+            use matrixobjectstore_rs::cluster::native_object_commands::NativeObjectRequest;
+            use std::io::Read;
+
+            let retire = (|| -> Result<(), Box<dyn std::error::Error>> {
+                let mut payload = Vec::new();
+                std::fs::File::open(path)?
+                    .take(4097)
+                    .read_to_end(&mut payload)?;
+                if payload.len() > 4096 {
+                    return Err("native retirement request file exceeds its limit".into());
+                }
+                let request = NativeObjectRequest::from_payload(&payload)?;
+                let read = request.read.ok_or("native retirement query required")?;
+                let check = read.retirement.ok_or("native retirement query required")?;
+                server.retire_native_allocation(read.stage_id, check)?;
+                Ok(())
+            })();
+            if let Err(error) = retire {
+                eprintln!("native retirement failed: {error}");
+                std::process::exit(1);
+            }
+            println!("native retirement committed on this replica");
+            return;
         }
     }
 

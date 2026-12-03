@@ -17,14 +17,14 @@ const RECORD_OVERHEAD: usize = 4 + 32;
 const MAX_REPLAY_RESERVATION: u64 = 128 * 1024;
 const PENDING: u32 = 1;
 const READY: u32 = 2;
-const RETIRED: u32 = 3;
+pub(super) const RETIRED: u32 = 3;
 fn invalid(s: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, s)
 }
 fn digest(bytes: &[u8]) -> [u8; 32] {
     crate::chunk_integrity::sha256(bytes)
 }
-fn sync_directory(path: &Path) -> io::Result<()> {
+pub(super) fn sync_directory(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     File::open(path)?.sync_all()?;
     #[cfg(not(unix))]
@@ -501,8 +501,8 @@ impl NativeStorageAuthority {
         }
         Ok(())
     }
-    #[cfg(test)]
-    fn retire(
+    #[cfg(any(test, feature = "metadata-consensus"))]
+    pub(super) fn retire(
         &mut self,
         incarnation: [u8; 16],
         expected: &StorageOwner,

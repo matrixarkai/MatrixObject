@@ -496,6 +496,74 @@ impl ReplicaNodeServer {
         Ok(())
     }
 
+    /// Apply one confirmed native retirement before starting the replica listener.
+    #[cfg(feature = "metadata-consensus")]
+    pub fn retire_native_allocation(
+        &mut self,
+        stage_id: u64,
+        check: super::native_object_commands::NativeRetirementCheck,
+    ) -> Result<(), ObjectError> {
+        use super::native_object_commands::{NativeObjectRead, NativeObjectRequest};
+        use super::native_storage_authority::{StorageOwner, RETIRED};
+        use super::{MetaClientOptions, RemoteMetaClient};
+
+        let options = self.heartbeat.as_ref().ok_or_else(|| {
+            ObjectError::PreconditionFailed("native retirement requires configured metadata".into())
+        })?;
+        let identity = options.expected_metadata_identity.as_ref().ok_or_else(|| {
+            ObjectError::PreconditionFailed("native retirement requires pinned metadata".into())
+        })?;
+        let tls = options.tls.clone().ok_or_else(|| {
+            ObjectError::PreconditionFailed("native retirement requires authenticated metadata".into())
+        })?;
+        let request = NativeObjectRequest::query(NativeObjectRead {
+            kind: 5,
+            stage_id,
+            retirement: Some(check.clone()),
+            ..Default::default()
+        });
+        request.validate()?;
+        let member = check.member.unwrap();
+        if member.member_id != options.node_id {
+            return Err(ObjectError::PreconditionFailed(
+                "native retirement names another replica".into(),
+            ));
+        }
+        let endpoints: Vec<_> = options.metadata_endpoints.iter().map(ToString::to_string).collect();
+        let mut metadata = RemoteMetaClient::connect_verified_raft_catalog(
+            &endpoints,
+            identity,
+            &MetaClientOptions {
+                tls: Some(tls),
+                ..Default::default()
+            },
+        )?;
+        let reply = metadata.native_object(request)?;
+        if reply.commit_index < check.retirement_position {
+            return Err(ObjectError::PreconditionFailed(
+                "native retirement metadata position was not confirmed".into(),
+            ));
+        }
+        let (volume, chunk) = crate::object_manifest::chunk_identity_of_index(check.allocation_id);
+        let owner = StorageOwner {
+            volume,
+            chunk,
+            generation: check.chunk_generation,
+            epoch: check.writer_epoch,
+            initialization: member.initialization,
+            state: RETIRED,
+        };
+        let mut replica = self
+            .replica
+            .lock()
+            .map_err(|_| ObjectError::Corruption("replica state locked".into()))?;
+        replica
+            .log_chunks
+            .as_mut()
+            .ok_or_else(|| ObjectError::PreconditionFailed("native storage is not available".into()))?
+            .retire_confirmed_native_member(member.storage_incarnation.try_into().unwrap(), &owner)
+    }
+
     /// The address actually bound.
     ///
     /// Asked for rather than assumed, because a node told to bind port 0 does not know its
