@@ -1050,39 +1050,29 @@ impl ReplicaJournalBackend for SegmentedReplicaJournal {
         }
         self.install(service)
     }
-    fn try_persist_page_install(
-        &mut self,
+    fn plan_page_install(
+        &self,
         existing: Option<&MatrixReplicaService>,
-        service: &mut MatrixReplicaService,
         page: &crate::PageId,
         state: &crate::PageState,
-    ) -> io::Result<bool> {
+    ) -> Option<PageOutcome> {
         // Bound outcome construction even for payloads with many short patches.
         const MAX_INSTALL_PAYLOAD: usize = 64 * 1024;
-        let outcome = match existing {
+        match existing {
             Some(existing)
                 if state.data.len() <= MAX_INSTALL_PAYLOAD
                     && existing.page_physical_len(page) <= MAX_INSTALL_PAYLOAD as u64 =>
             {
                 // An unreadable or divergent local payload may not become a delta base.
-                let Ok(before) = existing.read_chunk_state(page) else {
-                    return Ok(false);
-                };
+                let before = existing.read_chunk_state(page).ok()?;
                 PageOutcome::between(page, Some(&before), state)
             }
             None if state.data.len() <= MAX_INSTALL_PAYLOAD => PageOutcome::between(page, None, state),
             None if state.data.len() <= MAX_EXTENT_BYTES => {
                 PageOutcome::for_missing_page_install(page, state)
             }
-            _ => return Ok(false),
-        };
-        let Ok(outcome) = outcome else {
-            return Ok(false);
-        };
-        service.mark_metadata_mutation();
-        let context = self.capture_context(service);
-        self.append_owned(outcome, context, true)?;
-        Ok(true)
+            _ => return None,
+        }.ok()
     }
     fn checkpoint_page_install(
         &mut self,

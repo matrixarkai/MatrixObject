@@ -391,6 +391,49 @@ fn small_missing_page_repair_replays_before_the_next_checkpoint() {
 }
 
 #[test]
+fn journal_repair_replays_only_after_durable_install() {
+    use crate::cluster::state_install::StateInstall;
+
+    let dir = Directory::new();
+    let path = dir.journal();
+    let page = page(0);
+    let payload = vec![0x51; 8192];
+    let mut source = MatrixReplicaService::new();
+    source.set_keep_ec_sidecar(false);
+    source.write_chunk(page.clone(), 0, &payload).unwrap();
+    let head = source.head_chunk(&page).unwrap();
+    let token = "journal-repair";
+    {
+        let replica = server(&path, 512, 2, 65536, 32);
+        let node = &replica.replica;
+        let begin = StateInstall::begin(token.into(), &page, None, &head, payload.len() as u64);
+        let mut append = StateInstall::command(2, token.into());
+        append.data = payload;
+        for request in [begin, append] {
+            apply(node, ReplicaRequest::StateInstall(request), MAX_PAYLOAD_BYTES).unwrap();
+        }
+
+        {
+            let mut guard = node.lock().unwrap();
+            let failure = guard.journal.as_ref().unwrap().failure_handle().unwrap();
+            *failure.lock().unwrap() = Some("repair append failure".into());
+            // Inject the error at append, after request admission but before sync.
+            let commit = StateInstall::command(3, token.into());
+            let error = apply_state_install(&mut guard, commit).err().unwrap();
+            assert!(error.to_string().contains("install persistence failed"));
+            assert!(guard.health.failed());
+        }
+        assert!(apply(node, ReplicaRequest::HeadChunk { page_id: page.clone() }, MAX_PAYLOAD_BYTES).is_err());
+    }
+
+    let restarted = server(&path, 512, 2, 65536, 32);
+    assert!(matches!(
+        apply(&restarted.replica, ReplicaRequest::HeadChunk { page_id: page }, MAX_PAYLOAD_BYTES),
+        Err(ObjectError::NotFound(_))
+    ));
+}
+
+#[test]
 fn large_missing_page_repair_replays_without_a_catalog_checkpoint() {
     use crate::cluster::state_install::StateInstall;
 
