@@ -350,9 +350,24 @@ impl ChunkManifest {
         let mut offset = 0u64;
         // (group, volume, chunk, first page, end page): the pages of one chunk may belong to
         // several extents of one object, but to no two of them at once
-        let check_overlap = self.extents.len() > 1;
-        let mut runs: Vec<(&str, u64, u64, u64, u64)> =
-            Vec::with_capacity(if check_overlap { self.extents.len() } else { 0 });
+        type Run<'a> = (&'a str, u64, u64, u64, u64);
+        let run_of = |position: usize| {
+            let extent = &self.extents[position];
+            let (first, end) = if self.kind == CHUNK_KIND_PAGED {
+                let (first, stored) = stored_pages(extent, page_bytes)
+                    .expect("a paged extent that passed its shape check has pages");
+                (first, first + stored)
+            } else {
+                (0, 1)
+            };
+            (extent.group.as_str(), extent.volume_id, extent.chunk_id, first, end)
+        };
+        let overlaps = |left: Run<'_>, right: Run<'_>| {
+            (left.0, left.1, left.2) == (right.0, right.1, right.2) && right.3 < left.4
+        };
+        let mut previous = None;
+        let mut ordered = true;
+        let mut overlapping = false;
         for (position, extent) in self.extents.iter().enumerate() {
             ChunkId::new(extent.volume_id, extent.chunk_id)?;
             let shape_ok = match self.kind {
@@ -362,26 +377,28 @@ impl ChunkManifest {
             if !group_ok(&extent.group) || extent.kind != self.kind || extent.object_offset != offset || !shape_ok {
                 return Err(invalid("invalid chunk extent ordering, identity or bounds"));
             }
-            let (first, end) = if self.kind == CHUNK_KIND_PAGED {
-                let (first, stored) = stored_pages(extent, page_bytes).expect("a paged extent that passed its shape check has pages");
-                (first, first + stored)
-            } else {
-                (0, 1)
-            };
-            if check_overlap {
-                runs.push((extent.group.as_str(), extent.volume_id, extent.chunk_id, first, end));
+            if ordered && self.extents.len() > 1 {
+                let run = run_of(position);
+                if let Some(prior) = previous {
+                    ordered = prior <= run;
+                    overlapping |= ordered && overlaps(prior, run);
+                }
+                previous = Some(run);
             }
             offset = offset.checked_add(extent.length).ok_or_else(|| invalid("object length overflow"))?;
         }
         if offset != self.length {
             return Err(invalid("chunk extents do not cover the object length"));
         }
-        runs.sort_unstable();
-        for pair in runs.windows(2) {
-            let same_chunk = pair[0].0 == pair[1].0 && pair[0].1 == pair[1].1 && pair[0].2 == pair[1].2;
-            if same_chunk && pair[1].3 < pair[0].4 {
-                return Err(invalid("chunk extents overlap the same pages"));
-            }
+        // Physically ordered extents can be checked as we walk them. Other manifests are
+        // valid too, so sort their runs before checking neighbors.
+        if !ordered && !overlapping {
+            let mut runs: Vec<_> = (0..self.extents.len()).map(run_of).collect();
+            runs.sort_unstable();
+            overlapping = runs.windows(2).any(|pair| overlaps(pair[0], pair[1]));
+        }
+        if overlapping {
+            return Err(invalid("chunk extents overlap the same pages"));
         }
         Ok(())
     }
