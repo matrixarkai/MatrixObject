@@ -921,13 +921,25 @@ fn final_native_name_unlink_retires_sealed_storage_after_the_pin_closes() {
     let mut restored = NativeObjectState::from_bytes(&state.to_bytes().unwrap()).unwrap();
     restored.validate_snapshot(&catalog, 15).unwrap();
     assert!(restored.is_retired_object_anchor(&id));
-    assert!(restored.resolve_object_name(id).is_err());
+    assert!(restored.resolve_object_name(id.clone()).is_err());
     assert_eq!(restored.pinned_manifest(14, 1001).unwrap().as_ref(), &manifest);
     assert!(restored.eligible_published_retirement(11, &catalog).is_none());
     assert!(restored.eligible_published_retirement(12, &catalog).is_none());
     restored.close_pin(14, 10_000, 16).unwrap();
+    assert!(!restored.is_retired_object_anchor(&id));
+    assert_eq!(restored.resolve_object_name(id.clone()).unwrap(), id);
     assert_eq!(restored.next_published_retirement(0, false, &catalog).unwrap().0, 11);
     assert_eq!(restored.next_published_retirement(11, false, &catalog).unwrap().0, 12);
+    let replacement = start(17, None, 4);
+    let extent = chunk(&replacement, 18, 0, 4, 0);
+    restored.begin(replacement.clone(), &catalog, 1002).unwrap();
+    restored.extend(17, 17, "writer", 1003, extent.clone()).unwrap();
+    restored.publish(17, 18, "writer", 1004, 19, publication(&replacement, &[extent]), &mut catalog).unwrap();
+    let next_binding = restored.register_object_name(id.clone(), &catalog, 20).unwrap();
+    assert_ne!(next_binding.object_identity, binding.object_identity);
+    assert!(restored.unlink_object_name(&id, binding, 21, 1005, &catalog).is_err());
+    assert!(restored.eligible_published_retirement(11, &catalog).is_some());
+    assert!(restored.eligible_published_retirement(18, &catalog).is_none());
 }
 
 #[test]
