@@ -252,6 +252,9 @@ impl Policy {
         R: Read,
         F: FnOnce() -> Result<Option<(R, u64)>, RaftError> + Send + 'static,
     {
+        if peer.has_ready() {
+            return Ok(());
+        }
         if self
             .worker
             .as_ref()
@@ -292,10 +295,22 @@ impl Policy {
         if self.worker.is_some() {
             return Ok(());
         }
+        let observed = self.observed;
         let Some((index, size)) = self.due(peer)? else {
             return Ok(());
         };
-        let ticket = peer.prepare_checkpoint()?;
+        let ticket = match peer.prepare_checkpoint() {
+            Ok(ticket) => ticket,
+            // Runtime work such as an in-flight read can still keep this
+            // position unsettled even when no local Ready can be processed.
+            Err(RaftError::InvalidRequest(error))
+                if error == "checkpoint capture requires settled applied state" =>
+            {
+                self.observed = observed;
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
         if ticket.position() != (LogId { index, term }) {
             return Err(storage("checkpoint capture position mismatch"));
         }
@@ -394,10 +409,23 @@ mod tests {
             );
             assert!(admission_policy.due(&peer).unwrap().is_none());
             let mut policy = Policy::new(kind, 1024).unwrap();
+            let term = peer.term();
+            peer.propose(vec![8]).unwrap();
+            assert!(peer.has_ready());
+            policy
+                .maybe_checkpoint_stream(&mut peer, term, |_| -> Result<TestCapture, RaftError> {
+                    panic!("checkpoint started before ready work was applied")
+                })
+                .unwrap();
+            assert!(policy.worker.is_none());
+            peer.process_ready(|_, data| {
+                assert_eq!(data, [8]);
+                Ok(())
+            })
+            .unwrap();
             let releases_before = heap_releases();
             let (started_tx, started_rx) = mpsc::channel();
             let (resume_tx, resume_rx) = mpsc::channel();
-            let term = peer.term();
             policy
                 .maybe_checkpoint_stream(&mut peer, term, move |id| {
                     Ok(move || {
