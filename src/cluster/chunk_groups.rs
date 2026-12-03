@@ -698,6 +698,46 @@ pub(super) mod tests {
         group
     }
 
+    #[cfg(all(target_os = "linux", feature = "metadata-consensus"))]
+    #[test]
+    #[ignore = "checkpoint catalog allocation measurement"]
+    fn measure_checkpoint_catalog_capture_allocations() {
+        use crate::cluster::meta_server::native_object_path_tests::allocation_measurement;
+
+        for count in [1, 128, 512] {
+            let groups = (0..count)
+                .map(|index| {
+                    let mut group = star_config();
+                    group.placement_id = format!("group-{index}");
+                    group.identity.as_mut().unwrap().group_id = index as u64 + 1;
+                    for (member, (name, endpoint)) in group
+                        .member_ids
+                        .iter_mut()
+                        .zip(&mut group.api_endpoints)
+                        .enumerate()
+                    {
+                        *name = format!("member-{index}-{member}");
+                        *endpoint = format!("127.0.0.1:{}", 10000 + 3 * index + member);
+                    }
+                    group
+                })
+                .collect();
+            let catalog = ChunkGroupCatalog::new(groups).unwrap();
+
+            allocation_measurement::start();
+            let encoded = catalog.to_bytes().unwrap();
+            let (sync_calls, sync_size) = allocation_measurement::finish();
+            allocation_measurement::start();
+            let captured = catalog.capture_checkpoint().unwrap();
+            let (capture_calls, capture_size) = allocation_measurement::finish();
+            assert_eq!(captured.encode().unwrap(), encoded);
+            assert_eq!((capture_calls, capture_size), (0, 0));
+            eprintln!(
+                "CHECKPOINT_CATALOG_ALLOCATIONS groups={count} sync_calls={sync_calls} sync_B={sync_size} capture_calls={capture_calls} capture_B={capture_size}"
+            );
+        }
+    }
+
     #[test]
     fn standalone_star_catalog_roundtrips_canonically() {
         let group = star_config();
