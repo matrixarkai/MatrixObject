@@ -141,7 +141,7 @@ impl MatrixMetaService {
         byte_pressure.saturating_add(fragment_pressure)
     }
 
-    fn compare_placement_target_nodes(left: &PlacementNode, right: &PlacementNode) -> Ordering {
+    pub(crate) fn compare_placement_target_nodes(left: &PlacementNode, right: &PlacementNode) -> Ordering {
         Self::node_reclaim_pressure_score(left)
             .cmp(&Self::node_reclaim_pressure_score(right))
             .then_with(|| {

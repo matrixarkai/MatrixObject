@@ -266,7 +266,13 @@ impl NativeObjectClient {
         // The route decoder already checked the inventory and fence. Star
         // membership is fixed, so use its endpoints in their validated order.
         let route = self.meta.read_chunk_route(id)?;
-        let group = route.group.unwrap();
+        Self::native_group(route)
+    }
+
+    fn native_group(
+        route: super::chunk_group_route::ChunkGroupRoute,
+    ) -> Result<ChunkGroupConfig, NativeObjectError> {
+        let group = route.group.ok_or_else(|| invalid("native allocation route has no group"))?;
         if !group.identity.as_ref().is_some_and(|identity| identity.is_standalone_star()) {
             return Err(invalid("native object writes require a Star group").into());
         }
@@ -285,6 +291,38 @@ impl NativeObjectClient {
             return Err(invalid("allocation exceeds configured native chunk capacity").into());
         }
         let group = self.group(group_id)?;
+        self.allocate_in_group(stage, group, length)
+    }
+
+    /// Select an eligible native chunk group using quorum-confirmed metadata.
+    pub fn allocate_placed(
+        &mut self,
+        stage: &mut NativeStageHandle,
+        length: u64,
+    ) -> Result<NativeOwnedChunk, NativeObjectError> {
+        if length == 0 || length > self.chunk_bytes {
+            return Err(invalid("allocation exceeds configured native chunk capacity").into());
+        }
+        let reply = self.call(NativeObjectRequest::query(NativeObjectRead {
+            kind: 7,
+            stage_id: stage.start.stage_id,
+            holder: stage.start.holder.clone(),
+            request_nonce: stage.start.request_nonce.clone(),
+            placement_length: length,
+            ..Default::default()
+        }))?.0;
+        let route = reply.placement_route
+            .ok_or_else(|| invalid("native placement reply omitted its route"))?;
+        route.membership_fence()?;
+        self.allocate_in_group(stage, Self::native_group(route)?, length)
+    }
+
+    fn allocate_in_group(
+        &mut self,
+        stage: &mut NativeStageHandle,
+        group: ChunkGroupConfig,
+        length: u64,
+    ) -> Result<NativeOwnedChunk, NativeObjectError> {
         let [first, second, third]: [String; 3] = group.api_endpoints.try_into().unwrap();
         let mut clients = [
             RemoteReplicaClient::connect_for_native_control(first, &self.replica)?,
@@ -335,7 +373,7 @@ impl NativeObjectClient {
             })?;
         let owned = NativeOwnedChunk {
             extent: Some(ChunkExtent {
-                group: group_id.into(),
+                group: group.placement_id.clone(),
                 kind: CHUNK_KIND_LOG,
                 object_offset: offset,
                 length,

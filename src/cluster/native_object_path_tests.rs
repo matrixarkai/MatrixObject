@@ -875,6 +875,8 @@ fn verify_native_drain(cluster: &Cluster, client: &mut NativeObjectClient) {
         matches!(error, NativeObjectError::Unknown(detail) if detail.to_string().contains("draining"))
     );
     assert_eq!(pending.revision, revision);
+    assert!(client.allocate_placed(&mut pending, len).is_err());
+    assert_eq!(pending.revision, revision);
     let recovered = client
         .recover_stage("bucket", "during-drain", "writer", [2; 32])
         .unwrap();
@@ -886,7 +888,8 @@ fn verify_native_drain(cluster: &Cluster, client: &mut NativeObjectClient) {
         .heartbeat_placement_node("native-2", 0, 1 << 30, false, true, 2)
         .unwrap();
     assert!(!heartbeat.draining);
-    client.allocate(&mut pending, "native-group", len).unwrap();
+    let owned = client.allocate_placed(&mut pending, len).unwrap();
+    assert_eq!(owned.extent.unwrap().group, "native-group");
 }
 
 #[test]
