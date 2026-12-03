@@ -22,6 +22,7 @@ const IMAGE_HEADER_ALLOWANCE: usize = 4096;
 const MAX_CHUNK_LENGTH: u64 = 512 * 1024 * 1024;
 pub const STAGE_REPLACE: u32 = 1;
 pub const STAGE_ADD_TAIL: u32 = 2;
+pub const STAGE_REPLACE_RANGE: u32 = 3;
 fn corrupt(message: &str) -> ObjectError {
     ObjectError::Corruption(message.into())
 }
@@ -67,9 +68,12 @@ pub struct NativeStageStart {
     /// Complete object length at publication, not just the newly allocated bytes.
     #[prost(uint64, tag = "11")]
     pub target_length: u64,
-    /// A rollover captures the final complete old tail length before allocating a new one.
+    /// Object offset where newly owned chunks begin.
     #[prost(uint64, tag = "12")]
     pub base_length: u64,
+    /// Exclusive replacement offset for a partial replacement. Zero for other stages.
+    #[prost(uint64, tag = "13")]
+    pub replace_end: u64,
 }
 impl NativeStageStart {
     pub fn header(&self) -> Result<&ChunkManifest, ObjectError> {
@@ -93,7 +97,7 @@ impl NativeStageStart {
         let header = self.header()?;
         header.validate()?;
         if self.stage_id == 0
-            || !matches!(self.kind, STAGE_REPLACE | STAGE_ADD_TAIL)
+            || !matches!(self.kind, STAGE_REPLACE | STAGE_ADD_TAIL | STAGE_REPLACE_RANGE)
             || self.writer_epoch == 0
             || self.writer_epoch > self.stage_id
             || self.holder.is_empty()
@@ -121,7 +125,10 @@ impl NativeStageStart {
             || self.base_length > self.target_length
             || self.target_length > MAX_CHUNK_LENGTH * MAX_CHUNK_EXTENTS as u64
             || (self.kind == STAGE_REPLACE && self.base_length != 0)
-            || (self.kind == STAGE_ADD_TAIL && self.expected_generation == 0)
+            || (self.kind != STAGE_REPLACE && self.expected_generation == 0)
+            || (self.kind != STAGE_REPLACE_RANGE && self.replace_end != 0)
+            || (self.kind == STAGE_REPLACE_RANGE
+                && !(self.base_length < self.replace_end && self.replace_end <= self.target_length))
         {
             return Err(corrupt(
                 "invalid native stage identity, bounds, owner or deadline",
@@ -185,6 +192,7 @@ impl NativeReadPin {
 struct Stage {
     start: NativeStageStart,
     base: Option<Arc<ChunkManifest>>,
+    replacement: Option<std::ops::Range<usize>>,
     chunks: Vector<Arc<NativeOwnedChunk>>,
     nonces: OrdSet<Vec<u8>>,
     revision: u64,
@@ -209,7 +217,7 @@ impl Stage {
     ) -> Result<Self, ObjectError> {
         match (start.kind, base.as_ref()) {
             (STAGE_REPLACE, None) => {}
-            (STAGE_ADD_TAIL, Some(base)) => {
+            (STAGE_ADD_TAIL | STAGE_REPLACE_RANGE, Some(base)) => {
                 if base.format_version != start.header()?.format_version
                     || base.deleted
                     || base.initialized_log.is_none()
@@ -223,12 +231,10 @@ impl Stage {
                             .as_ref()
                             .unwrap()
                             .object_incarnation
-                    || start.base_length < base.length
-                    || (!base
-                        .extents
-                        .last()
-                        .is_some_and(|e| e.flags == CHUNK_FLAG_TAIL)
-                        && start.base_length != base.length)
+                    || (start.kind == STAGE_ADD_TAIL
+                        && (start.base_length < base.length
+                            || (!base.extents.last().is_some_and(|e| e.flags == CHUNK_FLAG_TAIL)
+                                && start.base_length != base.length)))
                 {
                     return Err(corrupt(
                         "native rollover base does not match its captured object",
@@ -248,8 +254,30 @@ impl Stage {
                 }
             }
         }
-        let needed = (start.target_length - start.base_length).div_ceil(MAX_CHUNK_LENGTH);
-        if needed > (MAX_CHUNK_EXTENTS - base.as_ref().map_or(0, |m| m.extents.len())) as u64 {
+        let replacement = if start.kind == STAGE_REPLACE_RANGE {
+            let base = base.as_ref().unwrap();
+            if start.target_length != base.length
+                || base.extents.iter().any(|extent| extent.flags & CHUNK_FLAG_SEALED == 0)
+            {
+                return Err(refused("native partial replacement requires a sealed object of matching length"));
+            }
+            let boundary = |offset| {
+                if offset == base.length {
+                    Ok(base.extents.len())
+                } else {
+                    base.extents.binary_search_by_key(&offset, |extent| extent.object_offset)
+                        .map_err(|_| refused("native replacement must align to extent boundaries"))
+                }
+            };
+            Some(boundary(start.base_length)?..boundary(start.replace_end)?)
+        } else {
+            None
+        };
+        let allocation_end = if replacement.is_some() { start.replace_end } else { start.target_length };
+        let kept = base.as_ref().map_or(0, |m| m.extents.len())
+            - replacement.as_ref().map_or(0, |range| range.len());
+        let needed = (allocation_end - start.base_length).div_ceil(MAX_CHUNK_LENGTH);
+        if needed > (MAX_CHUNK_EXTENTS - kept) as u64 {
             return Err(corrupt("native stage cannot fit its requested new chunks"));
         }
         let nonces = base
@@ -264,6 +292,7 @@ impl Stage {
         Ok(Self {
             start,
             base,
+            replacement,
             chunks: Vector::new(),
             nonces,
             revision,
@@ -271,7 +300,18 @@ impl Stage {
         })
     }
     fn base_count(&self) -> usize {
-        self.base.as_ref().map_or(0, |m| m.extents.len())
+        self.replacement.as_ref().map_or_else(
+            || self.base.as_ref().map_or(0, |m| m.extents.len()),
+            |range| range.start,
+        )
+    }
+
+    fn suffix_count(&self) -> usize {
+        self.replacement.as_ref().map_or(0, |range| self.base.as_ref().unwrap().extents.len() - range.end)
+    }
+
+    fn allocation_end(&self) -> u64 {
+        if self.replacement.is_some() { self.start.replace_end } else { self.start.target_length }
     }
     fn cost(&self) -> usize {
         bytes_cost(&self.start)
@@ -295,7 +335,7 @@ impl Stage {
         let index = self.base_count() + self.chunks.len();
         let (volume, chunk) = crate::object_manifest::chunk_identity_of_index(owned.allocation_id);
         if owned.allocation_id <= self.revision
-            || index >= MAX_CHUNK_EXTENTS
+            || index + self.suffix_count() >= MAX_CHUNK_EXTENTS
             || extent.volume_id != volume
             || extent.chunk_id != chunk
             || extent.object_offset != self.next_offset
@@ -316,7 +356,7 @@ impl Stage {
             .next_offset
             .checked_add(extent.length)
             .ok_or_else(|| corrupt("native staged range overflow"))?;
-        if end > self.start.target_length {
+        if end > self.allocation_end() {
             return Err(corrupt("native staged chunk exceeds the requested length"));
         }
         // Reuse the actual manifest validators for all per-chunk identity and extent rules,
@@ -360,7 +400,7 @@ impl Stage {
     fn restore(image: StageImage) -> Result<Self, ObjectError> {
         let start = image.start.ok_or_else(|| corrupt("native stage image lacks its start"))?;
         start.validate()?;
-        if let (STAGE_ADD_TAIL, Some(base)) = (start.kind, image.base.as_ref()) {
+        if let (STAGE_ADD_TAIL | STAGE_REPLACE_RANGE, Some(base)) = (start.kind, image.base.as_ref()) {
             if digest(base)? != start.expected_manifest_digest {
                 return Err(corrupt("native rollover base does not match its captured object"));
             }
@@ -377,7 +417,7 @@ impl Stage {
     fn check_publication(&self, after: &ChunkManifest) -> Result<(), ObjectError> {
         after.validate()?;
         let header = self.start.header()?;
-        if self.next_offset != self.start.target_length
+        if self.next_offset != self.allocation_end()
             || after.deleted
             || after.format_version != header.format_version
             || after.bucket != header.bucket
@@ -388,13 +428,36 @@ impl Stage {
             || !after.same_attributes(header)
             || after.initialized_log.as_ref().unwrap().object_incarnation
                 != header.initialized_log.as_ref().unwrap().object_incarnation
-            || after.extents.len() != self.base_count() + self.chunks.len()
+            || after.extents.len() != self.base_count() + self.chunks.len() + self.suffix_count()
         {
             return Err(refused(
                 "native publication does not match its admitted stage",
             ));
         }
-        if let Some(base) = &self.base {
+        if let Some(range) = &self.replacement {
+            let base = self.base.as_ref().unwrap();
+            let old_bindings = &base.initialized_log.as_ref().unwrap().chunks;
+            let new_bindings = &after.initialized_log.as_ref().unwrap().chunks;
+            let suffix_start = range.start + self.chunks.len();
+            for (old, new) in (0..range.start).zip(0..range.start).chain(
+                (range.end..base.extents.len()).zip(suffix_start..after.extents.len()),
+            ) {
+                let before = &old_bindings[old];
+                let binding = &new_bindings[new];
+                if base.extents[old] != after.extents[new]
+                    || before.chunk_generation != binding.chunk_generation
+                    || before.writer_epoch != binding.writer_epoch
+                    || before.replicas != binding.replicas
+                {
+                    return Err(refused("native partial replacement changes an untouched chunk"));
+                }
+            }
+            if after.extents[range.start..suffix_start]
+                .iter().any(|extent| extent.flags & CHUNK_FLAG_SEALED == 0)
+            {
+                return Err(refused("native partial replacement requires sealed replacement chunks"));
+            }
+        } else if let Some(base) = &self.base {
             for (index, old) in base.extents.iter().enumerate() {
                 let new = &after.extents[index];
                 let rollover = index + 1 == base.extents.len() && old.flags == CHUNK_FLAG_TAIL;
@@ -942,7 +1005,7 @@ impl NativeObjectState {
         {
             return Err(refused("replacement must have a fresh object incarnation"));
         }
-        let base = if start.kind == STAGE_ADD_TAIL {
+        let base = if start.kind != STAGE_REPLACE {
             current
         } else {
             None

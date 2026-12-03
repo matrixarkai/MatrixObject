@@ -67,6 +67,7 @@ pub(crate) fn start(id: u64, before: Option<&ChunkManifest>, target: u64) -> Nat
         request_nonce: vec![9; 32],
         target_length: target,
         base_length: 0,
+        replace_end: 0,
     };
     let birth = s.replacement_incarnation().unwrap();
     s.header
@@ -775,6 +776,65 @@ fn snapshot_keeps_shared_extents_readable_in_a_pinned_generation() {
     assert_eq!(current.as_ref(), &second);
     assert_eq!(pinned.extents[0], current.extents[0]);
     assert_ne!(pinned.extents[1].chunk_id, current.extents[1].chunk_id);
+}
+
+#[test]
+fn sealed_partial_replacement_preserves_prefix_suffix_and_pinned_view() {
+    let initial = start(10, None, 12);
+    let mut old = publication(&initial, &[
+        chunk(&initial, 11, 0, 4, 0),
+        chunk(&initial, 12, 4, 4, 1),
+        chunk(&initial, 13, 8, 4, 2),
+    ]);
+    old.extents.last_mut().unwrap().flags = CHUNK_FLAG_SEALED;
+    let mut catalog = ChunkCatalog::default();
+    catalog.apply(&ChunkOutcome::decide(None, old.clone()).unwrap()).unwrap();
+    let mut state = NativeObjectState::default();
+    state.open_pin(NativeReadPin {
+        pin_id: 14,
+        bucket: old.bucket.clone(),
+        key: old.key.clone(),
+        generation: old.generation,
+        manifest_digest: hash(&old),
+        expires_at_ms: 10_000,
+    }, &catalog, 1000).unwrap();
+
+    let mut stage = start(15, Some(&old), old.length);
+    stage.kind = STAGE_REPLACE_RANGE;
+    stage.base_length = 4;
+    stage.replace_end = 8;
+    stage.header.as_mut().unwrap().initialized_log.as_mut().unwrap().object_incarnation =
+        old.initialized_log.as_ref().unwrap().object_incarnation.clone();
+    let mut unaligned = stage.clone();
+    unaligned.replace_end = 9;
+    assert!(state.begin(unaligned, &catalog, 1000).is_err());
+    state.begin(stage.clone(), &catalog, 1000).unwrap();
+    let oversized = chunk(&stage, 16, 4, 5, 1);
+    assert!(state.extend(15, 15, "writer", 1001, oversized).is_err());
+    let left = chunk(&stage, 16, 4, 2, 1);
+    let right = chunk(&stage, 17, 6, 2, 2);
+    state.extend(15, 15, "writer", 1001, left.clone()).unwrap();
+    state.extend(15, 16, "writer", 1002, right.clone()).unwrap();
+    let mut state = NativeObjectState::from_bytes(&state.to_bytes().unwrap()).unwrap();
+
+    let mut next = old.clone();
+    next.generation += 1;
+    next.extents.splice(1..2, [&left, &right].map(|part| {
+        let mut extent = part.extent.clone().unwrap();
+        extent.flags = CHUNK_FLAG_SEALED;
+        extent
+    }));
+    let bindings = &mut next.initialized_log.as_mut().unwrap().chunks;
+    bindings.splice(1..2, [&left, &right].map(|part| part.initialization.clone().unwrap()));
+    bindings[3].extent_index = 3;
+
+    let mut changed_suffix = next.clone();
+    changed_suffix.extents[3].chunk_id += 1;
+    assert!(state.publish(15, 17, "writer", 1003, 18, changed_suffix, &mut catalog).is_err());
+    state.publish(15, 17, "writer", 1003, 18, next.clone(), &mut catalog).unwrap();
+    assert_eq!(catalog.get(&old.object_id()).unwrap().as_ref(), &next);
+    assert_eq!(state.pinned_manifest(14, 1004).unwrap().as_ref(), &old);
+    state.validate_snapshot(&catalog, 18).unwrap();
 }
 
 pub(crate) fn many_extent_manifest() -> ChunkManifest {
