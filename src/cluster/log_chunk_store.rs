@@ -524,11 +524,15 @@ impl LogChunkStore {
                 return Ok(None);
             }
             let path = self.path(key.0, key.1);
-            let authority = self.native_authority()?;
+            let Ok(authority) = self.native_authority() else {
+                return Ok(None);
+            };
             if authority.verify_incarnation(request.storage_incarnation().unwrap()).is_err() {
                 return Ok(None);
             }
-            let exists = path.try_exists().map_err(io_error)?;
+            let Ok(exists) = path.try_exists() else {
+                return Ok(None);
+            };
             let Ok(Some(owner)) = authority.prepare_reservation(
                 key,
                 request.generation,
