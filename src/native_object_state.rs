@@ -681,6 +681,22 @@ impl NativeObjectState {
             .iter()
             .flat_map(|(id, s)| s.stage.chunks.iter().map(move |c| (*id, c.as_ref())))
     }
+
+    pub(crate) fn retired_allocation(
+        &self,
+        stage_id: u64,
+        retirement_position: u64,
+        allocation_id: u64,
+    ) -> Option<&NativeOwnedChunk> {
+        self.retired_stages
+            .get(&stage_id)
+            .filter(|retired| retired.position == retirement_position)?
+            .stage
+            .chunks
+            .iter()
+            .find(|chunk| chunk.allocation_id == allocation_id)
+            .map(Arc::as_ref)
+    }
     pub fn retired_stage_count(&self) -> usize {
         self.retired_stages.len()
     }
