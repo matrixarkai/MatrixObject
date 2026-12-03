@@ -1038,6 +1038,80 @@ fn native_partial_replacement_publishes_only_changed_chunks() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+#[ignore = "release-mode comparison of full and partial sealed object replacement"]
+fn measure_native_partial_replacement() {
+    assert!(std::env::var_os("MATRIXOBJECT_TEST_NATIVE_PARTIAL_REPLACEMENT").is_some());
+    const PAIRS: usize = 24;
+    const CHUNKS: usize = 8;
+    const CHUNK_SIZE: usize = 16 * 1024;
+    const PATCH: usize = 3;
+    let base = [11; CHUNK_SIZE];
+    let changed = [22; CHUNK_SIZE];
+    let cluster = Cluster::new();
+    let mut client = cluster.client();
+    let mut samples = [[Duration::ZERO; PAIRS]; 2];
+    let mut totals = [[0u64; 4]; 2];
+    let write = |client: &mut NativeObjectClient, stage: &mut _, part: &[u8], index: usize| {
+        let chunk = client.allocate(stage, "native-group", CHUNK_SIZE as u64).unwrap();
+        client.write_sealed_chunk(stage, &chunk, part, [index as u8 + 1; 16]).unwrap();
+    };
+    for pair in 0..PAIRS {
+        let originals = [0, 1].map(|mode| {
+            let key = format!("replacement-{pair:03}-{mode}");
+            let mut stage = client.begin("bucket", &key, "writer", [1; 32],
+                (CHUNKS * CHUNK_SIZE) as u64, None, 120_000).unwrap();
+            for index in 0..CHUNKS {
+                write(&mut client, &mut stage, &base, index);
+            }
+            client.publish(&stage, false).unwrap().manifest
+        });
+        for mode in [pair % 2, 1 - pair % 2] {
+            let original = &originals[mode];
+            let range = (PATCH * CHUNK_SIZE) as u64..((PATCH + 1) * CHUNK_SIZE) as u64;
+            let before = cluster_write_bytes(&cluster);
+            allocation_measurement::start();
+            let begin = Instant::now();
+            let published = if mode == 0 {
+                let mut stage = client.begin(&original.bucket, &original.key, "writer", [2; 32],
+                    original.length, Some(original), 120_000).unwrap();
+                for index in 0..CHUNKS {
+                    let part = if index == PATCH { &changed } else { &base };
+                    write(&mut client, &mut stage, part, index);
+                }
+                client.publish(&stage, false).unwrap()
+            } else {
+                let mut stage = client.begin_partial_replacement(original, range.clone(), "writer",
+                    [2; 32], 120_000).unwrap();
+                write(&mut client, &mut stage, &changed, PATCH);
+                client.publish_partial_replacement(&stage, original).unwrap()
+            };
+            samples[mode][pair] = begin.elapsed();
+            let (calls, allocated) = allocation_measurement::finish();
+            let after = cluster_write_bytes(&cluster);
+            totals[mode][0] += calls;
+            totals[mode][1] += allocated;
+            totals[mode][2] += after.0 - before.0;
+            totals[mode][3] += after.1 - before.1;
+            assert_eq!(published.manifest.length, original.length);
+            assert_eq!(published.manifest.extents.len(), CHUNKS);
+            for (index, (old, new)) in original.extents.iter().zip(&published.manifest.extents).enumerate() {
+                assert_eq!(old == new, mode == 1 && index != PATCH);
+            }
+            let pin = client.pin(&original.bucket, &original.key, 120_000).unwrap();
+            assert_eq!(client.read_range(&pin, range.start, CHUNK_SIZE).unwrap(), changed);
+            client.close_pin(&pin).unwrap();
+        }
+    }
+    for (mode, label) in ["full", "partial"].into_iter().enumerate() {
+        samples[mode].sort_unstable();
+        let [calls, allocated, data, metadata] = totals[mode];
+        eprintln!("NATIVE_REPLACEMENT mode={label} pairs={PAIRS} changed_B={} p95_ns={} allocations={calls} allocated_B={allocated} data_B={data} metadata_B={metadata}",
+            PAIRS * CHUNK_SIZE, samples[mode][(PAIRS * 95).div_ceil(100) - 1].as_nanos());
+    }
+}
+
+#[test]
 #[ignore = "requires native shared-name capability in the process fixture"]
 fn native_names_share_writes_and_pins_through_metadata_restart() {
     assert!(std::env::var_os("MATRIXOBJECT_TEST_NATIVE_NAMES").is_some());
