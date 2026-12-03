@@ -544,6 +544,12 @@ impl NativeObjectState {
             (pin.expires_at_ms <= now).then_some((id, pin.expires_at_ms))
         })
     }
+
+    pub(crate) fn empty_retired_stages(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.retired_stages.iter().filter_map(|(&id, retired)| {
+            retired.stage.chunks.is_empty().then_some((id, retired.position))
+        })
+    }
     /// Snapshot-wide validation, performed off the append path. The command layer uses
     /// the global committed allocation position to admit fresh chunks without this scan.
     pub fn validate_snapshot(
@@ -911,6 +917,22 @@ impl NativeObjectState {
         self.revision = revision;
         self.body_bytes = size;
         Ok(())
+    }
+
+    pub(crate) fn forget_empty_retired_stage(
+        &mut self,
+        id: u64,
+        expected_retirement: u64,
+        position: u64,
+    ) -> Result<(), ObjectError> {
+        if !self
+            .retired_stages
+            .get(&id)
+            .is_some_and(|retired| retired.stage.chunks.is_empty())
+        {
+            return Err(refused("native retirement requires storage confirmation"));
+        }
+        self.forget_retired_stage(id, expected_retirement, position)
     }
     pub fn publish(
         &mut self,

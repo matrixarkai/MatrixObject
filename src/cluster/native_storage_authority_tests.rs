@@ -66,6 +66,19 @@ fn ready_and_retired_namespaces_cannot_be_recreated_or_reassigned() {
     drop(a);
     let mut a = NativeStorageAuthority::open(&d.0).unwrap();
     assert!(a.begin(owner(), false).is_err());
+
+    // A reservation can reach durable storage before its first file is created.
+    let pending = Directory::new();
+    let mut a = NativeStorageAuthority::open(&pending.0).unwrap();
+    a.begin(owner(), false).unwrap();
+    drop(a);
+    let mut a = NativeStorageAuthority::open(&pending.0).unwrap();
+    a.retire(3, 11).unwrap();
+    drop(a);
+    let mut a = NativeStorageAuthority::open(&pending.0).unwrap();
+    a.retire(3, 11).unwrap();
+    assert!(a.begin(owner(), false).is_err());
+    assert!(a.authorize(3, 11, 1, [7; 16]).is_err());
 }
 #[test]
 fn unowned_existing_files_cannot_be_adopted_as_native_members() {

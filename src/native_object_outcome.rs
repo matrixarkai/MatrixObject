@@ -64,6 +64,13 @@ pub struct NativeStageExpiry {
     pub expected_expiry: u64,
 }
 #[derive(Clone, PartialEq, Eq, Message)]
+pub struct NativeEmptyStageRetirement {
+    #[prost(uint64, tag = "1")]
+    pub stage_id: u64,
+    #[prost(uint64, tag = "2")]
+    pub expected_retirement: u64,
+}
+#[derive(Clone, PartialEq, Eq, Message)]
 pub struct NativePinRenewal {
     #[prost(uint64, tag = "1")]
     pub pin_id: u64,
@@ -114,7 +121,7 @@ pub struct NativeObjectChange {
     pub now_ms: u64,
     #[prost(
         oneof = "native_operation::Operation",
-        tags = "3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13"
+        tags = "3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15"
     )]
     pub operation: Option<native_operation::Operation>,
 }
@@ -143,6 +150,8 @@ pub mod native_operation {
         RenewWriter(super::NativeWriterRenewal),
         #[prost(message, tag = "13")]
         ReleaseWriter(super::NativeWriterRelease),
+        #[prost(message, tag = "15")]
+        ForgetEmptyStage(super::NativeEmptyStageRetirement),
     }
 }
 use native_operation::Operation;
@@ -331,6 +340,15 @@ impl NativeObjectChange {
                 )?;
                 if command.expected_expiry == 0 || self.now_ms < command.expected_expiry {
                     return Err(invalid("native stage has not expired"));
+                }
+            }
+            Operation::ForgetEmptyStage(command) => {
+                if self.version != 2
+                    || command.stage_id == 0
+                    || command.expected_retirement <= command.stage_id
+                    || command.expected_retirement > before
+                {
+                    return Err(invalid("invalid native retirement identity or position"));
                 }
             }
             Operation::OpenPin(pin) => {
@@ -588,6 +606,11 @@ impl NativeObjectChange {
                 command.expected_revision,
                 command.expected_expiry,
                 self.now_ms,
+                after,
+            )?,
+            Operation::ForgetEmptyStage(command) => draft.state.forget_empty_retired_stage(
+                command.stage_id,
+                command.expected_retirement,
                 after,
             )?,
             Operation::OpenPin(pin) => {
