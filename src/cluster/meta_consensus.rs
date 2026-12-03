@@ -1666,18 +1666,17 @@ fn prepare_batch(
             Ok((outcome, reply)) => (outcome, reply.map(Ok)),
             Err(error) => (Vec::new(), Some(Err(error))),
         };
-        let payload = Entry {
+        let entry = Entry {
             chunk_outcome: Vec::new(),
             version: 1,
             catalog_outcome: Vec::new(),
-            outcome: outcome.clone(),
-        }
-        .encode_to_vec();
-        if !prepared.is_empty() && bytes.saturating_add(payload.len()) > PACKET_LIMIT / 2 {
+            outcome,
+        };
+        let length = entry.encoded_len();
+        if !prepared.is_empty() && bytes.saturating_add(length) > PACKET_LIMIT / 2 {
             queued.push_front(request);
             break;
         }
-        let length = payload.len();
         if length > PACKET_LIMIT / 2 {
             let _ = request
                 .reply
@@ -1687,8 +1686,8 @@ fn prepare_batch(
         request.progress.mark(RequestPhase::ProposalCompletion);
         // Prepare the next outcome against this prefix, but restore the live
         // service before admission, Ready processing, or any client reply.
-        if !outcome.is_empty() {
-            if let Err(error) = apply_prepared(draft.service, &outcome, payloads.len()) {
+        if !entry.outcome.is_empty() {
+            if let Err(error) = apply_prepared(draft.service, &entry.outcome, payloads.len()) {
                 // A prepared outcome that does not apply to the draft is THIS request's failure, never the
                 // worker's: it is refused alone, with an error that says nothing was published (so a client
                 // may retry), and the batch stops here. The failed apply may have left a partial change in the
@@ -1702,7 +1701,7 @@ fn prepare_batch(
                 break;
             }
         }
-        payloads.push(payload);
+        payloads.push(entry.encode_to_vec());
         prepared.push((request, reply));
         bytes += length;
     }
