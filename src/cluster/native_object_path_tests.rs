@@ -81,15 +81,17 @@ fn native_object_process_node() {
     std::fs::create_dir_all(&root).unwrap();
     let address = std::env::var("MATRIXOBJECT_NATIVE_PROCESS_ADDRESS").unwrap();
     if role == "data" {
-        let server = ReplicaNodeServer::bind_with_journal(
-            &address,
-            ReplicaNodeOptions {
-                publication_writes: true,
-                max_payload_bytes: 64 * 1024,
-                ..Default::default()
-            },
-            &root.join("journal"),
-        )
+        let options = ReplicaNodeOptions {
+            publication_writes: true,
+            max_payload_bytes: 64 * 1024,
+            ..Default::default()
+        };
+        let journal = root.join("journal");
+        let server = if std::env::var_os("MATRIXOBJECT_NATIVE_SEGMENTED_JOURNAL").is_some() {
+            ReplicaNodeServer::bind_with_segmented_journal(&address, options, &journal)
+        } else {
+            ReplicaNodeServer::bind_with_journal(&address, options, &journal)
+        }
         .unwrap();
         println!("NATIVE_READY {}", server.local_addr().unwrap());
         std::io::stdout().flush().unwrap();
