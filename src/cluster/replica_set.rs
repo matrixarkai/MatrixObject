@@ -43,6 +43,29 @@ const LARGE_MUTATION_QUORUM_DRAIN: std::time::Duration =
     std::time::Duration::from_millis(25);
 const LARGE_MUTATION_FRAME_BYTES: usize = 1024 * 1024;
 const READ_QUORUM_HEDGE_DRAIN: std::time::Duration = std::time::Duration::from_millis(25);
+const INLINE_READ_MEMBERS: usize = 8;
+
+enum ReadWaveMasks {
+    Inline([bool; 2 * INLINE_READ_MEMBERS]),
+    Heap(Vec<bool>),
+}
+
+impl ReadWaveMasks {
+    fn selections(&self, count: usize) -> (&[bool], &[bool]) {
+        let masks: &[bool] = match self {
+            Self::Inline(masks) => masks,
+            Self::Heap(masks) => masks,
+        };
+        masks[..2 * count].split_at(count)
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [bool] {
+        match self {
+            Self::Inline(masks) => masks,
+            Self::Heap(masks) => masks,
+        }
+    }
+}
 const MAX_PARALLEL_RECONNECTS: usize = 8;
 const ROUTED_RECONNECT_MIN_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
 const ROUTED_RECONNECT_MAX_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
@@ -1082,20 +1105,27 @@ impl RemoteReplicaSet {
         self.read_quorum
     }
 
-    fn next_read_waves(&mut self, quorum: usize) -> (Vec<bool>, Vec<bool>) {
+    fn next_read_waves(&mut self, quorum: usize) -> ReadWaveMasks {
         let member_count = self.replicas.len();
-        let mut primary = vec![false; member_count];
+        let mut masks = if member_count <= INLINE_READ_MEMBERS {
+            ReadWaveMasks::Inline([false; 2 * INLINE_READ_MEMBERS])
+        } else {
+            ReadWaveMasks::Heap(vec![false; 2 * member_count])
+        };
         if member_count == 0 {
-            return (primary.clone(), primary);
+            return masks;
         }
+        let (primary, fallback) = masks.as_mut_slice()[..2 * member_count].split_at_mut(member_count);
         let primary_count = quorum.min(member_count);
         let start = self.read_cursor % member_count;
         for step in 0..primary_count {
             primary[(start + step) % member_count] = true;
         }
         self.read_cursor = (start + primary_count) % member_count;
-        let fallback = primary.iter().map(|selected| !selected).collect();
-        (primary, fallback)
+        for (fallback, primary) in fallback.iter_mut().zip(primary) {
+            *fallback = !*primary;
+        }
+        masks
     }
 
     fn read_wave_deadline(&self) -> Result<std::time::Instant, ObjectError> {
@@ -1575,7 +1605,7 @@ impl RemoteReplicaSet {
         let mut not_found = 0usize;
         let mut unreachable = 0usize;
         let mut first_error: Option<(usize, ObjectError)> = None;
-        let mut inline_responses = [false; 8];
+        let mut inline_responses = [false; INLINE_READ_MEMBERS];
         let mut overflow_responses;
         let responded = if replica_count <= inline_responses.len() {
             &mut inline_responses[..replica_count]
@@ -1588,9 +1618,10 @@ impl RemoteReplicaSet {
             offset,
             length,
         };
-        let (primary, fallback) = self.next_read_waves(read_quorum);
+        let masks = self.next_read_waves(read_quorum);
+        let (primary, fallback) = masks.selections(replica_count);
         let fallback_available = fallback.iter().any(|member| *member);
-        for (wave, selected) in [&primary, &fallback].into_iter().enumerate() {
+        for (wave, selected) in [primary, fallback].into_iter().enumerate() {
             if !selected.iter().any(|member| *member) {
                 continue;
             }
@@ -1785,9 +1816,10 @@ impl RemoteReplicaSet {
             let mut unreachable = 0usize;
             let mut first_error: Option<(usize, ObjectError)> = None;
             let operation_deadline = self.read_wave_deadline()?;
-            let (primary, fallback) = self.next_read_waves(read_quorum);
+            let masks = self.next_read_waves(read_quorum);
+            let (primary, fallback) = masks.selections(self.replicas.len());
             let fallback_available = fallback.iter().any(|member| *member);
-            for (wave, selected) in [&primary, &fallback].into_iter().enumerate() {
+            for (wave, selected) in [primary, fallback].into_iter().enumerate() {
                 if !selected.iter().any(|member| *member) {
                     continue;
                 }
@@ -1958,9 +1990,10 @@ impl RemoteReplicaSet {
         let request = ReplicaRequest::HeadChunk {
             page_id: page_id.clone(),
         };
-        let (primary, fallback) = self.next_read_waves(read_quorum);
+        let masks = self.next_read_waves(read_quorum);
+        let (primary, fallback) = masks.selections(replica_count);
         let fallback_available = fallback.iter().any(|member| *member);
-        for (wave, selected) in [&primary, &fallback].into_iter().enumerate() {
+        for (wave, selected) in [primary, fallback].into_iter().enumerate() {
             if !selected.iter().any(|member| *member) {
                 continue;
             }
