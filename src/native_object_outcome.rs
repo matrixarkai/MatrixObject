@@ -121,6 +121,47 @@ pub struct NativeWriterRelease {
     #[prost(string, tag = "5")]
     pub holder: String,
 }
+/// 1 registers a canonical object, 2 links another name, and 3 unlinks a name.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct NativeNameMutation {
+    #[prost(uint32, tag = "1")]
+    pub action: u32,
+    #[prost(string, tag = "2")]
+    pub bucket: String,
+    #[prost(string, tag = "3")]
+    pub key: String,
+    #[prost(string, tag = "4")]
+    pub target_key: String,
+    #[prost(uint64, tag = "5")]
+    pub expected_identity: u64,
+    #[prost(uint64, tag = "6")]
+    pub expected_binding: u64,
+}
+
+impl NativeNameMutation {
+    fn expected(&self) -> crate::native_object_names::NameBinding {
+        crate::native_object_names::NameBinding {
+            object_identity: self.expected_identity,
+            position: self.expected_binding,
+        }
+    }
+
+    pub(crate) fn validate(&self, before: u64) -> Result<(), ObjectError> {
+        crate::validate_bucket(&self.bucket)?;
+        crate::validate_key(&self.key)?;
+        let exact = self.expected_identity != 0
+            && self.expected_identity <= self.expected_binding
+            && self.expected_binding <= before;
+        match self.action {
+            1 if self.target_key.is_empty() && self.expected_identity == 0
+                && self.expected_binding == 0 => Ok(()),
+            2 if exact && self.key != self.target_key => crate::validate_key(&self.target_key),
+            3 if exact && self.target_key.is_empty() => Ok(()),
+            _ => Err(invalid("invalid native name mutation")),
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Message)]
 pub struct NativeObjectChange {
     #[prost(uint32, tag = "1")]
@@ -130,7 +171,7 @@ pub struct NativeObjectChange {
     pub now_ms: u64,
     #[prost(
         oneof = "native_operation::Operation",
-        tags = "3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17"
+        tags = "3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18"
     )]
     pub operation: Option<native_operation::Operation>,
 }
@@ -165,6 +206,8 @@ pub mod native_operation {
         CompleteStageRetirement(super::NativeStageRetirementCompletion),
         #[prost(message, tag = "17")]
         VerifyStageRetirement(super::NativeEmptyStageRetirement),
+        #[prost(message, tag = "18")]
+        Name(super::NativeNameMutation),
     }
 }
 use native_operation::Operation;
@@ -206,6 +249,7 @@ pub(crate) fn reject_legacy_write(
         return Ok(());
     }
     if service.native_objects.is_staged(id)
+        || service.native_objects.resolve_registered_name(id).is_some()
         || service
             .chunk_catalog
             .get(id)
@@ -259,6 +303,12 @@ impl NativeObjectChange {
             .as_ref()
             .ok_or_else(|| invalid("native outcome lacks an operation"))?
         {
+            Operation::Name(command) => {
+                if self.version != 2 {
+                    return Err(invalid("native names require command version 2"));
+                }
+                command.validate(before)?;
+            }
             Operation::Begin(command) => {
                 let start = command
                     .start
@@ -519,6 +569,29 @@ impl NativeObjectChange {
         };
         let catalog = &service.chunk_catalog;
         match self.operation.as_ref().unwrap() {
+            Operation::Name(command) => {
+                if !service.cluster_features.has(crate::cluster_features::FEATURE_NATIVE_OBJECT_NAMES) {
+                    return Err(refused("native shared object names are disabled"));
+                }
+                let id = names(&command.bucket, &command.key)?;
+                match command.action {
+                    1 => { draft.state.register_object_name(id, catalog, after)?; }
+                    2 => {
+                        let target = names(&command.bucket, &command.target_key)?;
+                        if catalog.get(&target).is_some()
+                            || draft.state.is_staged(&target)
+                            || service.object_manifests.get(&target).is_some()
+                            || service.object_manifests.names_key(&target)
+                            || service.placements.contains_key(&target)
+                        {
+                            return Err(refused("native destination name is already owned"));
+                        }
+                        draft.state.link_object_name(&id, command.expected(), target, after)?;
+                    }
+                    3 => draft.state.unlink_object_name(&id, command.expected(), after)?,
+                    _ => unreachable!("name mutation already validated"),
+                }
+            }
             Operation::Begin(command) => {
                 let start = command.start.as_ref().unwrap();
                 let id = start.header()?.object_id();
