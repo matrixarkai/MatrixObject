@@ -315,6 +315,30 @@ impl LogChunkStore {
                 return Err(io_error(error));
             }
         }
+        self.verify_native_retirement(incarnation, owner)
+    }
+
+    /// Confirm a persistent ownership fence and durable absence of its physical file.
+    #[cfg(feature = "metadata-consensus")]
+    pub(super) fn verify_native_retirement(
+        &mut self,
+        incarnation: [u8; 16],
+        owner: &super::native_storage_authority::StorageOwner,
+    ) -> Result<(), ObjectError> {
+        if !self.native_authority_present {
+            return Err(ObjectError::PreconditionFailed(
+                "native storage authority is not initialized".into(),
+            ));
+        }
+        self.native_authority()?
+            .verify_retired(incarnation, owner)
+            .map_err(|error| ObjectError::PreconditionFailed(error.to_string()))?;
+        let io_error = |error: std::io::Error| ObjectError::Corruption(error.to_string());
+        if self.path(owner.volume, owner.chunk).try_exists().map_err(io_error)? {
+            return Err(ObjectError::PreconditionFailed(
+                "retired native storage file still exists".into(),
+            ));
+        }
         super::native_storage_authority::sync_directory(&self.dir).map_err(io_error)
     }
 
