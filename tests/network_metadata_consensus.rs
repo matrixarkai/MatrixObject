@@ -885,6 +885,60 @@ fn a_chunk_object_round_trips_through_a_star_quorum_and_a_wrong_digest_fails_its
     assert!(matches!(client.overwrite_chunk_object_range(&updated, updated.length - 1, patch, &options),
         Err(ChunkWriteFailure::BeforePublication(ObjectError::InvalidArgument(_)))));
 
+    if std::env::var_os("MATRIXOBJECT_MEASURE_PAGED_OVERWRITE").is_some() {
+        const PAIRS: usize = 24;
+        const CHANGED: usize = 1024;
+        let page = options.page_bytes;
+        let overwrite_at = 4 * page + 17;
+        let original = bytes(8 * page, 3);
+        let patch = [b'x'; CHANGED];
+        let mut expected = original.clone();
+        expected[overwrite_at..overwrite_at + CHANGED].copy_from_slice(&patch);
+        let writes = || {
+            let total = |nodes: &[&NodeProcess]| -> u64 {
+                nodes.iter().map(|node| {
+                    let io = std::fs::read_to_string(format!("/proc/{}/io", node.pid)).unwrap();
+                    io.lines().find_map(|line| line.strip_prefix("write_bytes:"))
+                        .unwrap().trim().parse::<u64>().unwrap()
+                }).sum()
+            };
+            (total(&chunks.iter().collect::<Vec<_>>()), total(&metadata.nodes.iter().flatten().collect::<Vec<_>>()))
+        };
+        let mut elapsed = [[Duration::ZERO; PAIRS]; 2];
+        let mut written = [(0, 0); 2];
+        for pair in 0..PAIRS {
+            let originals = [0, 1].map(|mode| {
+                let key = format!("pair-{pair:02}-{mode}");
+                client.write_chunk_object("paged-benchmark", &key, None, &original, &options, page as u64).unwrap()
+            });
+            for mode in [pair % 2, 1 - pair % 2] {
+                let base = &originals[mode];
+                let before = writes();
+                let start = Instant::now();
+                let after = if mode == 0 {
+                    client.write_chunk_object(&base.bucket, &base.key, Some(base), &expected, &options, page as u64).unwrap()
+                } else {
+                    client.overwrite_chunk_object_range(base, overwrite_at as u64, &patch, &options).unwrap()
+                };
+                elapsed[mode][pair] = start.elapsed();
+                let counters = writes();
+                written[mode].0 += counters.0 - before.0;
+                written[mode].1 += counters.1 - before.1;
+                assert_eq!(client.read_chunk_object_range(&after, 0, after.length, &options).unwrap(), expected);
+                assert_eq!(after.extents.len(), 8);
+                for (index, (old, new)) in base.extents.iter().zip(&after.extents).enumerate() {
+                    assert_eq!(old == new, mode == 1 && index != 4);
+                }
+            }
+        }
+        for (mode, label) in ["full", "range"].into_iter().enumerate() {
+            elapsed[mode].sort_unstable();
+            let (data, meta) = written[mode];
+            eprintln!("PAGED_REPLACEMENT mode={label} pairs={PAIRS} logical_B={} p95_ns={} data_B={data} metadata_B={meta}",
+                PAIRS * CHANGED, elapsed[mode][(PAIRS * 95).div_ceil(100) - 1].as_nanos());
+        }
+    }
+
     // an overwrite is one generation later, and one decided from a stale manifest is refused
     let first = client.read_chunk_manifest("chunk", "few").unwrap();
     let second_data = bytes(5000, 7);
