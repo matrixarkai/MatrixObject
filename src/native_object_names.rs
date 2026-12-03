@@ -59,7 +59,7 @@ impl NativeObjectNames {
     }
 
     pub(crate) fn anchors(&self) -> impl Iterator<Item = &ObjectId> {
-        self.anchors.values()
+        self.name_counts.keys().filter_map(|identity| self.anchors.get(identity))
     }
 
     pub(crate) fn is_empty(&self) -> bool {

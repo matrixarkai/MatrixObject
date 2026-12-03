@@ -1074,8 +1074,33 @@ impl NativeObjectState {
         name: &ObjectId,
         expected: NameBinding,
         position: u64,
-    ) -> Result<(), ObjectError> {
-        self.update_names(position, |names| names.unlink(name, expected).map(|_| ()))
+        catalog: &ChunkCatalog,
+    ) -> Result<Option<ObjectId>, ObjectError> {
+        let revision = self.next_revision(position)?;
+        let mut names = self.names.clone();
+        let (_, canonical) = names.resolve(name)
+            .ok_or_else(|| refused("native name is missing"))?;
+        let canonical = canonical.clone();
+        let final_name = names.unlink(name, expected)?;
+        let (additions, added) = if final_name {
+            if self.is_staged(&canonical) {
+                return Err(refused("native object has an active stage"));
+            }
+            let manifest = catalog.get(&canonical)
+                .ok_or_else(|| corrupt("native object anchor has no manifest"))?;
+            if manifest.extents.iter().any(|extent| extent.flags & CHUNK_FLAG_SEALED == 0) {
+                return Err(refused("final native unlink requires sealed extents"));
+            }
+            self.prepare_published_retirements(manifest, 0..manifest.extents.len(), position)?
+        } else {
+            (Vec::new(), 0)
+        };
+        self.body_bytes = self.budget(self.names.encoded_bound(), names.encoded_bound() + added)?;
+        self.install_published_retirements(additions);
+        self.names = names;
+        self.revision = revision;
+        self.last_position = position;
+        Ok(final_name.then_some(canonical))
     }
 
     fn update_names<T>(
@@ -1370,13 +1395,34 @@ impl NativeObjectState {
         let before = Self::expected(&stage.start, &object, catalog)?;
         let cost = stage.cost();
         let revision = self.next_revision(position)?;
-        let mut additions = Vec::new();
+        let (additions, added) = match &stage.replacement {
+            Some(range) => self.prepare_published_retirements(
+                stage.base.as_ref().unwrap(), range.clone(), position,
+            )?,
+            None => (Vec::new(), 0),
+        };
+        let size = self.budget(cost, added)?;
+        let publication = catalog.prepare_publication(&object, before.as_deref(), after, admission)?;
+        self.install_published_retirements(additions);
+        self.stages.remove(&id);
+        self.owners.remove(&object);
+        self.last_position = position;
+        self.revision = revision;
+        self.body_bytes = size;
+        Ok(publication)
+    }
+
+    fn prepare_published_retirements(
+        &self,
+        base: &ChunkManifest,
+        range: std::ops::Range<usize>,
+        position: u64,
+    ) -> Result<(Vec<(u64, Arc<NativePublishedRetirement>)>, usize), ObjectError> {
+        let bindings = &base.initialized_log.as_ref()
+            .ok_or_else(|| corrupt("published retirement requires an initialized manifest"))?.chunks;
+        let mut additions = Vec::with_capacity(range.len());
         let mut added = 0;
-        if let Some(range) = &stage.replacement {
-            let base = stage.base.as_ref().unwrap();
-            let bindings = &base.initialized_log.as_ref().unwrap().chunks;
-            additions.reserve_exact(range.len());
-            for index in range.clone() {
+        for index in range {
                 let extent = &base.extents[index];
                 let allocation = extent.volume_id.checked_mul(1 << 32)
                     .and_then(|volume| volume.checked_add(extent.chunk_id))
@@ -1394,24 +1440,19 @@ impl NativeObjectState {
                         initialization: Some(bindings[index].clone()),
                     }),
                 };
-                added += bytes_cost(&record);
-                additions.push((allocation, Arc::new(record)));
-            }
+            added += bytes_cost(&record);
+            additions.push((allocation, Arc::new(record)));
         }
-        let size = self.budget(cost, added)?;
-        let publication = catalog.prepare_publication(&object, before.as_deref(), after, admission)?;
+        Ok((additions, added))
+    }
+
+    fn install_published_retirements(&mut self, additions: Vec<(u64, Arc<NativePublishedRetirement>)>) {
         for (allocation, record) in additions {
             if !self.retained_names_retirement(&record) {
                 self.ready_published_retirements.insert(allocation);
             }
             self.published_retirements.insert(allocation, record);
         }
-        self.stages.remove(&id);
-        self.owners.remove(&object);
-        self.last_position = position;
-        self.revision = revision;
-        self.body_bytes = size;
-        Ok(publication)
     }
     fn manifest_names_retirement(manifest: &ChunkManifest, extent: &ChunkExtent) -> bool {
         manifest.extents.iter().any(|current| {
