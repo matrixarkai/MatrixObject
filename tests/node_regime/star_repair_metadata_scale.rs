@@ -6,7 +6,7 @@ use matrixobjectstore_rs::cluster::{
 };
 use matrixobjectstore_rs::{ChunkId, PageId};
 
-fn exercise(pages: u64) {
+fn exercise(pages: u64, measure_interference: bool) {
     let reservations: Vec<_> = (0..5)
         .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
         .collect();
@@ -100,17 +100,52 @@ fn exercise(pages: u64) {
     };
     let mut catalog = metadata.client(metadata.leader());
     wait_health(&mut catalog, true);
+    let mut foreground = measure_interference
+        .then(|| RemoteReplicaSet::connect(&endpoints, 3, 3, &options).unwrap());
+    let mut read_samples = [Vec::new(), Vec::new()];
     let mut after = None;
     let mut repaired = 0;
     let mut batches = 0;
     loop {
         // The next page still has two stale replicas. Serve the current
         // range from the quorum while those replicas are in maintenance.
-        assert_eq!(
-            set.read_chunk(&page(repaired), 64, 32).unwrap().data,
-            payload(repaired, 2)[64..96]
-        );
-        let batch = set.repair_inventory_batch(after.as_ref(), 7).unwrap();
+        let target = page(repaired);
+        let expected = payload(repaired, 2);
+        let verify_read = |reader: &mut RemoteReplicaSet| {
+            assert_eq!(
+                reader.read_chunk(&target, 64, 32).unwrap().data,
+                expected[64..96]
+            );
+        };
+        let batch = if let Some(reader) = foreground.as_mut() {
+            let idle_started = Instant::now();
+            verify_read(reader);
+            let idle_elapsed = idle_started.elapsed();
+            let gate = std::sync::Barrier::new(2);
+            let (batch, repair_start, repair_end, read_start, read_end) =
+                std::thread::scope(|scope| {
+                    let read = scope.spawn(|| {
+                        gate.wait();
+                        let start = Instant::now();
+                        verify_read(reader);
+                        (start, Instant::now())
+                    });
+                    gate.wait();
+                    let repair_start = Instant::now();
+                    let batch = set.repair_inventory_batch(after.as_ref(), 7).unwrap();
+                    let repair_end = Instant::now();
+                    let (read_start, read_end) = read.join().unwrap();
+                    (batch, repair_start, repair_end, read_start, read_end)
+                });
+            if read_start < repair_end && repair_start < read_end {
+                read_samples[0].push(idle_elapsed);
+                read_samples[1].push(read_end - read_start);
+            }
+            batch
+        } else {
+            verify_read(&mut set);
+            set.repair_inventory_batch(after.as_ref(), 7).unwrap()
+        };
         assert!(!batch.blocked);
         assert!(!batch.pages.is_empty());
         assert!(batch.pages.len() <= 7);
@@ -156,6 +191,21 @@ fn exercise(pages: u64) {
         }
     }
     assert_eq!(repaired, pages);
+    if measure_interference {
+        for (condition, samples) in ["idle", "during_repair"].into_iter().zip(&mut read_samples) {
+            assert!(!samples.is_empty(), "no reads overlapped repair");
+            samples.sort_unstable();
+            let count = samples.len();
+            let percentile = |p: usize| samples[(count * p).div_ceil(100) - 1].as_nanos();
+            println!(
+                "STAR_REPAIR_READ pages={pages} condition={condition} samples={count} p50_ns={} p95_ns={} max_ns={}",
+                percentile(50),
+                percentile(95),
+                samples[count - 1].as_nanos(),
+            );
+        }
+    }
+    drop(foreground);
     drop(set);
     drop(catalog);
     for node in &mut nodes {
@@ -221,11 +271,11 @@ fn exercise(pages: u64) {
 
 #[test]
 fn five_star_replicas_repair_batches_with_metadata_failover_and_restart() {
-    exercise(32);
+    exercise(32, false);
 }
 
 #[test]
 #[ignore = "explicit local distributed scale run"]
 fn five_star_replicas_repair_256_pages_with_metadata_failover_and_restart() {
-    exercise(256);
+    exercise(256, true);
 }
