@@ -32,15 +32,17 @@ use std::time::{Duration, Instant};
 
 use crate::cluster::message::{check_stamp, decode_failure};
 use crate::cluster::meta_message::{
-    encode_meta_request, CommittedPlacement, MetaReply, MetaRequest, PlacementAssignment,
+    encode_meta_request, encode_native_request_frame, CommittedPlacement, MetaReply, MetaRequest, PlacementAssignment,
     PlacementNodeSummary,
 };
 use crate::cluster::meta_wire::MetaRequestCode;
 use crate::cluster::wire::{StatusCode, HEADER_BYTES, MAX_PAYLOAD_BYTES};
 use crate::ObjectError;
+use prost::Message;
 
 /// How long a read may be asked to wait before the client gives up on it.
 pub const SHORT_READ: Duration = Duration::from_secs(30);
+const MAX_RETAINED_NATIVE_REQUEST_PAYLOAD: usize = 4 * 1024;
 
 /// How a metaserver client is bounded.
 #[derive(Clone, Debug)]
@@ -108,13 +110,14 @@ pub struct RemoteMetaClient {
     endpoint: String,
     reader: BufReader<super::api_tls::ApiSocket>,
     writer: super::api_tls::ApiSocket,
+    native_request_frame: Vec<u8>,
     max_payload_bytes: usize,
     live: bool,
     reconnect_options: MetaClientOptions,
     group_identity: Option<super::MetaGroupIdentity>,
     read_timeout: Duration,
     write_timeout: Duration,
-    catalog: Option<(Vec<String>, MetaClientOptions)>,
+    catalog: Option<std::sync::Arc<MetaCatalog>>,
     wide_route_reads: Option<bool>,
     wide_route_limit: usize,
     read_protection_fence: u64,
@@ -130,6 +133,12 @@ pub struct RemoteMetaClient {
     pub(super) object_connections: Vec<super::object_client::CachedGroupConnection>,
     #[cfg(feature = "replica-server")]
     pub(super) object_page_lease: Option<super::object_client::ObjectPageLease>,
+}
+
+#[derive(Debug)]
+struct MetaCatalog {
+    endpoints: Vec<String>,
+    options: MetaClientOptions,
 }
 
 impl RemoteMetaClient {
@@ -174,6 +183,7 @@ impl RemoteMetaClient {
             endpoint: endpoint.to_string(),
             reader: BufReader::new(stream),
             writer,
+            native_request_frame: Vec::new(),
             max_payload_bytes: options.max_payload_bytes,
             live: true,
             reconnect_options: options.clone(),
@@ -211,7 +221,10 @@ impl RemoteMetaClient {
         for endpoint in endpoints {
             match Self::connect(endpoint, options) {
                 Ok(mut client) => {
-                    client.catalog = Some((endpoints.to_vec(), options.clone()));
+                    client.catalog = Some(std::sync::Arc::new(MetaCatalog {
+                        endpoints: endpoints.to_vec(),
+                        options: options.clone(),
+                    }));
                     return Ok(client);
                 }
                 Err(error) => last = Some(error),
@@ -233,19 +246,19 @@ impl RemoteMetaClient {
             ));
         }
         let mut client = Self::connect_catalog(endpoints, options)?;
-        let catalog = client.catalog.as_ref().unwrap().0.clone();
+        let catalog = client.catalog.as_ref().unwrap().clone();
         let identity = loop {
             match client.metadata_group_identity() {
                 Ok(identity) => break identity,
                 Err(error) if !client.live => {
                     // No application request has been sent on this connection.
                     // Try only the remaining catalog endpoints, never replay a write.
-                    let next = catalog.iter().position(|e| e == client.endpoint()).unwrap() + 1;
-                    if next == catalog.len() {
+                    let next = catalog.endpoints.iter().position(|e| e == client.endpoint()).unwrap() + 1;
+                    if next == catalog.endpoints.len() {
                         return Err(error);
                     }
-                    client = Self::connect_catalog(&catalog[next..], options)?;
-                    client.catalog = Some((catalog.clone(), options.clone()));
+                    client = Self::connect_catalog(&catalog.endpoints[next..], options)?;
+                    client.catalog = Some(catalog.clone());
                 }
                 Err(error) => return Err(error),
             }
@@ -1062,7 +1075,7 @@ impl RemoteMetaClient {
         if self.live && self.peer_has_closed().unwrap_or(true) {
             self.retire();
         }
-        let Some((endpoints, options)) = self.catalog.clone() else {
+        let Some(catalog) = self.catalog.clone() else {
             if !self.live {
                 let mut options = self.reconnect_options.clone();
                 options.deadline = self.deadline;
@@ -1085,6 +1098,7 @@ impl RemoteMetaClient {
             }
             return self.call_one_admission(&request);
         };
+        let MetaCatalog { endpoints, options } = catalog.as_ref();
         let start = endpoints
             .iter()
             .position(|e| e == &self.endpoint)
@@ -1147,7 +1161,7 @@ impl RemoteMetaClient {
             for offset in 0..endpoints.len() {
                 let endpoint = &endpoints[(start + offset) % endpoints.len()];
                 if !self.live || self.endpoint != *endpoint {
-                    match Self::connect(endpoint, &options) {
+                    match Self::connect(endpoint, options) {
                         Ok(mut next) => {
                             if let Some(expected) = &self.group_identity {
                                 match next.exchange(&MetaRequest::GroupIdentity, MetaRequestCode::GroupIdentity) {
@@ -1174,7 +1188,7 @@ impl RemoteMetaClient {
                                     Ok(Err(error)) => return (MetaCallOutcome::Refused(error), unadmitted),
                                 }
                             }
-                            next.catalog = Some((endpoints.clone(), options.clone()));
+                            next.catalog = Some(catalog.clone());
                             self.adopt_connection(next);
                         }
                         Err(error) => {
@@ -1231,6 +1245,7 @@ impl RemoteMetaClient {
         next.read_protection_fence = self.read_protection_fence;
         next.read_grace = self.read_grace.take();
         next.short_read = self.short_read;
+        next.native_request_frame = std::mem::take(&mut self.native_request_frame);
         // Settings and short-lived memory of the caller outlive the connection they ran on.
         next.confirmed_allocation = self.confirmed_allocation.take();
         #[cfg(feature = "replica-server")]
@@ -1290,10 +1305,26 @@ impl RemoteMetaClient {
         request: &MetaRequest,
         code: MetaRequestCode,
     ) -> Result<Result<MetaReply, ObjectError>, ObjectError> {
-        let frame = encode_meta_request(request);
+        let owned_frame;
+        let frame = match request {
+            MetaRequest::NativeObject(native) => {
+                let length = native.encoded_len();
+                if length <= MAX_RETAINED_NATIVE_REQUEST_PAYLOAD {
+                    encode_native_request_frame(native, length, &mut self.native_request_frame);
+                    self.native_request_frame.as_slice()
+                } else {
+                    owned_frame = encode_meta_request(request);
+                    owned_frame.as_slice()
+                }
+            }
+            _ => {
+                owned_frame = encode_meta_request(request);
+                owned_frame.as_slice()
+            }
+        };
         write_before(
             &mut self.writer,
-            &frame,
+            frame,
             Instant::now()
                 .checked_add(self.write_timeout)
                 .map(|deadline| self.deadline.map_or(deadline, |limit| limit.min(deadline)))
