@@ -59,6 +59,7 @@ fn metadata_peer_tuning(
 
 // Keep the metadata and chunk Raft clocks aligned across a distributed cluster.
 const TICK: Duration = Duration::from_millis(300);
+const CHECKPOINT_FOREGROUND_GRACE: Duration = Duration::from_millis(250);
 const NETWORK_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// Fixed voter endpoints. Each process uses its own existing state directory.
@@ -473,6 +474,7 @@ fn run(
     }
     let mut tick = Instant::now();
     let mut lease_sweep = Instant::now();
+    let mut checkpoint_wait_started = Instant::now();
     let mut pending: VecDeque<Pending> = VecDeque::new();
     let mut queued = VecDeque::new();
     let mut pending_read: Option<(u64, Vec<Request>)> = None;
@@ -633,21 +635,34 @@ fn run(
         // No new batch is prepared until all earlier accepted outcomes apply or
         // leadership changes. A client timeout alone does not remove a proposal.
         if pending.is_empty() && pending_read.is_none() && pending_membership.is_none() {
-            progress.mark(WorkerPhase::PublishCheckpoint);
-            checkpoint.maybe_checkpoint_stream(peer, applied_term.get(), |id| {
-                let capture = service.capture_checkpoint_snapshot();
-                let catalog = groups.to_bytes().map_err(storage)?;
-                Ok(move || {
-                    let mut snapshot = capture.into_snapshot();
-                    snapshot.checksum = snapshot.checksum_material_hash();
-                    super::meta_checkpoint::capture(snapshot, catalog, id).map(|stream| {
-                        stream.map(|s| {
-                            let length = s.length;
-                            (s, length)
+            // Observe the inbox before doing optional snapshot I/O. Busy groups
+            // still get a checkpoint turn, and membership changes bypass the delay.
+            if queued.is_empty() {
+                if let Ok(request) = requests.try_recv() {
+                    queued.push_back(request);
+                }
+            }
+            if queued.is_empty()
+                || peer.membership_checkpoint_needed()
+                || checkpoint_wait_started.elapsed() >= CHECKPOINT_FOREGROUND_GRACE
+            {
+                progress.mark(WorkerPhase::PublishCheckpoint);
+                checkpoint.maybe_checkpoint_stream(peer, applied_term.get(), |id| {
+                    let capture = service.capture_checkpoint_snapshot();
+                    let catalog = groups.to_bytes().map_err(storage)?;
+                    Ok(move || {
+                        let mut snapshot = capture.into_snapshot();
+                        snapshot.checksum = snapshot.checksum_material_hash();
+                        super::meta_checkpoint::capture(snapshot, catalog, id).map(|stream| {
+                            stream.map(|s| {
+                                let length = s.length;
+                                (s, length)
+                            })
                         })
                     })
-                })
-            })?;
+                })?;
+                checkpoint_wait_started = Instant::now();
+            }
             progress.mark(WorkerPhase::Requests);
             let mut expiry = Vec::new();
             if peer.is_leader()
