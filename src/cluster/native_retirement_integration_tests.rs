@@ -20,7 +20,7 @@ fn authenticated_retirement_removes_only_the_confirmed_allocation() {
     };
     use crate::cluster::{ApiTlsConfig, ApiTlsOptions, ReplicaHeartbeatOptions};
     use crate::native_object_outcome::{
-        native_operation::Operation, NativeObjectChange, NativeStageExpiry,
+        native_operation::Operation, NativeEmptyStageRetirement, NativeObjectChange, NativeStageExpiry,
     };
 
     let certificates = retirement_tls::TlsFiles::new();
@@ -261,11 +261,19 @@ fn authenticated_retirement_removes_only_the_confirmed_allocation() {
         tls: Some(tls.clone()),
         ..Default::default()
     };
+    let verify = || NativeObjectRequest::mutation(
+        Operation::VerifyStageRetirement(NativeEmptyStageRetirement {
+            stage_id: 2,
+            expected_retirement: checks[0].retirement_position,
+        }),
+        0,
+    );
     assert!(matches!(
         client.verify_native_retirement_members(&discovered, &replica_options),
         Err(ObjectError::PreconditionFailed(message))
             if message.contains("exact native retirement fence is missing")
     ));
+    assert!(client.native_object(verify()).is_err());
 
     let (last_stop, last_worker) = servers.pop().unwrap();
     last_stop.stop();
@@ -278,6 +286,9 @@ fn authenticated_retirement_removes_only_the_confirmed_allocation() {
         .verify_native_retirement_members(&discovered, &replica_options)
         .unwrap();
     assert!(paths.iter().all(|path| !path.exists()));
+    assert!(client.native_object(verify()).unwrap().retirement_entry.is_some());
+    assert!(client.native_object(verify()).unwrap().retirement_entry.is_none());
+    assert!(client.next_native_retirement(NativeRetirementCursor::default()).unwrap().is_none());
 
     for (stop, worker) in servers {
         stop.stop();

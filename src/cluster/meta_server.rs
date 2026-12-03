@@ -46,6 +46,17 @@ struct NodeMeta {
     snapshot_bound: SnapshotBound,
     #[cfg(feature = "metadata-consensus")]
     consensus: Option<Arc<super::meta_consensus::MetaConsensus>>,
+    #[cfg(feature = "metadata-consensus")]
+    retirement_progress: Arc<Mutex<Option<RetirementProgress>>>,
+}
+
+#[cfg(feature = "metadata-consensus")]
+#[derive(Clone, Copy)]
+struct RetirementProgress {
+    stage_id: u64,
+    retirement_position: u64,
+    allocation_id: u64,
+    count: u32,
 }
 
 /// The largest metadata snapshot a node will persist.
@@ -344,6 +355,8 @@ impl MetaNodeServer {
                 snapshot_bound: SnapshotBound::new(),
                 #[cfg(feature = "metadata-consensus")]
                 consensus: None,
+                #[cfg(feature = "metadata-consensus")]
+                retirement_progress: Arc::default(),
             })),
             options,
             counters: Arc::new(MetaCounters::default()),
@@ -807,7 +820,7 @@ fn frame_response(
                         "retirement discovery requires authenticated metadata transport",
                     );
                 }
-                match apply(meta, request, options.max_payload_bytes).and_then(|reply| {
+                match dispatch_with_retirement_verification(meta, request, options).and_then(|reply| {
                     crate::cluster::message::check_reply_size(
                         reply.payload_len(),
                         options.max_payload_bytes,
@@ -823,6 +836,108 @@ fn frame_response(
             }
         },
     }
+}
+
+fn dispatch_with_retirement_verification(
+    meta: &Arc<Mutex<NodeMeta>>,
+    request: MetaRequest,
+    options: &MetaNodeOptions,
+) -> Result<MetaReply, ObjectError> {
+    use crate::native_object_outcome::native_operation::Operation;
+
+    if let MetaRequest::NativeObject(command) = &request {
+        if let Some(Operation::VerifyStageRetirement(target)) = &command.operation {
+            #[cfg(feature = "metadata-consensus")]
+            return verify_retirement_step(meta, options, target);
+            #[cfg(not(feature = "metadata-consensus"))]
+            {
+                let _ = target;
+                return Err(ObjectError::PreconditionFailed("retirement requires metadata consensus".into()));
+            }
+        }
+    }
+    apply(meta, request, options.max_payload_bytes)
+}
+
+#[cfg(feature = "metadata-consensus")]
+fn verify_retirement_step(
+    meta: &Arc<Mutex<NodeMeta>>,
+    options: &MetaNodeOptions,
+    target: &crate::native_object_outcome::NativeEmptyStageRetirement,
+) -> Result<MetaReply, ObjectError> {
+    use super::native_object_commands::{NativeObjectRead, NativeObjectRequest, NativeRetirementCursor};
+    use crate::native_object_outcome::{native_operation::Operation, NativeStageRetirementCompletion};
+
+    let refused = |message: &str| ObjectError::PreconditionFailed(message.into());
+    let tls = options.tls.as_ref().ok_or_else(|| refused("retirement requires authenticated metadata transport"))?;
+    let progress = {
+        let guard = meta.lock().map_err(|_| refused("metadata unavailable"))?;
+        if guard.consensus.is_none() {
+            return Err(refused("retirement requires metadata consensus"));
+        }
+        Arc::clone(&guard.retirement_progress)
+    };
+    let mut progress = progress.try_lock().map_err(|_| refused("retirement verification is busy"))?;
+    let previous = progress.filter(|step| {
+        step.stage_id == target.stage_id && step.retirement_position == target.expected_retirement
+    });
+    let request = NativeObjectRequest::query(NativeObjectRead {
+        kind: 6,
+        retirement_cursor: Some(NativeRetirementCursor {
+            stage_id: target.stage_id,
+            allocation_id: previous.map_or(0, |step| step.allocation_id),
+        }),
+        ..Default::default()
+    });
+    let result = apply(meta, MetaRequest::NativeObject(request), options.max_payload_bytes)?;
+    let MetaReply::NativeObject(mut reply) = result else {
+        return Ok(result);
+    };
+    let entry = reply.retirement_entry.take().filter(|entry| {
+        entry.cursor.is_some_and(|cursor| cursor.stage_id == target.stage_id)
+    });
+    if let Some(entry) = entry {
+        if entry.retirement_position != target.expected_retirement {
+            return Err(refused("stage retirement position changed"));
+        }
+        let replica_options = super::ReplicaClientOptions {
+            tls: Some(tls.clone()),
+            connect_timeout: Duration::from_millis(300),
+            read_timeout: Duration::from_secs(1),
+            ..Default::default()
+        };
+        super::RemoteMetaClient::verify_native_retirement_with_route(
+            &entry,
+            &replica_options,
+            |group| match apply(meta, MetaRequest::ReadChunkRoute { placement_id: group.into() },
+                options.max_payload_bytes)? {
+                MetaReply::ChunkRoute(route) => route.group.ok_or_else(|| refused("retirement inventory is missing")),
+                _ => Err(refused("retirement inventory is unconfirmed")),
+            },
+        )?;
+        *progress = Some(RetirementProgress {
+            stage_id: target.stage_id,
+            retirement_position: target.expected_retirement,
+            allocation_id: entry.cursor.unwrap().allocation_id,
+            count: previous.map_or(1, |step| step.count + 1),
+        });
+        reply.retirement_entry = Some(entry);
+        return Ok(MetaReply::NativeObject(reply));
+    }
+    let step = previous.ok_or_else(|| refused("retired stage has no confirmed allocations"))?;
+    let command = NativeObjectRequest::mutation(
+        Operation::CompleteStageRetirement(NativeStageRetirementCompletion {
+            stage_id: step.stage_id,
+            expected_retirement: step.retirement_position,
+            allocation_count: step.count,
+        }),
+        0,
+    );
+    let result = apply(meta, MetaRequest::NativeObject(command), options.max_payload_bytes)?;
+    if matches!(result, MetaReply::NativeObject(_)) {
+        *progress = None;
+    }
+    Ok(result)
 }
 
 /// Run one request against the metaserver.

@@ -78,7 +78,7 @@ pub struct NativeObjectRequest {
     pub ttl_ms: u64,
     #[prost(
         oneof = "crate::native_object_outcome::native_operation::Operation",
-        tags = "3,4,5,6,7,8,9,10,11,12,13,15,16"
+        tags = "3,4,5,6,7,8,9,10,11,12,13,15,16,17"
     )]
     pub operation: Option<Operation>,
     #[prost(message, optional, tag = "14")]
@@ -141,6 +141,11 @@ impl NativeObjectRequest {
         );
         if (timed && !(1000..=3_600_000).contains(&self.ttl_ms)) || (!timed && self.ttl_ms != 0) {
             return Err(invalid("invalid native object request TTL"));
+        }
+        if let Some(Operation::VerifyStageRetirement(command)) = &self.operation {
+            if command.stage_id == 0 || command.expected_retirement <= command.stage_id {
+                return Err(invalid("invalid stage retirement verification position"));
+            }
         }
         if let Some(read) = &self.read {
             let object = read.stage_id == 0
@@ -584,6 +589,9 @@ pub(super) fn prepare(
         | Operation::ClosePin(_)
         | Operation::ExpirePin(_)
         | Operation::ReleaseWriter(_) => {}
+        Operation::VerifyStageRetirement(_) => {
+            return Err(invalid("stage retirement verification requires storage admission"));
+        }
     }
     let outcome = NativeObjectChange::decide(service, operation, now)?;
     // Admission must reject an oversized answer before the mutation enters a journal or Raft.

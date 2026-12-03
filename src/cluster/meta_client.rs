@@ -376,6 +376,18 @@ impl RemoteMetaClient {
         entry: &super::native_object_commands::NativeRetirementEntry,
         replica_options: &super::ReplicaClientOptions,
     ) -> Result<(), ObjectError> {
+        Self::verify_native_retirement_with_route(entry, replica_options, |group| {
+            self.read_chunk_route(group)?.group.ok_or_else(|| {
+                ObjectError::PreconditionFailed("retirement group has no permitted member inventory".into())
+            })
+        })
+    }
+
+    pub(super) fn verify_native_retirement_with_route(
+        entry: &super::native_object_commands::NativeRetirementEntry,
+        replica_options: &super::ReplicaClientOptions,
+        route: impl FnOnce(&str) -> Result<super::ChunkGroupConfig, ObjectError>,
+    ) -> Result<(), ObjectError> {
         let refused = |message: &str| ObjectError::PreconditionFailed(message.into());
         if replica_options.tls.is_none() {
             return Err(refused("retirement verification requires authenticated storage"));
@@ -396,8 +408,7 @@ impl RemoteMetaClient {
         {
             return Err(refused("retirement allocation identity differs"));
         }
-        let group = self.read_chunk_route(&extent.group)?
-            .group.ok_or_else(|| refused("retirement group has no permitted member inventory"))?;
+        let group = route(&extent.group)?;
         let mut witnessed = std::collections::BTreeSet::new();
         for member in &binding.replicas {
             let endpoint = group.member_ids.iter().zip(&group.api_endpoints)

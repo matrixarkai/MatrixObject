@@ -130,7 +130,7 @@ pub struct NativeObjectChange {
     pub now_ms: u64,
     #[prost(
         oneof = "native_operation::Operation",
-        tags = "3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16"
+        tags = "3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17"
     )]
     pub operation: Option<native_operation::Operation>,
 }
@@ -163,6 +163,8 @@ pub mod native_operation {
         ForgetEmptyStage(super::NativeEmptyStageRetirement),
         #[prost(message, tag = "16")]
         CompleteStageRetirement(super::NativeStageRetirementCompletion),
+        #[prost(message, tag = "17")]
+        VerifyStageRetirement(super::NativeEmptyStageRetirement),
     }
 }
 use native_operation::Operation;
@@ -371,6 +373,9 @@ impl NativeObjectChange {
                 {
                     return Err(invalid("invalid native retirement completion"));
                 }
+            }
+            Operation::VerifyStageRetirement(_) => {
+                return Err(invalid("storage verification is not a committed outcome"));
             }
             Operation::OpenPin(pin) => {
                 names(&pin.bucket, &pin.key)?;
@@ -640,6 +645,9 @@ impl NativeObjectChange {
                 command.allocation_count,
                 after,
             )?,
+            Operation::VerifyStageRetirement(_) => {
+                return Err(invalid("storage verification is not a committed outcome"));
+            }
             Operation::OpenPin(pin) => {
                 draft
                     .state
