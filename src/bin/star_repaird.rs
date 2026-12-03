@@ -22,6 +22,7 @@ mod worker {
     use matrixobjectstore_rs::cluster::{
         native_object_commands::NativeRetirementCursor, ApiTlsConfig, MetaClientOptions,
         MetaGroupIdentity, PageRepairStatus, RemoteMetaClient, RemoteReplicaSet, ReplicaClientOptions,
+        RepairTransferLimit,
     };
     use matrixobjectstore_rs::PageId;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -41,6 +42,7 @@ mod worker {
         scrub_interval: Duration,
         metadata: MetaClientOptions,
         replica: ReplicaClientOptions,
+        transfer_limit: Option<Arc<RepairTransferLimit>>,
         retirement_identity: Option<MetaGroupIdentity>,
     }
 
@@ -94,6 +96,10 @@ mod worker {
             let workers = number("MATRIXOBJECT_REPAIR_WORKERS", 4, 1, 16)? as usize;
             let active_groups = number("MATRIXOBJECT_REPAIR_ACTIVE_GROUPS", 32, 1, 128)? as usize;
             let batch_pages = number("MATRIXOBJECT_REPAIR_BATCH_PAGES", 16, 1, 64)? as usize;
+            let transfer_limit = std::num::NonZeroU32::new(
+                number("MATRIXOBJECT_REPAIR_TRANSFER_MIB_PER_SEC", 0, 0, 65_536)? as u32,
+            )
+            .map(|rate| Arc::new(RepairTransferLimit::new(rate)));
             let interval =
                 Duration::from_millis(number("MATRIXOBJECT_REPAIR_INTERVAL_MS", 500, 100, 60_000)?);
             let sweep_interval = Duration::from_millis(number(
@@ -153,6 +159,7 @@ mod worker {
                 scrub_interval,
                 metadata,
                 replica,
+                transfer_limit,
                 retirement_identity,
             })
         }
@@ -215,8 +222,9 @@ mod worker {
             });
         }
         if active.is_none() {
-            let replicas = RemoteReplicaSet::connect(&endpoints, quorum, quorum, &config.replica)
+            let mut replicas = RemoteReplicaSet::connect(&endpoints, quorum, quorum, &config.replica)
                 .map_err(|error| StepError::Retry(error.to_string()))?;
+            replicas.set_repair_transfer_limit(config.transfer_limit.clone());
             *active = Some(replicas);
         }
         let replicas = active.as_mut().unwrap();

@@ -320,7 +320,56 @@ pub struct RemoteReplicaSet {
     conditional_write_limits: Option<(usize, usize)>,
     read_batch_limits: Option<(usize, usize)>,
     repair_head_batch: Option<bool>,
+    repair_transfer_limit: Option<std::sync::Arc<RepairTransferLimit>>,
     options: ReplicaClientOptions,
+}
+
+/// Shared pacing for repair payloads submitted by one or more replica sets.
+#[derive(Debug)]
+pub struct RepairTransferLimit {
+    mib_per_second: std::num::NonZeroU32,
+    next: std::sync::Mutex<std::time::Instant>,
+}
+
+impl RepairTransferLimit {
+    pub fn new(mib_per_second: std::num::NonZeroU32) -> Self {
+        Self {
+            mib_per_second,
+            next: std::sync::Mutex::new(std::time::Instant::now()),
+        }
+    }
+
+    fn reserve(&self, now: std::time::Instant, payload_len: usize) -> std::time::Instant {
+        let rate = u128::from(self.mib_per_second.get()) * (1 << 20);
+        let nanos = (payload_len as u128 * 1_000_000_000).div_ceil(rate);
+        let cost = std::time::Duration::new(
+            (nanos / 1_000_000_000) as u64,
+            (nanos % 1_000_000_000) as u32,
+        );
+        let mut next = self.next.lock().unwrap();
+        let start = now.max(*next);
+        *next = start + cost;
+        start
+    }
+
+    fn wait(&self, payload_len: usize) {
+        let start = self.reserve(std::time::Instant::now(), payload_len);
+        std::thread::sleep(start.saturating_duration_since(std::time::Instant::now()));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn repair_transfer_limit_serializes_payload_reservations() {
+    use std::time::{Duration, Instant};
+
+    let limit = RepairTransferLimit::new(std::num::NonZeroU32::new(2).unwrap());
+    let now = Instant::now();
+    assert_eq!(limit.reserve(now, 1 << 20), now);
+    assert_eq!(limit.reserve(now, 1 << 19), now + Duration::from_millis(500));
+    assert_eq!(limit.reserve(now, 1), now + Duration::from_millis(750));
+    let after_idle = now + Duration::from_secs(3);
+    assert_eq!(limit.reserve(after_idle, 1), after_idle);
 }
 
 /// Result for one configured member, in endpoint order.
@@ -373,6 +422,13 @@ fn applied(reply: Result<ReplicaReply, ObjectError>) -> Result<(), ObjectError> 
 }
 
 impl RemoteReplicaSet {
+    /// Share a repair payload budget across background workers.
+    pub fn set_repair_transfer_limit(
+        &mut self,
+        limit: Option<std::sync::Arc<RepairTransferLimit>>,
+    ) {
+        self.repair_transfer_limit = limit;
+    }
     pub(super) fn prepare_for_reuse(&mut self, options: &ReplicaClientOptions) -> bool {
         let same_tls = match (&self.options.tls, &options.tls) {
             (None, None) => true,
@@ -454,6 +510,7 @@ impl RemoteReplicaSet {
             conditional_write_limits: None,
             read_batch_limits: None,
             repair_head_batch: None,
+            repair_transfer_limit: None,
             options: options.clone(),
         })
     }
@@ -535,6 +592,7 @@ impl RemoteReplicaSet {
             conditional_write_limits: None,
             read_batch_limits: None,
             repair_head_batch: None,
+            repair_transfer_limit: None,
             options: options.clone(),
         })
     }
@@ -2144,6 +2202,10 @@ impl RemoteReplicaSet {
                     "destination is newer than source quorum".into(),
                 ));
                 continue;
+            }
+            // Reserve before staging so throttling cannot expire an open install.
+            if let Some(limit) = &self.repair_transfer_limit {
+                limit.wait(state.data.len());
             }
             // Check authority immediately before staging and again before commit.
             if self.head_chunk_with_quorum(page_id, quorum).ok().as_ref() != Some(&source) {
