@@ -529,7 +529,9 @@ pub(super) fn prepare(
                 ));
             }
             command.expected_lease = service.writer_leases.get(&header.bucket, &header.key);
-            header.modified_ms = now;
+            if start.kind != crate::native_object_state::STAGE_REPLACE_RANGE {
+                header.modified_ms = now;
+            }
             start.stage_id = after;
             start.writer_epoch = after;
             start.created_ms = now;
