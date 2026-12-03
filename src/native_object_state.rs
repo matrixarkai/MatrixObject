@@ -686,6 +686,7 @@ fn measure_native_pin_digest_reuse() {
 pub struct NativeObjectState {
     stages: OrdMap<u64, Arc<Stage>>,
     retired_stages: OrdMap<u64, RetiredStage>,
+    published_retirements: OrdMap<u64, Arc<NativePublishedRetirement>>,
     owners: OrdMap<ObjectId, u64>,
     pins: OrdMap<u64, NativeReadPin>,
     pin_deadlines: OrdSet<(u64, u64)>,
@@ -710,7 +711,65 @@ struct StateImage {
     retained: Vec<ChunkManifest>,
     #[prost(message, repeated, tag = "7")]
     retired_stages: Vec<RetiredStageImage>,
+    #[prost(message, repeated, tag = "8")]
+    published_retirements: Vec<NativePublishedRetirement>,
 }
+#[derive(Clone, Eq, PartialEq, Message)]
+pub struct NativePublishedRetirement {
+    #[prost(string, tag = "1")]
+    pub bucket: String,
+    #[prost(string, tag = "2")]
+    pub key: String,
+    #[prost(uint64, tag = "3")]
+    pub position: u64,
+    #[prost(message, optional, tag = "4")]
+    pub chunk: Option<NativeOwnedChunk>,
+}
+
+impl NativePublishedRetirement {
+    fn object(&self) -> ObjectId {
+        ObjectId::new(&self.bucket, &self.key)
+    }
+
+    fn validate(&self, last_position: u64) -> Result<u64, ObjectError> {
+        let chunk = self.chunk.as_ref().ok_or_else(|| corrupt("published retirement lacks its allocation"))?;
+        let mut extent = chunk.extent.clone().ok_or_else(|| corrupt("published retirement lacks its extent"))?;
+        let mut binding = chunk.initialization.clone().ok_or_else(|| corrupt("published retirement lacks its binding"))?;
+        if chunk.allocation_id == 0
+            || chunk.allocation_id >= self.position
+            || self.position > last_position
+            || binding.writer_epoch >= self.position
+            || (extent.volume_id, extent.chunk_id)
+                != crate::object_manifest::chunk_identity_of_index(chunk.allocation_id)
+            || extent.flags & CHUNK_FLAG_SEALED == 0
+        {
+            return Err(corrupt("invalid published retirement position or extent"));
+        }
+        extent.object_offset = 0;
+        binding.extent_index = 0;
+        let physical = binding.replicas.iter().any(|member| !member.storage_incarnation.is_empty());
+        ChunkManifest {
+            format_version: if physical {
+                crate::initialized_log_manifest::CHUNK_MANIFEST_PHYSICAL_FORMAT
+            } else {
+                CHUNK_MANIFEST_INITIALIZED_FORMAT
+            },
+            bucket: self.bucket.clone(),
+            key: self.key.clone(),
+            generation: 1,
+            length: extent.length,
+            kind: CHUNK_KIND_LOG,
+            extents: vec![extent],
+            initialized_log: Some(crate::initialized_log_manifest::InitializedLogManifest {
+                object_incarnation: vec![1; 16],
+                chunks: vec![binding],
+            }),
+            ..Default::default()
+        }.validate()?;
+        Ok(chunk.allocation_id)
+    }
+}
+
 impl NativeObjectState {
     pub fn has_physical_bindings(&self) -> bool {
         let physical = |m: &ChunkManifest| {
@@ -818,6 +877,13 @@ impl NativeObjectState {
         let mut seen = Seen::new();
         for (_, manifest) in catalog.iter() {
             visit(manifest, position, &mut seen)?;
+        }
+        for record in self.published_retirements.values() {
+            record.validate(position)?;
+            let extent = record.chunk.as_ref().unwrap().extent.as_ref().unwrap();
+            if seen.contains_key(&(extent.group.as_str(), extent.volume_id, extent.chunk_id)) {
+                return Err(corrupt("published retirement overlaps live storage"));
+            }
         }
         for retained in self.retained.values() {
             visit(&retained.manifest, position, &mut seen)?;
@@ -1233,8 +1299,37 @@ impl NativeObjectState {
         let before = Self::expected(&stage.start, &object, catalog)?;
         let cost = stage.cost();
         let revision = self.next_revision(position)?;
-        let size = self.budget(cost, 0)?;
+        let mut additions = Vec::new();
+        let mut added = 0;
+        if let Some(range) = &stage.replacement {
+            let base = stage.base.as_ref().unwrap();
+            let bindings = &base.initialized_log.as_ref().unwrap().chunks;
+            additions.reserve_exact(range.len());
+            for index in range.clone() {
+                let extent = &base.extents[index];
+                let allocation = extent.volume_id.checked_mul(1 << 32)
+                    .and_then(|volume| volume.checked_add(extent.chunk_id))
+                    .ok_or_else(|| corrupt("published retirement identity overflow"))?;
+                if allocation == 0 || allocation >= position || self.published_retirements.contains_key(&allocation) {
+                    return Err(corrupt("published retirement identity is unavailable"));
+                }
+                let record = NativePublishedRetirement {
+                    bucket: base.bucket.clone(),
+                    key: base.key.clone(),
+                    position,
+                    chunk: Some(NativeOwnedChunk {
+                        allocation_id: allocation,
+                        extent: Some(extent.clone()),
+                        initialization: Some(bindings[index].clone()),
+                    }),
+                };
+                added += bytes_cost(&record);
+                additions.push((allocation, Arc::new(record)));
+            }
+        }
+        let size = self.budget(cost, added)?;
         let publication = catalog.prepare_publication(&object, before.as_deref(), after, admission)?;
+        self.published_retirements.extend(additions);
         self.stages.remove(&id);
         self.owners.remove(&object);
         self.last_position = position;
@@ -1242,6 +1337,29 @@ impl NativeObjectState {
         self.body_bytes = size;
         Ok(publication)
     }
+    /// Return a replaced allocation only after all retained views have released it.
+    pub fn eligible_published_retirement(
+        &self,
+        allocation: u64,
+        catalog: &ChunkCatalog,
+    ) -> Option<&NativePublishedRetirement> {
+        let record = self.published_retirements.get(&allocation)?;
+        let extent = record.chunk.as_ref()?.extent.as_ref()?;
+        let contains = |manifest: &ChunkManifest| manifest.extents.iter().any(|current| {
+            current.volume_id == extent.volume_id && current.chunk_id == extent.chunk_id
+                && current.group == extent.group
+        });
+        let object = record.object();
+        let first = (object.clone(), 0);
+        let last = (object.clone(), u64::MAX);
+        if catalog.get(&object).is_some_and(|manifest| contains(manifest))
+            || self.retained.range(first..=last).any(|(_, retained)| contains(&retained.manifest))
+        {
+            return None;
+        }
+        Some(record.as_ref())
+    }
+
     pub(crate) fn pin_digest(
         &self,
         object: ObjectId,
@@ -1421,7 +1539,12 @@ impl NativeObjectState {
     }
     pub fn to_bytes(&self) -> Result<Vec<u8>, ObjectError> {
         let image = StateImage {
-            version: if self.has_physical_bindings() { 2 } else { 1 },
+            version: if !self.published_retirements.is_empty()
+                || self.stages.values().any(|s| s.start.kind == STAGE_REPLACE_RANGE)
+                || self.retired_stages.values().any(|s| s.stage.start.kind == STAGE_REPLACE_RANGE)
+            {
+                3
+            } else if self.has_physical_bindings() { 2 } else { 1 },
             revision: self.revision,
             last_position: self.last_position,
             stages: self.stages.values().map(|s| s.image()).collect(),
@@ -1440,13 +1563,15 @@ impl NativeObjectState {
                     position: s.position,
                 })
                 .collect(),
+            published_retirements: self.published_retirements.values()
+                .map(|record| (**record).clone()).collect(),
         };
         frame(b"MONS", &image, MAX_IMAGE)
     }
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ObjectError> {
         let image: StateImage = unframe(b"MONS", bytes, MAX_IMAGE)?;
         let image_version = image.version;
-        if !matches!(image.version, 1 | 2)
+        if !matches!(image.version, 1 | 2 | 3)
             || image
                 .stages
                 .len()
@@ -1585,10 +1710,23 @@ impl NativeObjectState {
         if state.retained.values().any(|r| r.readers == 0) {
             return Err(corrupt("native state retains an unpinned generation"));
         }
-        if (image_version == 2) != state.has_physical_bindings() {
-            return Err(corrupt(
-                "native state version does not bind physical identities",
-            ));
+        let mut previous_allocation = 0;
+        for record in image.published_retirements {
+            let allocation = record.validate(state.last_position)?;
+            if allocation <= previous_allocation || identities.contains(&allocation) {
+                return Err(corrupt("published retirement allocations overlap or are unordered"));
+            }
+            previous_allocation = allocation;
+            state.body_bytes = state.budget(0, bytes_cost(&record))?;
+            state.published_retirements.insert(allocation, Arc::new(record));
+        }
+        let has_partial = !state.published_retirements.is_empty()
+            || state.stages.values().any(|s| s.start.kind == STAGE_REPLACE_RANGE)
+            || state.retired_stages.values().any(|s| s.stage.start.kind == STAGE_REPLACE_RANGE);
+        if (image_version == 3) != has_partial
+            || (image_version < 3 && (image_version == 2) != state.has_physical_bindings())
+        {
+            return Err(corrupt("native state version does not bind physical identities"));
         }
         Ok(state)
     }

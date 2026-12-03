@@ -834,7 +834,15 @@ fn sealed_partial_replacement_preserves_prefix_suffix_and_pinned_view() {
     state.publish(15, 17, "writer", 1003, 18, next.clone(), &mut catalog).unwrap();
     assert_eq!(catalog.get(&old.object_id()).unwrap().as_ref(), &next);
     assert_eq!(state.pinned_manifest(14, 1004).unwrap().as_ref(), &old);
+    let mut state = NativeObjectState::from_bytes(&state.to_bytes().unwrap()).unwrap();
     state.validate_snapshot(&catalog, 18).unwrap();
+    assert!(state.eligible_published_retirement(12, &catalog).is_none());
+    state.close_pin(14, 10_000, 19).unwrap();
+    let retired = state.eligible_published_retirement(12, &catalog).unwrap();
+    assert_eq!(retired.position, 18);
+    assert_eq!(retired.chunk.as_ref().unwrap().extent.as_ref(), Some(&old.extents[1]));
+    assert!(state.eligible_published_retirement(11, &catalog).is_none());
+    assert!(state.eligible_published_retirement(13, &catalog).is_none());
 }
 
 pub(crate) fn many_extent_manifest() -> ChunkManifest {
