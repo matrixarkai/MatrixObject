@@ -24,6 +24,7 @@ use crate::native_object_state::{
     NativeOwnedChunk, NativeReadPin, NativeStageStart, STAGE_REPLACE,
 };
 use crate::ObjectError;
+use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -423,7 +424,8 @@ impl NativeObjectClient {
         let mut identities = [([0; 16], [0; 16]); 3];
         let mut capacity = super::log_op::MAX_OP_DATA;
         let mut sealed = [false; 3];
-        let mut expected_footer: Option<SealedFooter> = None;
+        let mut expected_crc = None;
+        let mut expected_digest = None;
         for (i, endpoint) in group.api_endpoints.iter().enumerate() {
             let root: [u8; 16] = binding.replicas[i]
                 .storage_incarnation
@@ -513,16 +515,17 @@ impl NativeObjectClient {
             let reply = member_log_reply(result.unwrap(), clients[i].as_ref().unwrap())?;
             check_member(&reply, root, init, binding.writer_epoch)?;
             if reply.sealed {
-                let expected = expected_footer.get_or_insert_with(|| SealedFooter {
-                    length: data.len() as u64,
-                    crc: crate::log_chunk::crc32c(data),
-                    sha256: crate::chunk_integrity::sha256(data).to_vec(),
-                });
-                if reply.length != expected.length
-                    || reply.durable_length != expected.length
-                    || reply.published_length != expected.length
-                    || reply.crc != expected.crc
-                    || (!reply.sha256.is_empty() && reply.sha256 != expected.sha256)
+                let length = data.len() as u64;
+                if reply.length != length
+                    || reply.durable_length != length
+                    || reply.published_length != length
+                    || reply.crc
+                        != *expected_crc.get_or_insert_with(|| crate::log_chunk::crc32c(data))
+                    || (!reply.sha256.is_empty()
+                        && reply.sha256.as_slice()
+                            != expected_digest
+                                .get_or_insert_with(|| crate::chunk_integrity::sha256(data))
+                                .as_slice())
                 {
                     return Err(ChunkLogError::AttemptMismatch { offset: 0 }.into());
                 }
@@ -644,7 +647,7 @@ impl NativeObjectClient {
             }
         }
         if seal && !combined {
-            self.complete_chunk(owned, false, #[cfg(test)] None)?;
+            self.complete_chunk(owned, false, &mut None, false, #[cfg(test)] None)?;
         }
         #[cfg(test)]
         if let Some(timings) = timings.take() {
@@ -658,16 +661,34 @@ impl NativeObjectClient {
         &mut self,
         owned: &NativeOwnedChunk,
         tail: bool,
+        last_route: &mut Option<ChunkGroupConfig>,
+        retain_route: bool,
         #[cfg(test)] timings: Option<&mut [Duration; 3]>,
     ) -> Result<ChunkExtent, NativeObjectError> {
         let mut extent = owned.extent.as_ref().unwrap().clone();
         let binding = owned.initialization.as_ref().unwrap();
         #[cfg(test)]
         let routing = timings.as_ref().map(|_| Instant::now());
-        let group = self.group(&extent.group)?;
+        // Fixed Star routes are immutable for this catalog. Reuse only the
+        // last route within this publication, and still probe each member.
+        if !last_route.as_ref().is_some_and(|group| group.placement_id == extent.group) {
+            *last_route = Some(self.group(&extent.group)?);
+        }
+        let endpoints: [Cow<'_, str>; 3] = if retain_route {
+            let group = last_route.as_ref().unwrap();
+            let [first, second, third] = group.api_endpoints.as_slice() else {
+                unreachable!("native group must contain exactly three durable endpoints");
+            };
+            [first, second, third].map(|endpoint| Cow::Borrowed(endpoint.as_str()))
+        } else {
+            // The final chunk can take the strings directly, including the
+            // common single-chunk publication.
+            let endpoints: [String; 3] = last_route.take().unwrap().api_endpoints.try_into().unwrap();
+            endpoints.map(Cow::Owned)
+        };
         #[cfg(test)]
         let verifying = routing.map(|_| Instant::now());
-        let connect_member = |i: usize, endpoint: String| -> Result<_, NativeObjectError> {
+        let connect_member = |i: usize, endpoint: Cow<'_, str>| -> Result<_, NativeObjectError> {
             let root = binding.replicas[i]
                 .storage_incarnation
                 .as_slice()
@@ -683,7 +704,7 @@ impl NativeObjectClient {
             )?;
             Ok((client, root, init, None))
         };
-        let [first, second, third]: [String; 3] = group.api_endpoints.try_into().unwrap();
+        let [first, second, third] = endpoints;
         let mut members = [
             connect_member(0, first)?,
             connect_member(1, second)?,
@@ -810,9 +831,15 @@ impl NativeObjectClient {
         if let Some(log) = manifest.initialized_log.as_mut() {
             log.chunks.reserve_exact(staged);
         }
+        let mut last_route = None;
         for (index, owned) in stage.chunks.iter().enumerate() {
             let tail = open_tail && index + 1 == stage.chunks.len();
-            manifest.extents.push(self.complete_chunk(owned, tail, #[cfg(test)] timings.as_deref_mut())?);
+            let retain_route = stage.chunks.get(index + 1)
+                .and_then(|next| next.extent.as_ref())
+                .is_some_and(|next| next.group == owned.extent.as_ref().unwrap().group);
+            manifest.extents.push(self.complete_chunk(
+                owned, tail, &mut last_route, retain_route, #[cfg(test)] timings.as_deref_mut(),
+            )?);
             manifest
                 .initialized_log
                 .as_mut()

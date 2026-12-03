@@ -202,6 +202,10 @@ impl LogChunkStore {
     /// Explicit integration/deployment guard, disabled by default. This is not fresh-allocation,
     /// membership or metadata lease authorization; the upper protocol must provide those.
     pub(crate) fn set_publication_writes(&mut self, enabled: bool) { self.publication_writes = enabled; }
+    #[cfg(test)]
+    pub(super) fn native_anchor_commits(&self) -> usize {
+        self.native_authority.as_ref().unwrap().anchor_commits
+    }
     pub(crate) fn set_publication_payload_limit(&mut self, limit: usize) { self.publication_payload_limit = limit; }
 
     pub(super) fn recover_native_authority_for_serving(&mut self) -> std::io::Result<()> {
@@ -565,9 +569,90 @@ impl LogChunkStore {
                 authority.authorize(request.volume,request.chunk,request.generation,initialization).map_err(|e| ObjectError::PreconditionFailed(e.to_string()))?;
             }
         }
+        self.apply_authorized(request, commit, initialization_path.map(|path| (path, fresh)), true)
+    }
+
+    /// Apply a contiguous run of distinct fresh creates. None leaves the run unchanged.
+    pub(super) fn apply_fresh_sealed_batch(
+        &mut self,
+        requests: &[&LogOpRequest],
+    ) -> Result<Option<Vec<Result<LogOpReply, ObjectError>>>, ObjectError> {
+        use super::log_op::FLAG_CREATE_SEALED;
+
+        if requests.len() < 2 || !self.publication_writes || !self.native_authority_present {
+            return Ok(None);
+        }
+        let io_error = |error: std::io::Error| ObjectError::Corruption(error.to_string());
+        let mut prepared = Vec::with_capacity(requests.len());
+        let mut paths = Vec::with_capacity(requests.len());
+        for request in requests {
+            if request.version != 5
+                || request.op != OP_APPEND
+                || request.flags != FLAG_CREATE_SEALED
+                || request.validate().is_err()
+            {
+                return Ok(None);
+            }
+            let key = (request.volume, request.chunk);
+            if prepared.iter().any(|(previous, _)| *previous == key)
+                || self.chunks.contains_key(&key)
+            {
+                return Ok(None);
+            }
+            let path = self.path(key.0, key.1);
+            let Ok(authority) = self.native_authority() else {
+                return Ok(None);
+            };
+            if authority.verify_incarnation(request.storage_incarnation().unwrap()).is_err() {
+                return Ok(None);
+            }
+            let Ok(exists) = path.try_exists() else {
+                return Ok(None);
+            };
+            let Ok(Some(owner)) = authority.prepare_reservation(
+                key,
+                request.generation,
+                request.epoch,
+                request.initialization_tag().unwrap(),
+                exists,
+            ) else {
+                return Ok(None);
+            };
+            prepared.push((key, owner));
+            paths.push(path);
+        }
+        self.native_authority()?.commit_distinct(&prepared).map_err(io_error)?;
+
+        let replies: Vec<_> = requests.iter().zip(paths).map(|(request, path)| {
+            self.apply_authorized(request, false, Some((path, true)), false)
+        }).collect();
+        let mut reply = replies.iter();
+        prepared.retain_mut(|(_, owner)| {
+            if reply.next().unwrap().is_ok() {
+                *owner = owner.ready();
+                true
+            } else {
+                false
+            }
+        });
+        self.native_authority()?.commit_distinct(&prepared).map_err(io_error)?;
+        #[cfg(test)]
+        if std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_BATCHES").is_some() {
+            eprintln!("NATIVE_OWNERSHIP_GROUP {}", prepared.len());
+        }
+        Ok(Some(replies))
+    }
+
+    fn apply_authorized(
+        &mut self,
+        request: &LogOpRequest,
+        commit: bool,
+        initialization: Option<(PathBuf, bool)>,
+        complete_owner: bool,
+    ) -> Result<LogOpReply, ObjectError> {
         let key = (request.volume, request.chunk);
         let mut dirtied = false;
-        let reply = self.apply_inner(request, commit, &mut dirtied, initialization_path.map(|path| (path, fresh)));
+        let reply = self.apply_inner(request, commit, &mut dirtied, initialization);
         if request.seals_chunk()
             && !self.used.contains_key(&key)
             && self.chunks.get(&key).is_some_and(|chunk| chunk.sealed().is_some())
@@ -577,7 +662,7 @@ impl LogChunkStore {
         let mut reply = reply?;
         if request.version==5 {
             let authority=self.native_authority()?;
-            if request.initializes_chunk() { authority.complete(request.volume,request.chunk).map_err(|e| ObjectError::Corruption(e.to_string()))?; }
+            if complete_owner && request.initializes_chunk() { authority.complete(request.volume,request.chunk).map_err(|e| ObjectError::Corruption(e.to_string()))?; }
             let root=authority.incarnation().map_err(|e| ObjectError::Corruption(e.to_string()))?;
             reply.storage_hi=u64::from_le_bytes(root[..8].try_into().unwrap());reply.storage_lo=u64::from_le_bytes(root[8..].try_into().unwrap());
         }

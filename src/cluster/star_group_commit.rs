@@ -348,6 +348,55 @@ fn apply_queued(
     }
 }
 
+fn fresh_create(request: &ReplicaRequest) -> Option<&super::super::log_op::LogOpRequest> {
+    use super::super::log_op::{FLAG_CREATE_SEALED, OP_APPEND};
+
+    match request {
+        ReplicaRequest::LogOp(op)
+            if op.version == 5 && op.op == OP_APPEND && op.flags == FLAG_CREATE_SEALED =>
+        {
+            Some(op)
+        }
+        _ => None,
+    }
+}
+
+fn apply_jobs(
+    guard: &mut NodeReplica,
+    mut jobs: &mut [Job],
+    max_payload: usize,
+) -> Result<(), ObjectError> {
+    while !jobs.is_empty() {
+        let count = jobs.iter().map_while(|job| fresh_create(job.request.as_ref().unwrap())).count();
+        let (run, rest) = jobs.split_at_mut(count.max(1));
+        if count > 1 && !guard.health.maintenance() {
+            check_replica_health(guard)?;
+            if let Some(store) = guard.log_chunks.as_mut() {
+                let requests: Vec<_> = run.iter()
+                    .map(|job| fresh_create(job.request.as_ref().unwrap()).unwrap())
+                    .collect();
+                if let Some(replies) = store.apply_fresh_sealed_batch(&requests)? {
+                    for (job, reply) in run.iter_mut().zip(replies) {
+                        job.result = Some(reply.and_then(|reply| {
+                            crate::cluster::message::check_reply_size(
+                                prost::Message::encoded_len(&reply), max_payload,
+                            )?;
+                            Ok(ReplicaReply::LogOp(reply))
+                        }));
+                    }
+                    jobs = rest;
+                    continue;
+                }
+            }
+        }
+        for job in run {
+            job.result = Some(apply_queued(guard, job.request.take().unwrap(), max_payload));
+        }
+        jobs = rest;
+    }
+    Ok(())
+}
+
 #[cfg(all(test, unix))]
 fn commit_jobs(
     replica: &Mutex<NodeReplica>,
@@ -373,14 +422,8 @@ fn commit_jobs_with_ready(
                 .journal
                 .as_ref()
                 .map(|journal| journal.logical_length());
-            for job in jobs.iter_mut() {
-                job.result = Some(apply_queued(
-                    &mut guard,
-                    job.request.take().unwrap(),
-                    max_payload_bytes,
-                ));
-            }
-            let outcome = finish_mutations(&mut guard, before, sync)
+            let outcome = apply_jobs(&mut guard, jobs, max_payload_bytes)
+                .and_then(|()| finish_mutations(&mut guard, before, sync))
                 .and_then(|()| take_log_syncs(&mut guard, sync_handles));
             match outcome {
                 Ok(()) => None,
