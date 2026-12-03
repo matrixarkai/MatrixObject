@@ -44,7 +44,7 @@ fn measure_native_publication_during_repair() {
         let seed = vec![19; 32 * 1024];
         for endpoint in &endpoints[..2] {
             let mut replica = RemoteReplicaClient::connect(endpoint, &options).unwrap();
-            for index in 0..PAIRS * PAGES_PER_REPAIR {
+            for index in 0..2 * PAIRS * PAGES_PER_REPAIR {
                 replica.write_chunk(page(index), 0, &seed).unwrap();
             }
         }
@@ -53,6 +53,13 @@ fn measure_native_publication_during_repair() {
         let mut allocation_calls = [0, 0];
         let mut storage_writes = [0, 0];
         let mut metadata_writes = [0, 0];
+        let mut repair_only_writes = (0, 0);
+        let repair_pages = |repair: &mut RemoteReplicaSet, batch| {
+            for index in batch * PAGES_PER_REPAIR..(batch + 1) * PAGES_PER_REPAIR {
+                let report = repair.repair_chunk(&page(index)).unwrap();
+                assert_eq!(report.members[2], PageRepairStatus::Installed);
+            }
+        };
         for pair in 0..PAIRS {
             let mut reports = [(0, 0, 0, 0); 2];
             let mut overlaps = false;
@@ -75,10 +82,7 @@ fn measure_native_publication_during_repair() {
                         let worker = scope.spawn(|| {
                             gate.wait();
                             let started = Instant::now();
-                            for page_index in pair * PAGES_PER_REPAIR..(pair + 1) * PAGES_PER_REPAIR {
-                                let report = repair.repair_chunk(&page(page_index)).unwrap();
-                                assert_eq!(report.members[2], PageRepairStatus::Installed);
-                            }
+                            repair_pages(&mut repair, pair);
                             (started, Instant::now())
                         });
                         gate.wait();
@@ -92,6 +96,11 @@ fn measure_native_publication_during_repair() {
                 reports[condition] = ((end - start).as_nanos(), calls, after.0 - before.0, after.1 - before.1);
             }
             if overlaps {
+                let before = cluster_write_bytes(&cluster);
+                repair_pages(&mut repair, PAIRS + pair);
+                let after = cluster_write_bytes(&cluster);
+                repair_only_writes.0 += after.0 - before.0;
+                repair_only_writes.1 += after.1 - before.1;
                 for (condition, (elapsed, calls, data, meta)) in reports.into_iter().enumerate() {
                     latency[condition].push(elapsed);
                     allocation_calls[condition] += calls;
@@ -101,6 +110,10 @@ fn measure_native_publication_during_repair() {
             }
         }
         assert!(!latency[0].is_empty(), "no publications overlapped repair");
+        eprintln!(
+            "NATIVE_REPAIR_CONTROL corpus={corpus} batches={} pages_per_batch={PAGES_PER_REPAIR} data_B={} meta_B={}",
+            latency[0].len(), repair_only_writes.0, repair_only_writes.1,
+        );
         for (index, condition) in ["idle", "repair"].into_iter().enumerate() {
             let samples = &mut latency[index];
             samples.sort_unstable();
