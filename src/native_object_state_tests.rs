@@ -908,11 +908,12 @@ fn final_native_name_unlink_retires_sealed_storage_after_the_pin_closes() {
         expires_at_ms: 10_000,
     }, &catalog, 1000).unwrap();
 
-    let canonical = state.unlink_object_name(&id, binding, 15, &catalog).unwrap().unwrap();
+    let canonical = state.unlink_object_name(&id, binding, 15, 1001, &catalog).unwrap().unwrap();
     assert_eq!(canonical, id);
     catalog.restore_entry(&canonical, None, catalog.revision() + 1);
     let mut restored = NativeObjectState::from_bytes(&state.to_bytes().unwrap()).unwrap();
     restored.validate_snapshot(&catalog, 15).unwrap();
+    assert!(restored.is_retired_object_anchor(&id));
     assert!(restored.resolve_object_name(id).is_err());
     assert_eq!(restored.pinned_manifest(14, 1001).unwrap().as_ref(), &manifest);
     assert!(restored.eligible_published_retirement(11, &catalog).is_none());
@@ -930,7 +931,7 @@ fn native_names_roundtrip_with_native_snapshot_and_keep_their_anchor() {
     let mut state = NativeObjectState::default();
     let primary = state.register_object_name(canonical.clone(), &catalog, 10).unwrap();
     let binding = state.link_object_name(&canonical, primary, alias.clone(), 11).unwrap();
-    assert!(state.unlink_object_name(&canonical, primary, 12, &catalog).unwrap().is_none());
+    assert!(state.unlink_object_name(&canonical, primary, 12, 1001, &catalog).unwrap().is_none());
     let encoded = state.to_bytes().unwrap();
     assert!(state.image_size_bound() >= encoded.len());
     let reopened = NativeObjectState::from_bytes(&encoded).unwrap();

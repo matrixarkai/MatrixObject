@@ -1051,6 +1051,10 @@ impl NativeObjectState {
         self.names.reserves(name) && self.names.resolve(name).is_none()
     }
 
+    pub(crate) fn is_retired_object_anchor(&self, name: &ObjectId) -> bool {
+        self.names.is_retired_anchor(name)
+    }
+
     pub(crate) fn register_object_name(
         &mut self,
         anchor: ObjectId,
@@ -1078,6 +1082,7 @@ impl NativeObjectState {
         name: &ObjectId,
         expected: NameBinding,
         position: u64,
+        now_ms: u64,
         catalog: &ChunkCatalog,
     ) -> Result<Option<ObjectId>, ObjectError> {
         let revision = self.next_revision(position)?;
@@ -1092,6 +1097,9 @@ impl NativeObjectState {
             }
             let manifest = catalog.get(&canonical)
                 .ok_or_else(|| corrupt("native object anchor has no manifest"))?;
+            if manifest.locked_at(now_ms, false) {
+                return Err(refused("native object is locked against removal"));
+            }
             if manifest.extents.iter().any(|extent| extent.flags & CHUNK_FLAG_SEALED == 0) {
                 return Err(refused("final native unlink requires sealed extents"));
             }

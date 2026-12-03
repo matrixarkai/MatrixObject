@@ -76,6 +76,11 @@ impl NativeObjectNames {
         self.anchor_names.contains_key(name)
     }
 
+    pub(crate) fn is_retired_anchor(&self, name: &ObjectId) -> bool {
+        self.anchor_names.get(name)
+            .is_some_and(|identity| !self.name_counts.contains_key(identity))
+    }
+
     pub(crate) fn register(
         &mut self,
         anchor: ObjectId,

@@ -591,7 +591,7 @@ impl NativeObjectChange {
                         draft.state.link_object_name(&id, command.expected(), target, after)?;
                     }
                     3 => {
-                        let removed = draft.state.unlink_object_name(&id, command.expected(), after, catalog)?;
+                        let removed = draft.state.unlink_object_name(&id, command.expected(), after, self.now_ms, catalog)?;
                         if let Some(canonical) = &removed {
                             if !service.cluster_features.has(crate::cluster_features::FEATURE_NATIVE_PARTIAL_REPLACEMENT)
                                 || draft.leases.get(&canonical.bucket, &canonical.key).is_some()
@@ -617,6 +617,9 @@ impl NativeObjectChange {
                     return Err(refused("native partial replacement is disabled or its object has a writer lease"));
                 }
                 let id = start.header()?.object_id();
+                if draft.state.is_retired_object_anchor(&id) {
+                    return Err(refused("native object anchor has no remaining public name"));
+                }
                 if draft.state.resolve_registered_name(&id).is_some_and(|(_, anchor)| anchor != &id) {
                     return Err(invalid("native begin outcome must name its canonical object"));
                 }
