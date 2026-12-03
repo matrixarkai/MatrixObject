@@ -951,7 +951,7 @@ pub(super) mod tests {
 impl ChunkGroupConfig {
     pub(super) fn normalized_inventory(self) -> Result<Self, ObjectError> {
         let catalog = ChunkGroupCatalog::inventory(vec![self])?;
-        Ok(catalog.groups.into_values().next().unwrap())
+        Ok(Arc::unwrap_or_clone(catalog.groups).into_values().next().unwrap())
     }
 
     pub(super) fn validate_star_inventory(&self) -> Result<(), ObjectError> {
