@@ -2,7 +2,8 @@
 // Copyright 2026 MatrixArkAI
 use super::*;
 use crate::cluster::{
-    MetaClientOptions, MetaRaftOptions, RemoteMetaClient, ReplicaNodeOptions, ReplicaNodeServer,
+    MetaClientOptions, MetaRaftOptions, RemoteMetaClient, RemoteReplicaClient,
+    ReplicaClientOptions, ReplicaNodeOptions, ReplicaNodeServer,
 };
 use std::time::{Duration, Instant};
 
@@ -139,6 +140,7 @@ fn authenticated_retirement_removes_only_the_confirmed_allocation() {
         "127.0.0.1:0",
         ReplicaNodeOptions {
             publication_writes: true,
+            tls: Some(tls.clone()),
             ..Default::default()
         },
         &certificates.path("replica.journal"),
@@ -147,7 +149,7 @@ fn authenticated_retirement_removes_only_the_confirmed_allocation() {
     replica
         .enable_heartbeats(ReplicaHeartbeatOptions {
             placement_id: None,
-            tls: Some(tls),
+            tls: Some(tls.clone()),
             node_id: member.member_id,
             advertised_endpoint: replica.local_addr().unwrap(),
             metadata_endpoints: vec![endpoint],
@@ -184,6 +186,51 @@ fn authenticated_retirement_removes_only_the_confirmed_allocation() {
     store.set_publication_writes(true);
     assert!(store.apply(&initialize).is_err());
     assert!(!path.exists());
+    drop(store);
+
+    let reopened = ReplicaNodeServer::bind_with_journal(
+        "127.0.0.1:0",
+        ReplicaNodeOptions {
+            tls: Some(tls.clone()),
+            ..Default::default()
+        },
+        &certificates.path("replica.journal"),
+    )
+    .unwrap();
+    let replica_endpoint = reopened.local_addr().unwrap();
+    let replica_stop = reopened.shutdown_handle();
+    let replica_worker = std::thread::spawn(move || reopened.serve().unwrap());
+    let mut witness = RemoteReplicaClient::connect(
+        &replica_endpoint.to_string(),
+        &ReplicaClientOptions {
+            tls: Some(tls),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(witness
+        .log_retirement_status(
+            initialize.volume,
+            initialize.chunk,
+            initialize.generation,
+            initialize.epoch + 1,
+            root,
+            init,
+        )
+        .is_err());
+    witness
+        .log_retirement_status(
+            initialize.volume,
+            initialize.chunk,
+            initialize.generation,
+            initialize.epoch,
+            root,
+            init,
+        )
+        .unwrap();
+    drop(witness);
+    replica_stop.stop();
+    replica_worker.join().unwrap();
     stop.stop();
     worker.join().unwrap();
 }
