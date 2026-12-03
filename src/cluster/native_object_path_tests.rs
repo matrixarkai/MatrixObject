@@ -1727,6 +1727,24 @@ fn native_allocation_and_publication_fan_out_before_waiting_for_replies() {
 }
 
 #[test]
+fn native_first_write_reconnects_after_a_probed_replica_restarts() {
+    let mut cluster = Cluster::new();
+    let mut client = cluster.client();
+    let body = [31; 4096];
+    let mut stage = client.begin("bucket", "reconnected-allocation", "writer", [1; 32],
+        body.len() as u64, None, 120_000).unwrap();
+    let owned = client.allocate(&mut stage, "native-group", body.len() as u64).unwrap();
+    cluster.data[1].halt();
+    cluster.data[1].restart();
+
+    client.write_sealed_chunk(&stage, &owned, &body, [2; 16]).unwrap();
+    client.publish(&stage, false).unwrap();
+    let pin = client.pin("bucket", "reconnected-allocation", 120_000).unwrap();
+    assert_eq!(client.read_range(&pin, 0, body.len()).unwrap(), body);
+    client.close_pin(&pin).unwrap();
+}
+
+#[test]
 #[ignore = "requires a protocol-5 test binary predating combined append and seal"]
 fn native_sealed_publication_falls_back_with_one_legacy_replica() {
     use crate::cluster::log_op::OP_SEAL;
