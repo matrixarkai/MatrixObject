@@ -1075,7 +1075,7 @@ impl NativeObjectState {
         expected: NameBinding,
         position: u64,
     ) -> Result<(), ObjectError> {
-        self.update_names(position, |names| names.unlink(name, expected))
+        self.update_names(position, |names| names.unlink(name, expected).map(|_| ()))
     }
 
     fn update_names<T>(

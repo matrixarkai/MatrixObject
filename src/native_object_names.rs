@@ -10,6 +10,7 @@ pub(crate) struct NativeObjectNames {
     anchors: OrdMap<u64, ObjectId>,
     anchor_names: OrdMap<ObjectId, u64>,
     names: OrdMap<ObjectId, NameBinding>,
+    name_counts: OrdMap<u64, usize>,
     encoded_bound: usize,
 }
 
@@ -91,6 +92,7 @@ impl NativeObjectNames {
         self.anchors.insert(position, anchor.clone());
         self.anchor_names.insert(anchor.clone(), position);
         self.names.insert(anchor, binding);
+        self.name_counts.insert(position, 1);
         Ok(binding)
     }
 
@@ -112,6 +114,9 @@ impl NativeObjectNames {
         let binding = NameBinding { object_identity: current.object_identity, position };
         self.encoded_bound += record_bound(&name);
         self.names.insert(name, binding);
+        let count = self.name_counts.get_mut(&binding.object_identity)
+            .expect("resolved source must have a public name");
+        *count += 1;
         Ok(binding)
     }
 
@@ -119,13 +124,20 @@ impl NativeObjectNames {
         &mut self,
         name: &ObjectId,
         expected: NameBinding,
-    ) -> Result<(), ObjectError> {
+    ) -> Result<bool, ObjectError> {
         if self.names.get(name) != Some(&expected) {
             return Err(refused("native name binding changed"));
         }
         self.encoded_bound -= record_bound(name);
         self.names.remove(name);
-        Ok(())
+        let count = self.name_counts.get_mut(&expected.object_identity)
+            .expect("linked object must have a public name");
+        *count -= 1;
+        let final_name = *count == 0;
+        if final_name {
+            self.name_counts.remove(&expected.object_identity);
+        }
+        Ok(final_name)
     }
 
     pub(crate) fn image(&self) -> NativeNamesImage {
@@ -180,6 +192,7 @@ impl NativeObjectNames {
             table.names.insert(id, NameBinding {
                 object_identity: record.object_identity, position: record.position,
             });
+            *table.name_counts.entry(record.object_identity).or_insert(0) += 1;
         }
         Ok(table)
     }
@@ -199,18 +212,21 @@ mod tests {
         let alias = names.link(&original, first, alternate.clone(), 11).unwrap();
         assert!(names.link(&original, first, alternate.clone(), 12).is_err());
         assert!(names.link(&original, first, ObjectId::new("other-bucket", "alias"), 12).is_err());
-        names.unlink(&alternate, alias).unwrap();
+        assert!(!names.unlink(&alternate, alias).unwrap());
         let next = names.link(&original, first, alternate.clone(), 13).unwrap();
         assert!(names.unlink(&alternate, alias).is_err());
-        names.unlink(&original, first).unwrap();
+        assert!(!names.unlink(&original, first).unwrap());
         assert!(names.resolve(&original).is_none());
         assert!(names.reserves(&original));
         assert_eq!(names.resolve(&alternate), Some((next, &original)));
 
         let encoded = names.image().encode_to_vec();
         let image = NativeNamesImage::decode(encoded.as_slice()).unwrap();
-        let reopened = NativeObjectNames::restore(image, 14).unwrap();
+        let mut reopened = NativeObjectNames::restore(image, 14).unwrap();
         assert_eq!(reopened, names);
         assert_eq!(reopened.image().encode_to_vec(), encoded);
+        assert!(reopened.unlink(&alternate, next).unwrap());
+        assert!(reopened.resolve(&alternate).is_none());
+        assert!(reopened.reserves(&original));
     }
 }
