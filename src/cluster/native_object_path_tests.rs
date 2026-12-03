@@ -722,10 +722,7 @@ fn measure_native_publication_at_interleaved_catalogs() {
     }
 }
 
-#[test]
-fn native_drain_refuses_new_allocations_and_preserves_published_reads() {
-    let cluster = Cluster::new();
-    let mut client = cluster.client();
+fn verify_native_drain(cluster: &Cluster, client: &mut NativeObjectClient) {
     let contents = b"sealed";
     let len = contents.len() as u64;
     let mut stage = client
@@ -948,6 +945,7 @@ fn native_object_stages_pins_and_data_only_appends_survive_six_process_restarts(
     );
     client.close_pin(&pin).unwrap();
     println!("NATIVE_OBJECT_PROCESS_EVIDENCE metadata=3 data=3 restarts=6 steady_appends=64 steady_metadata_commits=0 exact_bytes={} original_pending_retry=passed released_pin=refused",expected.len());
+    verify_native_drain(&cluster, &mut client);
 }
 
 #[test]
