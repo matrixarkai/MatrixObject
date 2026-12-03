@@ -553,6 +553,10 @@ pub(super) fn prepare(
             extent.chunk_id = id;
             binding.chunk_generation = 1;
             binding.writer_epoch = start.writer_epoch;
+            if start.kind == crate::native_object_state::STAGE_REPLACE_RANGE {
+                binding.extent_index = service.native_objects.next_extent_index(start.stage_id)
+                    .ok_or_else(|| refused("native replacement stage is missing"))?;
+            }
             let mut prefix = ring::digest::Context::new(&ring::digest::SHA256);
             prefix.update(b"MONATIVE-MEMBER-BIRTH1");
             prefix.update(&start.stage_id.to_le_bytes());

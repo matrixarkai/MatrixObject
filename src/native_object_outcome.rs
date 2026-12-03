@@ -521,6 +521,12 @@ impl NativeObjectChange {
         match self.operation.as_ref().unwrap() {
             Operation::Begin(command) => {
                 let start = command.start.as_ref().unwrap();
+                if start.kind == crate::native_object_state::STAGE_REPLACE_RANGE
+                    && (!service.cluster_features.has(crate::cluster_features::FEATURE_NATIVE_PARTIAL_REPLACEMENT)
+                        || command.expected_lease.is_some())
+                {
+                    return Err(refused("native partial replacement is disabled or its object has a writer lease"));
+                }
                 let id = start.header()?.object_id();
                 if service.object_manifests.get(&id).is_some()
                     || service.object_manifests.names_key(&id)

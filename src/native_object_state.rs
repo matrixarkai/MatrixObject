@@ -81,6 +81,29 @@ impl NativeStageStart {
             .as_ref()
             .ok_or_else(|| corrupt("native stage lacks its object header"))
     }
+    pub(crate) fn replacement_span(
+        &self,
+        base: &ChunkManifest,
+    ) -> Result<std::ops::Range<usize>, ObjectError> {
+        if self.kind != STAGE_REPLACE_RANGE
+            || self.target_length != base.length
+            || self.base_length >= self.replace_end
+            || self.replace_end > base.length
+            || base.extents.iter().any(|extent| extent.flags & CHUNK_FLAG_SEALED == 0)
+        {
+            return Err(refused("native partial replacement requires a sealed object of matching length"));
+        }
+        let boundary = |offset| {
+            if offset == base.length {
+                Ok(base.extents.len())
+            } else {
+                base.extents.binary_search_by_key(&offset, |extent| extent.object_offset)
+                    .map_err(|_| refused("native replacement must align to extent boundaries"))
+            }
+        };
+        Ok(boundary(self.base_length)?..boundary(self.replace_end)?)
+    }
+
     pub fn replacement_incarnation(&self) -> Result<[u8; 16], ObjectError> {
         let header = self.header()?;
         let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
@@ -256,20 +279,7 @@ impl Stage {
         }
         let replacement = if start.kind == STAGE_REPLACE_RANGE {
             let base = base.as_ref().unwrap();
-            if start.target_length != base.length
-                || base.extents.iter().any(|extent| extent.flags & CHUNK_FLAG_SEALED == 0)
-            {
-                return Err(refused("native partial replacement requires a sealed object of matching length"));
-            }
-            let boundary = |offset| {
-                if offset == base.length {
-                    Ok(base.extents.len())
-                } else {
-                    base.extents.binary_search_by_key(&offset, |extent| extent.object_offset)
-                        .map_err(|_| refused("native replacement must align to extent boundaries"))
-                }
-            };
-            Some(boundary(start.base_length)?..boundary(start.replace_end)?)
+            Some(start.replacement_span(base)?)
         } else {
             None
         };
@@ -859,6 +869,9 @@ impl NativeObjectState {
     }
     pub fn stage_start(&self, id: u64) -> Option<&NativeStageStart> {
         self.stages.get(&id).map(|s| &s.start)
+    }
+    pub(crate) fn next_extent_index(&self, id: u64) -> Option<u32> {
+        self.stages.get(&id).map(|s| (s.base_count() + s.chunks.len()) as u32)
     }
     pub fn stage_revision(&self, id: u64) -> Option<u64> {
         self.stages.get(&id).map(|s| s.revision)

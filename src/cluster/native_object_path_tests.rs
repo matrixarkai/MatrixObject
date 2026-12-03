@@ -137,6 +137,10 @@ fn native_object_process_node() {
         let mut guard = server.meta.lock().unwrap();
         guard.service.cluster_features.raised = crate::cluster_features::FEATURE_NATIVE_OBJECT_STATE
             | crate::cluster_features::FEATURE_UNIFIED_LOG_WRITERS;
+        if std::env::var_os("MATRIXOBJECT_TEST_NATIVE_PARTIAL_REPLACEMENT").is_some() {
+            guard.service.cluster_features.raised |=
+                crate::cluster_features::FEATURE_NATIVE_PARTIAL_REPLACEMENT;
+        }
         guard.service.placement_commit_index = 1;
         guard.service.next_commit_index = 2;
         guard.service.invalidate_snapshot_export_cache();
@@ -1000,6 +1004,34 @@ fn native_checkpoint_recovers_pins_and_stages_across_leader_failover() {
     assert_eq!(client.read_range(&next, 0, 4).unwrap(), b"next");
     client.close_pin(&next).unwrap();
     client.close_pin(&pin).unwrap();
+}
+
+#[test]
+#[ignore = "requires native partial replacement capability in the process fixture"]
+fn native_partial_replacement_publishes_only_changed_chunks() {
+    assert!(std::env::var_os("MATRIXOBJECT_TEST_NATIVE_PARTIAL_REPLACEMENT").is_some());
+    let cluster = Cluster::new();
+    let mut client = cluster.client();
+    let mut stage = client.begin("bucket", "partial-object", "writer", [1; 32], 12, None, 120_000).unwrap();
+    for (index, part) in [b"left", b"prev", b"last"].into_iter().enumerate() {
+        let chunk = client.allocate(&mut stage, "native-group", 4).unwrap();
+        client.write_sealed_chunk(&stage, &chunk, part, [index as u8 + 1; 16]).unwrap();
+    }
+    let before = client.publish(&stage, false).unwrap();
+    let old = client.pin("bucket", "partial-object", 120_000).unwrap();
+    let mut stage = client.begin_partial_replacement(&before.manifest, 4..8, "writer", [2; 32], 120_000).unwrap();
+    let chunk = client.allocate(&mut stage, "native-group", 4).unwrap();
+    client.write_sealed_chunk(&stage, &chunk, b"next", [4; 16]).unwrap();
+    let stage = client.recover_stage("bucket", "partial-object", "writer", [2; 32]).unwrap();
+    let after = client.publish_partial_replacement(&stage, &before.manifest).unwrap();
+    assert_eq!(before.manifest.extents[0], after.manifest.extents[0]);
+    assert_eq!(before.manifest.extents[2], after.manifest.extents[2]);
+    assert_ne!(before.manifest.extents[1], after.manifest.extents[1]);
+    assert_eq!(client.read_range(&old, 0, 12).unwrap(), b"leftprevlast");
+    let current = client.pin("bucket", "partial-object", 120_000).unwrap();
+    assert_eq!(client.read_range(&current, 0, 12).unwrap(), b"leftnextlast");
+    client.close_pin(&old).unwrap();
+    client.close_pin(&current).unwrap();
 }
 
 fn verify_native_drain(cluster: &Cluster, client: &mut NativeObjectClient) {
