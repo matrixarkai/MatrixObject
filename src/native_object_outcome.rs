@@ -645,12 +645,22 @@ impl NativeObjectChange {
                 command.expected_retirement,
                 after,
             )?,
-            Operation::CompleteStageRetirement(command) => draft.state.complete_retired_stage(
-                command.stage_id,
-                command.expected_retirement,
-                command.allocation_count,
-                after,
-            )?,
+            Operation::CompleteStageRetirement(command) => {
+                if draft.state.has_published_retirement(command.stage_id) {
+                    if command.allocation_count != 1 || !service.cluster_features.has(
+                        crate::cluster_features::FEATURE_NATIVE_PARTIAL_REPLACEMENT,
+                    ) {
+                        return Err(refused("invalid published retirement completion"));
+                    }
+                    draft.state.complete_published_retirement(
+                        command.stage_id, command.expected_retirement, catalog, after,
+                    )?;
+                } else {
+                    draft.state.complete_retired_stage(
+                        command.stage_id, command.expected_retirement, command.allocation_count, after,
+                    )?;
+                }
+            }
             Operation::VerifyStageRetirement(_) => {
                 return Err(invalid("storage verification is not a committed outcome"));
             }

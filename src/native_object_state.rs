@@ -1360,6 +1360,44 @@ impl NativeObjectState {
         Some(record.as_ref())
     }
 
+    pub(crate) fn next_published_retirement(
+        &self,
+        after: u64,
+        inclusive: bool,
+        catalog: &ChunkCatalog,
+    ) -> Option<(u64, u64, Option<&NativeOwnedChunk>)> {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        let bound = if inclusive { Included(after) } else { Excluded(after) };
+        self.published_retirements.range((bound, Unbounded))
+            .find_map(|(&allocation, _)| {
+                let record = self.eligible_published_retirement(allocation, catalog)?;
+                Some((allocation, record.position, record.chunk.as_ref()))
+            })
+    }
+
+    pub(crate) fn has_published_retirement(&self, id: u64) -> bool {
+        self.published_retirements.contains_key(&id)
+    }
+
+    pub(crate) fn complete_published_retirement(
+        &mut self,
+        allocation: u64,
+        expected_position: u64,
+        catalog: &ChunkCatalog,
+        position: u64,
+    ) -> Result<(), ObjectError> {
+        let entry = self.eligible_published_retirement(allocation, catalog)
+            .filter(|entry| entry.position == expected_position)
+            .ok_or_else(|| refused("published retirement changed or remains referenced"))?;
+        let size = self.budget(bytes_cost(entry), 0)?;
+        let revision = self.next_revision(position)?;
+        self.published_retirements.remove(&allocation);
+        self.last_position = position;
+        self.revision = revision;
+        self.body_bytes = size;
+        Ok(())
+    }
+
     pub(crate) fn pin_digest(
         &self,
         object: ObjectId,

@@ -837,12 +837,20 @@ fn sealed_partial_replacement_preserves_prefix_suffix_and_pinned_view() {
     let mut state = NativeObjectState::from_bytes(&state.to_bytes().unwrap()).unwrap();
     state.validate_snapshot(&catalog, 18).unwrap();
     assert!(state.eligible_published_retirement(12, &catalog).is_none());
+    assert!(state.next_published_retirement(0, false, &catalog).is_none());
+    assert!(state.complete_published_retirement(12, 18, &catalog, 19).is_err());
     state.close_pin(14, 10_000, 19).unwrap();
     let retired = state.eligible_published_retirement(12, &catalog).unwrap();
     assert_eq!(retired.position, 18);
     assert_eq!(retired.chunk.as_ref().unwrap().extent.as_ref(), Some(&old.extents[1]));
     assert!(state.eligible_published_retirement(11, &catalog).is_none());
     assert!(state.eligible_published_retirement(13, &catalog).is_none());
+    assert_eq!(state.next_published_retirement(0, false, &catalog).unwrap().0, 12);
+    assert!(state.next_published_retirement(12, false, &catalog).is_none());
+    assert!(state.complete_published_retirement(12, 17, &catalog, 20).is_err());
+    state.complete_published_retirement(12, 18, &catalog, 20).unwrap();
+    let restored = NativeObjectState::from_bytes(&state.to_bytes().unwrap()).unwrap();
+    assert!(restored.next_published_retirement(0, false, &catalog).is_none());
 }
 
 pub(crate) fn many_extent_manifest() -> ChunkManifest {
