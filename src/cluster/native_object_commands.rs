@@ -68,7 +68,7 @@ pub struct NativeRetirementEntry {
 #[derive(Clone, PartialEq, Eq, Message)]
 pub struct NativeObjectRead {
     /// 1: owned stage, 2: pinned manifest, 3: pin validity, 4: metadata position,
-    /// 5: retirement check, 6: next retirement entry, 7: allocation route.
+    /// 5: retirement check, 6: next retirement entry, 7: allocation route, 8: native name lookup.
     #[prost(uint32, tag = "1")]
     pub kind: u32,
     #[prost(uint64, tag = "2")]
@@ -100,12 +100,24 @@ pub struct NativeObjectRequest {
     pub ttl_ms: u64,
     #[prost(
         oneof = "crate::native_object_outcome::native_operation::Operation",
-        tags = "3,4,5,6,7,8,9,10,11,12,13,15,16,17"
+        tags = "3,4,5,6,7,8,9,10,11,12,13,15,16,17,18"
     )]
     pub operation: Option<Operation>,
     #[prost(message, optional, tag = "14")]
     pub read: Option<NativeObjectRead>,
 }
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct NativeNameResolution {
+    #[prost(string, tag = "1")]
+    pub bucket: String,
+    #[prost(string, tag = "2")]
+    pub key: String,
+    #[prost(uint64, tag = "3")]
+    pub object_identity: u64,
+    #[prost(uint64, tag = "4")]
+    pub binding_position: u64,
+}
+
 #[derive(Clone, PartialEq, Eq, Message)]
 pub struct NativeObjectReply {
     #[prost(uint32, tag = "1")]
@@ -130,6 +142,8 @@ pub struct NativeObjectReply {
     pub retirement_entry: Option<NativeRetirementEntry>,
     #[prost(message, optional, tag = "11")]
     pub placement_route: Option<super::chunk_group_route::ChunkGroupRoute>,
+    #[prost(message, optional, tag = "12")]
+    pub name: Option<NativeNameResolution>,
 }
 impl NativeObjectRequest {
     pub fn mutation(operation: Operation, ttl_ms: u64) -> Self {
@@ -171,6 +185,9 @@ impl NativeObjectRequest {
                 return Err(invalid("invalid stage retirement verification position"));
             }
         }
+        if let Some(Operation::Name(command)) = &self.operation {
+            command.validate(u64::MAX)?;
+        }
         if let Some(read) = &self.read {
             let object = read.stage_id == 0
                 && read.pin_id == 0
@@ -184,6 +201,8 @@ impl NativeObjectRequest {
                 && read.request_nonce.len() == 32
                 && read.request_nonce.iter().any(|b| *b != 0);
             let stage = read.kind == 1 && stage_owner && ((read.stage_id != 0 && named) || object);
+            let name = read.kind == 8 && object && read.holder.is_empty()
+                && read.request_nonce.is_empty();
             let placement = read.kind == 7 && stage_owner && read.stage_id != 0 && named;
             let pin = matches!(read.kind, 2 | 3)
                 && read.pin_id != 0
@@ -223,7 +242,7 @@ impl NativeObjectRequest {
                                     .all(|id| id.len() == 16 && id.iter().any(|&part| part != 0))
                         })
                 }
-                None => stage || pin || position || discovery || placement,
+                None => stage || pin || position || discovery || placement || name,
             };
             if !valid
                 || (read.kind != 6 && read.retirement_cursor.is_some())
@@ -306,7 +325,8 @@ pub(super) fn read(
             let start = if command.stage_id != 0 {
                 state.stage_start(command.stage_id)
             } else {
-                state.stage_for_object(&ObjectId::new(&command.bucket, &command.key))
+                let object = state.resolve_object_name(ObjectId::new(&command.bucket, &command.key))?;
+                state.stage_for_object(&object)
             }
             .ok_or_else(|| refused("native stage is missing"))?;
             if start.holder != command.holder || start.request_nonce != command.request_nonce {
@@ -355,6 +375,20 @@ pub(super) fn read(
                     retirement_position,
                     chunk: chunk.cloned(),
                 });
+        }
+        8 => {
+            if !service.cluster_features.has(crate::cluster_features::FEATURE_NATIVE_OBJECT_NAMES) {
+                return Err(refused("native shared object names are disabled"));
+            }
+            let id = ObjectId::new(&command.bucket, &command.key);
+            let (binding, canonical) = state.resolve_registered_name(&id)
+                .ok_or_else(|| ObjectError::NotFound("native name is missing".into()))?;
+            result.name = Some(NativeNameResolution {
+                bucket: canonical.bucket.to_string(),
+                key: canonical.key.to_string(),
+                object_identity: binding.object_identity,
+                binding_position: binding.position,
+            });
         }
         _ => return Err(invalid("invalid native query action")),
     }
@@ -458,9 +492,14 @@ pub(super) fn prepare(
                     "native network objects require physical member bindings",
                 ));
             }
+            let object = service.native_objects.resolve_object_name(header.object_id())?;
+            if header.bucket != object.bucket.as_str() || header.key != object.key.as_str() {
+                header.bucket = object.bucket.to_string();
+                header.key = object.key.to_string();
+            }
             if service
                 .chunk_catalog
-                .get(&header.object_id())
+                .get(&object)
                 .is_some_and(|m| {
                     m.extents
                         .last()
@@ -613,7 +652,11 @@ pub(super) fn prepare(
             {
                 return Err(invalid("native pin view and deadline are leader assigned"));
             }
-            let object = ObjectId::new(&pin.bucket, &pin.key);
+            let object = service.native_objects.resolve_object_name(ObjectId::new(&pin.bucket, &pin.key))?;
+            if pin.bucket != object.bucket.as_str() || pin.key != object.key.as_str() {
+                pin.bucket = object.bucket.to_string();
+                pin.key = object.key.to_string();
+            }
             let manifest = service.chunk_catalog.get(&object)
                 .ok_or_else(|| refused("native pinned object is missing"))?;
             if manifest.deleted
@@ -660,7 +703,8 @@ pub(super) fn prepare(
         | Operation::CompleteStageRetirement(_)
         | Operation::ClosePin(_)
         | Operation::ExpirePin(_)
-        | Operation::ReleaseWriter(_) => {}
+        | Operation::ReleaseWriter(_)
+        | Operation::Name(_) => {}
         Operation::VerifyStageRetirement(_) => {
             return Err(invalid("stage retirement verification requires storage admission"));
         }
@@ -807,6 +851,52 @@ pub(crate) mod tests {
         disabled.cluster_features.raised = 0;
         assert!(prepare(&disabled, &groups, &begin_request("object"), 1 << 20, 1000).is_err());
     }
+    #[test]
+    fn native_names_are_gated_and_resolve_one_committed_identity() {
+        use crate::native_object_outcome::NativeNameMutation;
+        let mut service = crate::native_object_outcome_tests::service();
+        for (operation, now) in crate::native_object_outcome_tests::commands() {
+            NativeObjectChange::decide(&service, operation, now).unwrap().apply(&mut service).unwrap();
+        }
+        let object = service.chunk_catalog.iter().next().unwrap().0.clone();
+        let groups = super::super::ChunkGroupCatalog::default();
+        let request = |action, target: &str, identity, binding| NativeObjectRequest::mutation(
+            Operation::Name(NativeNameMutation {
+                action,
+                bucket: object.bucket.to_string(),
+                key: object.key.to_string(),
+                target_key: target.into(),
+                expected_identity: identity,
+                expected_binding: binding,
+            }),
+            0,
+        );
+        assert!(prepare(&service, &groups, &request(1, "", 0, 0), 8192, 2000).is_err());
+        service.cluster_features.raised |= crate::cluster_features::FEATURE_NATIVE_OBJECT_NAMES;
+        let (change, _) = prepare(&service, &groups, &request(1, "", 0, 0), 8192, 2001).unwrap();
+        change.apply(&mut service).unwrap();
+        let identity = service.placement_commit_index;
+        let (change, _) = prepare(&service, &groups, &request(2, "alias", identity, identity), 8192, 2002).unwrap();
+        change.apply(&mut service).unwrap();
+        let binding = service.placement_commit_index;
+        let (change, _) = prepare(&service, &groups, &request(3, "", identity, identity), 8192, 2003).unwrap();
+        change.apply(&mut service).unwrap();
+        let lookup = NativeObjectRequest::query(NativeObjectRead {
+            kind: 8,
+            bucket: object.bucket.to_string(),
+            key: "alias".into(),
+            ..Default::default()
+        });
+        let super::super::MetaReply::NativeObject(reply) = read(&service, &lookup, 8192, 2004).unwrap() else {
+            panic!("native name reply is missing");
+        };
+        let resolved = reply.name.unwrap();
+        assert_eq!(resolved.object_identity, identity);
+        assert_eq!(resolved.binding_position, binding);
+        assert_eq!(resolved.key, object.key.as_str());
+        assert_eq!(service.chunk_catalog.len(), 1);
+    }
+
     #[test]
     fn native_read_pin_captures_current_view_and_uses_the_leader_deadline() {
         let mut service = crate::native_object_outcome_tests::service();

@@ -137,6 +137,9 @@ fn native_object_process_node() {
         let mut guard = server.meta.lock().unwrap();
         guard.service.cluster_features.raised = crate::cluster_features::FEATURE_NATIVE_OBJECT_STATE
             | crate::cluster_features::FEATURE_UNIFIED_LOG_WRITERS;
+        if std::env::var_os("MATRIXOBJECT_TEST_NATIVE_NAMES").is_some() {
+            guard.service.cluster_features.raised |= crate::cluster_features::FEATURE_NATIVE_OBJECT_NAMES;
+        }
         guard.service.placement_commit_index = 1;
         guard.service.next_commit_index = 2;
         guard.service.invalidate_snapshot_export_cache();
@@ -1000,6 +1003,51 @@ fn native_checkpoint_recovers_pins_and_stages_across_leader_failover() {
     assert_eq!(client.read_range(&next, 0, 4).unwrap(), b"next");
     client.close_pin(&next).unwrap();
     client.close_pin(&pin).unwrap();
+}
+
+#[test]
+#[ignore = "requires native shared-name capability in the process fixture"]
+fn native_names_share_writes_and_pins_through_metadata_restart() {
+    assert!(std::env::var_os("MATRIXOBJECT_TEST_NATIVE_NAMES").is_some());
+    let mut cluster = Cluster::new();
+    let mut client = cluster.client();
+    let mut stage = client.begin("bucket", "source", "writer", [1; 32], 4, None, 120_000).unwrap();
+    let chunk = client.allocate(&mut stage, "native-group", 4).unwrap();
+    client.write_sealed_chunk(&stage, &chunk, b"base", [1; 16]).unwrap();
+    let base = client.publish(&stage, false).unwrap();
+    client.register_name("bucket", "source").unwrap();
+    let source = client.resolve_name("bucket", "source").unwrap();
+    client.link_name("bucket", "source", "alias", &source).unwrap();
+    let alias = client.resolve_name("bucket", "alias").unwrap();
+    assert_eq!(source.object_identity, alias.object_identity);
+    let old = client.pin("bucket", "alias", 120_000).unwrap();
+
+    let mut stage = client.begin("bucket", "alias", "writer", [2; 32], 4, Some(&base.manifest), 120_000).unwrap();
+    assert_eq!(stage.start.header().unwrap().key, "source");
+    assert!(client.begin("bucket", "source", "other", [3; 32], 4, Some(&base.manifest), 120_000).is_err());
+    let recovered = client.recover_stage("bucket", "alias", "writer", [2; 32]).unwrap();
+    assert_eq!(recovered.revision, stage.revision);
+    let chunk = client.allocate(&mut stage, "native-group", 4).unwrap();
+    client.write_sealed_chunk(&stage, &chunk, b"next", [2; 16]).unwrap();
+    let after = client.publish(&stage, false).unwrap();
+    assert_eq!(after.manifest.generation, base.manifest.generation + 1);
+    client.unlink_name("bucket", "source", &source).unwrap();
+
+    drop(client);
+    for node in &mut cluster.meta {
+        node.halt();
+    }
+    for node in &mut cluster.meta {
+        node.restart();
+    }
+    let mut client = cluster.client();
+    assert_eq!(client.resolve_name("bucket", "alias").unwrap(), alias);
+    assert!(client.pin("bucket", "source", 120_000).is_err());
+    assert_eq!(client.read_range(&old, 0, 4).unwrap(), b"base");
+    let current = client.pin("bucket", "alias", 120_000).unwrap();
+    assert_eq!(client.read_range(&current, 0, 4).unwrap(), b"next");
+    client.close_pin(&old).unwrap();
+    client.close_pin(&current).unwrap();
 }
 
 fn verify_native_drain(cluster: &Cluster, client: &mut NativeObjectClient) {

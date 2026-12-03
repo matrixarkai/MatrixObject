@@ -46,6 +46,8 @@ pub const FEATURE_UNIFIED_LOG_WRITERS: u64 = 1 << 6;
 pub const FEATURE_NATIVE_OBJECT_STATE: u64 = 1 << 7;
 /// Bits 8 through 15 are held for the gateway recovery records.
 pub const FEATURE_GATEWAY_RESERVED_MASK: u64 = 0xff << 8;
+/// Native public names that resolve to a shared stable object identity.
+pub const FEATURE_NATIVE_OBJECT_NAMES: u64 = 1 << 17;
 /// Every bit this build knows how to read.
 pub const SUPPORTED_FEATURES: u64 =
     FEATURE_COMPACT_APPEND | FEATURE_RESERVE_NEXT | FEATURE_CHUNK_MANIFEST | FEATURE_READ_GRACE

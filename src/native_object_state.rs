@@ -9,6 +9,7 @@ use crate::chunk_manifest::{
     CHUNK_KIND_LOG, MAX_CHUNK_EXTENTS,
 };
 use crate::initialized_log_manifest::{InitializedChunk, CHUNK_MANIFEST_INITIALIZED_FORMAT};
+use crate::native_object_names::{NameBinding, NativeNamesImage, NativeObjectNames};
 use crate::object_manifest::{frame, unframe};
 use crate::{ObjectError, ObjectId};
 use imbl::{OrdMap, OrdSet, Vector};
@@ -613,6 +614,7 @@ fn measure_native_pin_digest_reuse() {
 pub struct NativeObjectState {
     stages: OrdMap<u64, Arc<Stage>>,
     retired_stages: OrdMap<u64, RetiredStage>,
+    names: NativeObjectNames,
     owners: OrdMap<ObjectId, u64>,
     pins: OrdMap<u64, NativeReadPin>,
     pin_deadlines: OrdSet<(u64, u64)>,
@@ -637,6 +639,8 @@ struct StateImage {
     retained: Vec<ChunkManifest>,
     #[prost(message, repeated, tag = "7")]
     retired_stages: Vec<RetiredStageImage>,
+    #[prost(message, optional, tag = "9")]
+    names: Option<NativeNamesImage>,
 }
 impl NativeObjectState {
     pub fn has_physical_bindings(&self) -> bool {
@@ -741,6 +745,11 @@ impl NativeObjectState {
             return Err(corrupt(
                 "native state position exceeds the metadata commit position",
             ));
+        }
+        if self.names.anchors().any(|id| {
+            !catalog.get(id).is_some_and(|manifest| !manifest.deleted && manifest.initialized_log.is_some())
+        }) {
+            return Err(corrupt("native name anchors missing or uninitialized storage"));
         }
         let mut seen = Seen::new();
         for (_, manifest) in catalog.iter() {
@@ -881,6 +890,67 @@ impl NativeObjectState {
         }
         Ok(size)
     }
+    pub(crate) fn resolve_registered_name(&self, name: &ObjectId) -> Option<(NameBinding, &ObjectId)> {
+        self.names.resolve(name)
+    }
+
+    pub(crate) fn resolve_object_name(&self, name: ObjectId) -> Result<ObjectId, ObjectError> {
+        if let Some((_, anchor)) = self.names.resolve(&name) {
+            return Ok(anchor.clone());
+        }
+        if self.names.reserves(&name) {
+            return Err(refused("native object name was unlinked"));
+        }
+        Ok(name)
+    }
+
+    pub(crate) fn register_object_name(
+        &mut self,
+        anchor: ObjectId,
+        catalog: &ChunkCatalog,
+        position: u64,
+    ) -> Result<NameBinding, ObjectError> {
+        if !catalog.get(&anchor).is_some_and(|manifest| !manifest.deleted && manifest.initialized_log.is_some()) {
+            return Err(refused("native name requires a live initialized object"));
+        }
+        self.update_names(position, |names| names.register(anchor, position))
+    }
+
+    pub(crate) fn link_object_name(
+        &mut self,
+        source: &ObjectId,
+        expected: NameBinding,
+        destination: ObjectId,
+        position: u64,
+    ) -> Result<NameBinding, ObjectError> {
+        self.update_names(position, |names| names.link(source, expected, destination, position))
+    }
+
+    pub(crate) fn unlink_object_name(
+        &mut self,
+        name: &ObjectId,
+        expected: NameBinding,
+        position: u64,
+    ) -> Result<(), ObjectError> {
+        self.update_names(position, |names| names.unlink(name, expected))
+    }
+
+    fn update_names<T>(
+        &mut self,
+        position: u64,
+        change: impl FnOnce(&mut NativeObjectNames) -> Result<T, ObjectError>,
+    ) -> Result<T, ObjectError> {
+        let revision = self.next_revision(position)?;
+        let mut names = self.names.clone();
+        let result = change(&mut names)?;
+        let size = self.budget(self.names.encoded_bound(), names.encoded_bound())?;
+        self.names = names;
+        self.body_bytes = size;
+        self.revision = revision;
+        self.last_position = position;
+        Ok(result)
+    }
+
     fn expected(
         start: &NativeStageStart,
         object: &ObjectId,
@@ -1345,7 +1415,7 @@ impl NativeObjectState {
     }
     pub fn to_bytes(&self) -> Result<Vec<u8>, ObjectError> {
         let image = StateImage {
-            version: if self.has_physical_bindings() { 2 } else { 1 },
+            version: if !self.names.is_empty() { 4 } else if self.has_physical_bindings() { 2 } else { 1 },
             revision: self.revision,
             last_position: self.last_position,
             stages: self.stages.values().map(|s| s.image()).collect(),
@@ -1364,18 +1434,20 @@ impl NativeObjectState {
                     position: s.position,
                 })
                 .collect(),
+            names: (!self.names.is_empty()).then(|| self.names.image()),
         };
         frame(b"MONS", &image, MAX_IMAGE)
     }
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ObjectError> {
         let image: StateImage = unframe(b"MONS", bytes, MAX_IMAGE)?;
         let image_version = image.version;
-        if !matches!(image.version, 1 | 2)
+        if !matches!(image.version, 1 | 2 | 4)
             || image
                 .stages
                 .len()
                 .saturating_add(image.retired_stages.len())
                 > MAX_NATIVE_STAGES
+            || (image.version == 4) != image.names.is_some()
             || image.pins.len() > MAX_NATIVE_READ_PINS
             || image.retained.len() > MAX_NATIVE_READ_PINS
             || (image.last_position == 0) != (image.revision == 0)
@@ -1509,7 +1581,14 @@ impl NativeObjectState {
         if state.retained.values().any(|r| r.readers == 0) {
             return Err(corrupt("native state retains an unpinned generation"));
         }
-        if (image_version == 2) != state.has_physical_bindings() {
+        if let Some(names) = image.names {
+            state.names = NativeObjectNames::restore(names, state.last_position)?;
+            if state.names.is_empty() {
+                return Err(corrupt("native names image has no identities"));
+            }
+            state.body_bytes = state.budget(0, state.names.encoded_bound())?;
+        }
+        if image_version != 4 && (image_version == 2) != state.has_physical_bindings() {
             return Err(corrupt(
                 "native state version does not bind physical identities",
             ));

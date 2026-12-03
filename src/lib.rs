@@ -9,6 +9,7 @@ mod chunk_catalog_snapshot_tests;
 pub mod chunk_manifest;
 pub mod initialized_log_manifest;
 pub mod native_object_state;
+mod native_object_names;
 pub mod native_object_outcome;
 #[cfg(test)]
 mod native_object_state_tests;
