@@ -378,6 +378,16 @@ fn read_pins_share_retention_and_survive_overwrite_with_expected_deadline_remova
         &state.pinned_manifest(20, 2000).unwrap(),
         &state.pinned_manifest(21, 2000).unwrap()
     ));
+    let mut restored = NativeObjectState::from_bytes(&state.to_bytes().unwrap()).unwrap();
+    let mut after_restart = restored.pin(21).unwrap().clone();
+    after_restart.pin_id = 22;
+    after_restart.manifest_digest[0] ^= 1;
+    assert!(restored.open_pin(after_restart.clone(), &c, 2000).is_err());
+    after_restart.manifest_digest[0] ^= 1;
+    restored.open_pin(after_restart, &c, 2000).unwrap();
+    assert_eq!(restored.retained_count(), 1);
+    assert_eq!(restored.pin_count(), 3);
+
     let captured = state.clone();
     let s = start(30, Some(&old), 4);
     state.begin(s.clone(), &c, 1000).unwrap();
