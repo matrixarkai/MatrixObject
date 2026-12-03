@@ -434,18 +434,24 @@ fn journal_repair_replays_only_after_durable_install() {
 }
 
 #[test]
-fn large_missing_page_repair_replays_without_a_catalog_checkpoint() {
+fn missing_page_repair_replays_at_and_above_journal_limit() {
+    assert_large_missing_page_repair_replays(256 * 1024, true);
+    assert_large_missing_page_repair_replays(crate::durable_payload::MAX_EXTENT_BYTES, true);
+    assert_large_missing_page_repair_replays(crate::durable_payload::MAX_EXTENT_BYTES + 1, false);
+}
+
+fn assert_large_missing_page_repair_replays(length: usize, journaled: bool) {
     use crate::cluster::state_install::StateInstall;
 
     let dir = Directory::new();
     let path = dir.journal();
-    let payload: Vec<_> = (0..256 * 1024).map(|offset| if offset % 2 == 0 { 0 } else { 19 }).collect();
+    let payload: Vec<_> = (0..length).map(|offset| if offset % 2 == 0 { 0 } else { 19 }).collect();
     let mut source = MatrixReplicaService::new();
     source.set_keep_ec_sidecar(false);
     source.write_chunk(page(0), 0, &payload).unwrap();
     let head = source.head_chunk(&page(0)).unwrap();
     {
-        let replica = server(&path, 512, 2, 1 << 20, 32);
+        let replica = server(&path, 512, 2, 2 << 20, 32);
         let node = &replica.replica;
         let epoch = || {
             let node = node.lock().unwrap();
@@ -464,9 +470,13 @@ fn large_missing_page_repair_replays_without_a_catalog_checkpoint() {
             apply_install(append);
         }
         apply_install(StateInstall::command(3, token));
-        assert_eq!(epoch(), before);
+        if journaled {
+            assert_eq!(epoch(), before);
+        } else {
+            assert!(epoch() > before);
+        }
     }
-    let replica = server(&path, 512, 2, 1 << 20, 32);
+    let replica = server(&path, 512, 2, 2 << 20, 32);
     for (part, expected) in payload.chunks(32 * 1024).enumerate() {
         let actual = read(&replica.replica, 0, (part * 32 * 1024) as u64, expected.len() as u64);
         assert_eq!(actual.data.as_slice(), expected);
