@@ -214,6 +214,7 @@ use native_operation::Operation;
 struct NativeDraft {
     state: NativeObjectState,
     publication: Option<crate::chunk_catalog::PreparedChunkPublication>,
+    unlink: Option<(Option<crate::ObjectId>, u64)>,
     leases: crate::log_chunk_outcome::WriterLeaseTable,
 }
 fn reference(value: &NativeStageRef, before: u64) -> Result<(), ObjectError> {
@@ -565,6 +566,7 @@ impl NativeObjectChange {
         let mut draft = NativeDraft {
             state: service.native_objects.clone(),
             publication: None,
+            unlink: None,
             leases: service.writer_leases.clone(),
         };
         let catalog = &service.chunk_catalog;
@@ -588,13 +590,36 @@ impl NativeObjectChange {
                         }
                         draft.state.link_object_name(&id, command.expected(), target, after)?;
                     }
-                    3 => draft.state.unlink_object_name(&id, command.expected(), after)?,
+                    3 => {
+                        let removed = draft.state.unlink_object_name(&id, command.expected(), after, self.now_ms, catalog)?;
+                        if let Some(canonical) = &removed {
+                            if !service.cluster_features.has(crate::cluster_features::FEATURE_NATIVE_PARTIAL_REPLACEMENT)
+                                || draft.leases.get(&canonical.bucket, &canonical.key).is_some()
+                            {
+                                return Err(refused("final native unlink requires retirement capability and no writer lease"));
+                            }
+                        }
+                        if removed.is_some() || draft.state.is_unlinked_object_name(&id) {
+                            let revision = catalog.revision().checked_add(1)
+                                .ok_or_else(|| refused("chunk catalog revision exhausted"))?;
+                            draft.unlink = Some((removed, revision));
+                        }
+                    }
                     _ => unreachable!("name mutation already validated"),
                 }
             }
             Operation::Begin(command) => {
                 let start = command.start.as_ref().unwrap();
+                if start.kind == crate::native_object_state::STAGE_REPLACE_RANGE
+                    && (!service.cluster_features.has(crate::cluster_features::FEATURE_NATIVE_PARTIAL_REPLACEMENT)
+                        || command.expected_lease.is_some())
+                {
+                    return Err(refused("native partial replacement is disabled or its object has a writer lease"));
+                }
                 let id = start.header()?.object_id();
+                if draft.state.is_retired_object_anchor(&id) {
+                    return Err(refused("native object anchor has no remaining public name"));
+                }
                 if draft.state.resolve_registered_name(&id).is_some_and(|(_, anchor)| anchor != &id) {
                     return Err(invalid("native begin outcome must name its canonical object"));
                 }
@@ -674,6 +699,7 @@ impl NativeObjectChange {
                     manifest.clone(),
                     catalog,
                     admission,
+                    service.cluster_features.has(crate::cluster_features::FEATURE_NATIVE_PARTIAL_REPLACEMENT),
                 )?;
                 if manifest
                     .extents
@@ -715,12 +741,22 @@ impl NativeObjectChange {
                 command.expected_retirement,
                 after,
             )?,
-            Operation::CompleteStageRetirement(command) => draft.state.complete_retired_stage(
-                command.stage_id,
-                command.expected_retirement,
-                command.allocation_count,
-                after,
-            )?,
+            Operation::CompleteStageRetirement(command) => {
+                if draft.state.has_published_retirement(command.stage_id) {
+                    if command.allocation_count != 1 || !service.cluster_features.has(
+                        crate::cluster_features::FEATURE_NATIVE_PARTIAL_REPLACEMENT,
+                    ) {
+                        return Err(refused("invalid published retirement completion"));
+                    }
+                    draft.state.complete_published_retirement(
+                        command.stage_id, command.expected_retirement, catalog, after,
+                    )?;
+                } else {
+                    draft.state.complete_retired_stage(
+                        command.stage_id, command.expected_retirement, command.allocation_count, after,
+                    )?;
+                }
+            }
             Operation::VerifyStageRetirement(_) => {
                 return Err(invalid("storage verification is not a committed outcome"));
             }
@@ -810,6 +846,12 @@ impl NativeObjectChange {
         service.native_objects = draft.state;
         if let Some(publication) = draft.publication {
             service.chunk_catalog.install_publication(publication);
+        }
+        if let Some((id, revision)) = draft.unlink {
+            match id {
+                Some(id) => service.chunk_catalog.restore_entry(&id, None, revision),
+                None => service.chunk_catalog.advance_listing_revision(revision),
+            }
         }
         service.writer_leases = draft.leases;
         service.placement_commit_index = after;

@@ -49,6 +49,7 @@ pub struct NativeRetirementCheck {
 
 #[derive(Clone, Copy, PartialEq, Eq, Message)]
 pub struct NativeRetirementCursor {
+    /// A replaced published extent uses its own allocation identity as the retirement key.
     #[prost(uint64, tag = "1")]
     pub stage_id: u64,
     #[prost(uint64, tag = "2")]
@@ -220,7 +221,7 @@ impl NativeObjectRequest {
                 && position_shape
                 && read.retirement_cursor.is_some_and(|cursor| {
                     cursor.allocation_id == 0
-                        || (cursor.stage_id != 0 && cursor.allocation_id > cursor.stage_id)
+                        || (cursor.stage_id != 0 && cursor.allocation_id >= cursor.stage_id)
                 });
             let valid = match &read.retirement {
                 Some(check) => {
@@ -230,7 +231,7 @@ impl NativeObjectRequest {
                         && named
                         && read.holder.is_empty()
                         && read.request_nonce.is_empty()
-                        && check.allocation_id > read.stage_id
+                        && check.allocation_id >= read.stage_id
                         && check.retirement_position > check.allocation_id
                         && check.chunk_generation != 0
                         && check.writer_epoch != 0
@@ -319,6 +320,9 @@ pub(super) fn read(
         .as_ref()
         .ok_or_else(|| invalid("native query required"))?;
     let state = &service.native_objects;
+    let published_retirement = service.cluster_features.has(
+        crate::cluster_features::FEATURE_NATIVE_PARTIAL_REPLACEMENT,
+    );
     let mut result = reply(service, now);
     match command.kind {
         1 => {
@@ -351,9 +355,14 @@ pub(super) fn read(
         4 => {}
         5 => {
             let check = command.retirement.as_ref().unwrap();
-            let confirmed = state
-                .retired_allocation(command.stage_id, check.retirement_position, check.allocation_id)
-                .and_then(|chunk| chunk.initialization.as_ref())
+            let allocation = if command.stage_id == check.allocation_id && published_retirement {
+                state.eligible_published_retirement(check.allocation_id, &service.chunk_catalog)
+                    .filter(|entry| entry.position == check.retirement_position)
+                    .and_then(|entry| entry.chunk.as_ref())
+            } else {
+                state.retired_allocation(command.stage_id, check.retirement_position, check.allocation_id)
+            };
+            let confirmed = allocation.and_then(|chunk| chunk.initialization.as_ref())
                 .is_some_and(|binding| {
                     binding.chunk_generation == check.chunk_generation
                         && binding.writer_epoch == check.writer_epoch
@@ -365,8 +374,17 @@ pub(super) fn read(
         }
         6 => {
             let after = command.retirement_cursor.unwrap();
-            result.retirement_entry = state
-                .next_retired_allocation(after.stage_id, after.allocation_id)
+            let staged = state.next_retired_allocation(after.stage_id, after.allocation_id);
+            let published = if published_retirement {
+                state.next_published_retirement(after.stage_id, after.allocation_id == 0, &service.chunk_catalog)
+            } else {
+                None
+            };
+            let entry = match (staged, published) {
+                (Some(staged), Some(published)) => Some(if staged.0 < published.0 { staged } else { published }),
+                (staged, published) => staged.or(published),
+            };
+            result.retirement_entry = entry
                 .map(|(stage_id, retirement_position, chunk)| NativeRetirementEntry {
                     cursor: Some(NativeRetirementCursor {
                         stage_id,
@@ -511,7 +529,9 @@ pub(super) fn prepare(
                 ));
             }
             command.expected_lease = service.writer_leases.get(&header.bucket, &header.key);
-            header.modified_ms = now;
+            if start.kind != crate::native_object_state::STAGE_REPLACE_RANGE {
+                header.modified_ms = now;
+            }
             start.stage_id = after;
             start.writer_epoch = after;
             start.created_ms = now;
@@ -592,6 +612,10 @@ pub(super) fn prepare(
             extent.chunk_id = id;
             binding.chunk_generation = 1;
             binding.writer_epoch = start.writer_epoch;
+            if start.kind == crate::native_object_state::STAGE_REPLACE_RANGE {
+                binding.extent_index = service.native_objects.next_extent_index(start.stage_id)
+                    .ok_or_else(|| refused("native replacement stage is missing"))?;
+            }
             let mut prefix = ring::digest::Context::new(&ring::digest::SHA256);
             prefix.update(b"MONATIVE-MEMBER-BIRTH1");
             prefix.update(&start.stage_id.to_le_bytes());

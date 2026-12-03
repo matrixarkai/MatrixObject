@@ -67,6 +67,7 @@ pub(crate) fn start(id: u64, before: Option<&ChunkManifest>, target: u64) -> Nat
         request_nonce: vec![9; 32],
         target_length: target,
         base_length: 0,
+        replace_end: 0,
     };
     let birth = s.replacement_incarnation().unwrap();
     s.header
@@ -778,6 +779,172 @@ fn snapshot_keeps_shared_extents_readable_in_a_pinned_generation() {
 }
 
 #[test]
+fn sealed_partial_replacement_preserves_prefix_suffix_and_pinned_view() {
+    let initial = start(10, None, 12);
+    let mut old = publication(&initial, &[
+        chunk(&initial, 11, 0, 4, 0),
+        chunk(&initial, 12, 4, 4, 1),
+        chunk(&initial, 13, 8, 4, 2),
+    ]);
+    old.extents.last_mut().unwrap().flags = CHUNK_FLAG_SEALED;
+    let mut catalog = ChunkCatalog::default();
+    catalog.apply(&ChunkOutcome::decide(None, old.clone()).unwrap()).unwrap();
+    let mut state = NativeObjectState::default();
+    state.open_pin(NativeReadPin {
+        pin_id: 14,
+        bucket: old.bucket.clone(),
+        key: old.key.clone(),
+        generation: old.generation,
+        manifest_digest: hash(&old),
+        expires_at_ms: 10_000,
+    }, &catalog, 1000).unwrap();
+
+    let mut stage = start(15, Some(&old), old.length);
+    stage.kind = STAGE_REPLACE_RANGE;
+    stage.base_length = 4;
+    stage.replace_end = 8;
+    stage.header.as_mut().unwrap().initialized_log.as_mut().unwrap().object_incarnation =
+        old.initialized_log.as_ref().unwrap().object_incarnation.clone();
+    let mut unaligned = stage.clone();
+    unaligned.replace_end = 9;
+    assert!(state.begin(unaligned, &catalog, 1000).is_err());
+    state.begin(stage.clone(), &catalog, 1000).unwrap();
+    let oversized = chunk(&stage, 16, 4, 5, 1);
+    assert!(state.extend(15, 15, "writer", 1001, oversized).is_err());
+    let left = chunk(&stage, 16, 4, 2, 1);
+    let right = chunk(&stage, 17, 6, 2, 2);
+    state.extend(15, 15, "writer", 1001, left.clone()).unwrap();
+    state.extend(15, 16, "writer", 1002, right.clone()).unwrap();
+    let mut state = NativeObjectState::from_bytes(&state.to_bytes().unwrap()).unwrap();
+
+    let mut next = old.clone();
+    next.generation += 1;
+    next.extents.splice(1..2, [&left, &right].map(|part| {
+        let mut extent = part.extent.clone().unwrap();
+        extent.flags = CHUNK_FLAG_SEALED;
+        extent
+    }));
+    let bindings = &mut next.initialized_log.as_mut().unwrap().chunks;
+    bindings.splice(1..2, [&left, &right].map(|part| part.initialization.clone().unwrap()));
+    bindings[3].extent_index = 3;
+
+    let mut changed_suffix = next.clone();
+    changed_suffix.extents[3].chunk_id += 1;
+    assert!(state.publish(15, 17, "writer", 1003, 18, changed_suffix, &mut catalog).is_err());
+    state.publish(15, 17, "writer", 1003, 18, next.clone(), &mut catalog).unwrap();
+    assert_eq!(catalog.get(&old.object_id()).unwrap().as_ref(), &next);
+    assert_eq!(state.pinned_manifest(14, 1004).unwrap().as_ref(), &old);
+    let mut state = NativeObjectState::from_bytes(&state.to_bytes().unwrap()).unwrap();
+    state.validate_snapshot(&catalog, 18).unwrap();
+    assert!(state.eligible_published_retirement(12, &catalog).is_none());
+    assert!(state.next_published_retirement(0, false, &catalog).is_none());
+    assert!(state.complete_published_retirement(12, 18, &catalog, 19).is_err());
+    state.close_pin(14, 10_000, 19).unwrap();
+    let retired = state.eligible_published_retirement(12, &catalog).unwrap();
+    assert_eq!(retired.position, 18);
+    assert_eq!(retired.chunk.as_ref().unwrap().extent.as_ref(), Some(&old.extents[1]));
+    assert!(state.eligible_published_retirement(11, &catalog).is_none());
+    assert!(state.eligible_published_retirement(13, &catalog).is_none());
+    assert_eq!(state.next_published_retirement(0, false, &catalog).unwrap().0, 12);
+    assert!(state.next_published_retirement(12, false, &catalog).is_none());
+    assert!(state.complete_published_retirement(12, 17, &catalog, 20).is_err());
+    state.complete_published_retirement(12, 18, &catalog, 20).unwrap();
+    let restored = NativeObjectState::from_bytes(&state.to_bytes().unwrap()).unwrap();
+    assert!(restored.next_published_retirement(0, false, &catalog).is_none());
+}
+
+#[test]
+fn full_native_replacement_retires_sealed_storage_after_the_pin_closes() {
+    let initial = start(10, None, 4);
+    let mut original = publication(&initial, &[chunk(&initial, 11, 0, 4, 0)]);
+    original.extents[0].flags = CHUNK_FLAG_SEALED;
+    let mut catalog = ChunkCatalog::default();
+    catalog.apply(&ChunkOutcome::decide(None, original.clone()).unwrap()).unwrap();
+    let mut state = NativeObjectState::default();
+    state.open_pin(NativeReadPin {
+        pin_id: 12,
+        bucket: original.bucket.clone(),
+        key: original.key.clone(),
+        generation: original.generation,
+        manifest_digest: hash(&original),
+        expires_at_ms: 10_000,
+    }, &catalog, 1000).unwrap();
+    let stage = start(13, Some(&original), 4);
+    let replacement = chunk(&stage, 14, 0, 4, 0);
+    state.begin(stage.clone(), &catalog, 1000).unwrap();
+    state.extend(13, 13, "writer", 1001, replacement.clone()).unwrap();
+    let next = publication(&stage, &[replacement]);
+    let outcome = state.prepare_publish(13, 14, "writer", 1002, 15, next,
+        &catalog, None, true).unwrap().unwrap();
+    catalog.install_publication(outcome);
+    assert_eq!(state.pinned_manifest(12, 1003).unwrap().as_ref(), &original);
+    assert!(state.eligible_published_retirement(11, &catalog).is_none());
+    let mut state = NativeObjectState::from_bytes(&state.to_bytes().unwrap()).unwrap();
+    state.validate_snapshot(&catalog, 15).unwrap();
+    state.close_pin(12, 10_000, 16).unwrap();
+    assert_eq!(state.next_published_retirement(0, false, &catalog).unwrap().0, 11);
+    assert!(state.eligible_published_retirement(14, &catalog).is_none());
+}
+
+#[test]
+fn final_native_name_unlink_retires_sealed_storage_after_the_pin_closes() {
+    let initial = start(10, None, 8);
+    let mut manifest = publication(&initial, &[
+        chunk(&initial, 11, 0, 4, 0),
+        chunk(&initial, 12, 4, 4, 1),
+    ]);
+    manifest.extents[1].flags = CHUNK_FLAG_SEALED;
+    let id = manifest.object_id();
+    let mut catalog = ChunkCatalog::default();
+    catalog.apply(&ChunkOutcome::decide(None, manifest.clone()).unwrap()).unwrap();
+    let mut state = NativeObjectState::default();
+    let binding = state.register_object_name(id.clone(), &catalog, 13).unwrap();
+    let mut held = manifest.clone();
+    held.legal_hold = true;
+    let mut held_catalog = ChunkCatalog::default();
+    held_catalog.apply(&ChunkOutcome::decide(None, held).unwrap()).unwrap();
+    let before_unlink = state.to_bytes().unwrap();
+    assert!(matches!(state.unlink_object_name(&id, binding, 14, 1000, &held_catalog),
+        Err(crate::ObjectError::PreconditionFailed(_))));
+    assert_eq!(state.to_bytes().unwrap(), before_unlink);
+    assert_eq!(state.resolve_object_name(id.clone()).unwrap(), id);
+    state.open_pin(NativeReadPin {
+        pin_id: 14,
+        bucket: manifest.bucket.clone(),
+        key: manifest.key.clone(),
+        generation: manifest.generation,
+        manifest_digest: hash(&manifest),
+        expires_at_ms: 10_000,
+    }, &catalog, 1000).unwrap();
+
+    let canonical = state.unlink_object_name(&id, binding, 15, 1001, &catalog).unwrap().unwrap();
+    assert_eq!(canonical, id);
+    catalog.restore_entry(&canonical, None, catalog.revision() + 1);
+    let mut restored = NativeObjectState::from_bytes(&state.to_bytes().unwrap()).unwrap();
+    restored.validate_snapshot(&catalog, 15).unwrap();
+    assert!(restored.is_retired_object_anchor(&id));
+    assert!(restored.resolve_object_name(id.clone()).is_err());
+    assert_eq!(restored.pinned_manifest(14, 1001).unwrap().as_ref(), &manifest);
+    assert!(restored.eligible_published_retirement(11, &catalog).is_none());
+    assert!(restored.eligible_published_retirement(12, &catalog).is_none());
+    restored.close_pin(14, 10_000, 16).unwrap();
+    assert!(!restored.is_retired_object_anchor(&id));
+    assert_eq!(restored.resolve_object_name(id.clone()).unwrap(), id);
+    assert_eq!(restored.next_published_retirement(0, false, &catalog).unwrap().0, 11);
+    assert_eq!(restored.next_published_retirement(11, false, &catalog).unwrap().0, 12);
+    let replacement = start(17, None, 4);
+    let extent = chunk(&replacement, 18, 0, 4, 0);
+    restored.begin(replacement.clone(), &catalog, 1002).unwrap();
+    restored.extend(17, 17, "writer", 1003, extent.clone()).unwrap();
+    restored.publish(17, 18, "writer", 1004, 19, publication(&replacement, &[extent]), &mut catalog).unwrap();
+    let next_binding = restored.register_object_name(id.clone(), &catalog, 20).unwrap();
+    assert_ne!(next_binding.object_identity, binding.object_identity);
+    assert!(restored.unlink_object_name(&id, binding, 21, 1005, &catalog).is_err());
+    assert!(restored.eligible_published_retirement(11, &catalog).is_some());
+    assert!(restored.eligible_published_retirement(18, &catalog).is_none());
+}
+
+#[test]
 fn native_names_roundtrip_with_native_snapshot_and_keep_their_anchor() {
     let catalog = catalog();
     let canonical = old_manifest().object_id();
@@ -785,7 +952,7 @@ fn native_names_roundtrip_with_native_snapshot_and_keep_their_anchor() {
     let mut state = NativeObjectState::default();
     let primary = state.register_object_name(canonical.clone(), &catalog, 10).unwrap();
     let binding = state.link_object_name(&canonical, primary, alias.clone(), 11).unwrap();
-    state.unlink_object_name(&canonical, primary, 12).unwrap();
+    assert!(state.unlink_object_name(&canonical, primary, 12, 1001, &catalog).unwrap().is_none());
     let encoded = state.to_bytes().unwrap();
     assert!(state.image_size_bound() >= encoded.len());
     let reopened = NativeObjectState::from_bytes(&encoded).unwrap();
@@ -795,6 +962,13 @@ fn native_names_roundtrip_with_native_snapshot_and_keep_their_anchor() {
     assert_eq!(reopened.resolve_object_name(alias.clone()).unwrap(), canonical);
     assert!(reopened.validate_snapshot(&ChunkCatalog::default(), 12).is_err());
     assert_eq!(reopened.to_bytes().unwrap(), encoded);
+    let mut service = native_service();
+    service.chunk_catalog = catalog;
+    service.native_objects = reopened;
+    service.placement_commit_index = 12;
+    assert!(service.export_snapshot().to_bytes().is_err());
+    service.cluster_features.raised |= crate::cluster_features::FEATURE_NATIVE_OBJECT_NAMES;
+    service.export_snapshot().to_bytes().unwrap();
 }
 
 pub(crate) fn many_extent_manifest() -> ChunkManifest {

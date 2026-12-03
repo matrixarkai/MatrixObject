@@ -316,6 +316,14 @@ impl ChunkCatalog {
     /// one bucket after a key, or (cursor version 3) of every bucket after a bucket and key. The
     /// revision stands in for a listing that must not straddle a change.
     pub fn list_page(&self, request: &crate::object_manifest::ManifestListRequest) -> Result<crate::object_manifest::ManifestListPage, ObjectError> {
+        self.list_visible_page(request, |_| true)
+    }
+
+    pub(crate) fn list_visible_page(
+        &self,
+        request: &crate::object_manifest::ManifestListRequest,
+        visible: impl Fn(&ObjectId) -> bool,
+    ) -> Result<crate::object_manifest::ManifestListPage, ObjectError> {
         use crate::object_manifest::{ManifestListPage, ManifestSummary};
         request.validate()?;
         let revision = u128::from(self.revision).to_be_bytes();
@@ -329,7 +337,8 @@ impl ChunkCatalog {
         let mut values = self
             .objects
             .range((std::ops::Bound::Excluded(start), std::ops::Bound::Unbounded))
-            .take_while(|(id, _)| request.version == 3 || id.bucket.as_str() == request.bucket);
+            .take_while(|(id, _)| request.version == 3 || id.bucket.as_str() == request.bucket)
+            .filter(|(id, _)| visible(id));
         let entries = values
             .by_ref()
             .take(request.limit as usize)
@@ -348,6 +357,11 @@ impl ChunkCatalog {
             has_more: values.next().is_some(),
             revision: if request.version >= 2 { revision.to_vec() } else { Vec::new() },
         })
+    }
+
+    pub(crate) fn advance_listing_revision(&mut self, revision: u64) {
+        debug_assert_eq!(self.revision.checked_add(1), Some(revision));
+        self.revision = revision;
     }
 
     /// Exact frame size, without traversing manifests or allocating a catalog image.

@@ -51,6 +51,7 @@ fn authenticated_retirement_verifies_each_member_before_completion() {
         stores.push(store);
     }
     let mut service = crate::native_object_outcome_tests::service();
+    service.cluster_features.raised |= crate::cluster_features::FEATURE_NATIVE_PARTIAL_REPLACEMENT;
     for (mut operation, now) in crate::native_object_outcome_tests::commands()
         .into_iter()
         .take(2)
@@ -133,6 +134,7 @@ fn authenticated_retirement_verifies_each_member_before_completion() {
                 tls: Some(tls.clone()),
                 capacity_bytes: CAPACITY,
                 max_pages: MAX_PAGES,
+                publication_writes: true,
                 ..Default::default()
             },
             &directory.join("replica.journal"),
@@ -160,7 +162,7 @@ fn authenticated_retirement_verifies_each_member_before_completion() {
     metadata
         .seed_chunk_groups(
             ChunkGroupCatalog::new(vec![ChunkGroupConfig {
-                placement_id: group_name,
+                placement_id: group_name.clone(),
                 failure_domain: "local".into(),
                 identity: Some(ChunkGroupIdentity {
                     version: 3,
@@ -289,7 +291,57 @@ fn authenticated_retirement_verifies_each_member_before_completion() {
     last.retire_native_allocation(2, &checks[2]).unwrap();
     drop(last);
 
-    // All members have fenced the allocation. Restart the metadata server
+    // A published extent stays reachable until the old generation's pin closes.
+    let mut object_client = crate::cluster::native_object_client::NativeObjectClient::new(
+        RemoteMetaClient::connect(&endpoint.to_string(), &options).unwrap(),
+        replica_options.clone(),
+    );
+    let mut stage = object_client.begin(
+        "bucket", "retirement-range", "writer", [2; 32], 12, None, 120_000,
+    ).unwrap();
+    for (index, data) in [b"left", b"prev", b"last"].into_iter().enumerate() {
+        let chunk = object_client.allocate(&mut stage, &group_name, 4).unwrap();
+        object_client.write_sealed_chunk(&stage, &chunk, data, [index as u8 + 2; 16]).unwrap();
+    }
+    let previous = object_client.publish(&stage, false).unwrap();
+    let pin = object_client.pin("bucket", "retirement-range", 120_000).unwrap();
+    let mut stage = object_client.begin_partial_replacement(
+        &previous.manifest, 4..8, "writer", [3; 32], 120_000,
+    ).unwrap();
+    let swapped = object_client.allocate(&mut stage, &group_name, 4).unwrap();
+    object_client.write_sealed_chunk(&stage, &swapped, b"next", [5; 16]).unwrap();
+    object_client.publish_partial_replacement(&stage, &previous.manifest).unwrap();
+
+    assert!(client.next_native_retirement(cursor).unwrap().is_none());
+    assert_eq!(object_client.read_range(&pin, 0, 12).unwrap(), b"leftprevlast");
+    object_client.close_pin(&pin).unwrap();
+    let published = client.next_native_retirement(cursor).unwrap().unwrap();
+    let retired = published.cursor.unwrap();
+    assert_eq!(retired.stage_id, retired.allocation_id);
+    let old_middle = &previous.manifest.extents[1];
+    assert_eq!(
+        crate::object_manifest::chunk_identity_of_index(retired.allocation_id),
+        (old_middle.volume_id, old_middle.chunk_id),
+    );
+    assert!(client.advance_native_retirement(retired.stage_id, published.retirement_position).is_err());
+    client.apply_native_retirement_members(&published, &replica_options).unwrap();
+    assert!(!client.advance_native_retirement(retired.stage_id, published.retirement_position).unwrap());
+    assert!(client.advance_native_retirement(retired.stage_id, published.retirement_position).unwrap());
+    assert!(client.next_native_retirement(cursor).unwrap().is_none());
+    for directory in &directories {
+        for (index, extent) in previous.manifest.extents.iter().enumerate() {
+            let path = directory.join(format!(
+                "logchunks/{:016x}-{:016x}.log", extent.volume_id, extent.chunk_id,
+            ));
+            assert_eq!(path.exists(), index != 1, "unexpected retirement at extent {index}");
+        }
+    }
+    let pin = object_client.pin("bucket", "retirement-range", 120_000).unwrap();
+    assert_eq!(object_client.read_range(&pin, 0, 12).unwrap(), b"leftnextlast");
+    object_client.close_pin(&pin).unwrap();
+    drop(object_client);
+
+    // All members have fenced the original staged allocation. Restart the metadata server
     // before committing completion, then rediscover and verify the same work.
     drop(client);
     stop.stop();

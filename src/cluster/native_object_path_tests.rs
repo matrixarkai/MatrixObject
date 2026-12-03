@@ -137,6 +137,10 @@ fn native_object_process_node() {
         let mut guard = server.meta.lock().unwrap();
         guard.service.cluster_features.raised = crate::cluster_features::FEATURE_NATIVE_OBJECT_STATE
             | crate::cluster_features::FEATURE_UNIFIED_LOG_WRITERS;
+        if std::env::var_os("MATRIXOBJECT_TEST_NATIVE_PARTIAL_REPLACEMENT").is_some() {
+            guard.service.cluster_features.raised |=
+                crate::cluster_features::FEATURE_NATIVE_PARTIAL_REPLACEMENT;
+        }
         if std::env::var_os("MATRIXOBJECT_TEST_NATIVE_NAMES").is_some() {
             guard.service.cluster_features.raised |= crate::cluster_features::FEATURE_NATIVE_OBJECT_NAMES;
         }
@@ -1006,6 +1010,117 @@ fn native_checkpoint_recovers_pins_and_stages_across_leader_failover() {
 }
 
 #[test]
+#[ignore = "requires native partial replacement capability in the process fixture"]
+fn native_partial_replacement_publishes_only_changed_chunks() {
+    assert!(std::env::var_os("MATRIXOBJECT_TEST_NATIVE_PARTIAL_REPLACEMENT").is_some());
+    let cluster = Cluster::new();
+    let mut client = cluster.client();
+    let mut stage = client.begin("bucket", "partial-object", "writer", [1; 32], 12, None, 120_000).unwrap();
+    for (index, part) in [b"left", b"prev", b"last"].into_iter().enumerate() {
+        let chunk = client.allocate(&mut stage, "native-group", 4).unwrap();
+        client.write_sealed_chunk(&stage, &chunk, part, [index as u8 + 1; 16]).unwrap();
+    }
+    let before = client.publish(&stage, false).unwrap();
+    let old = client.pin("bucket", "partial-object", 120_000).unwrap();
+    let mut stage = client.begin_partial_replacement(&before.manifest, 4..8, "writer", [2; 32], 120_000).unwrap();
+    let chunk = client.allocate(&mut stage, "native-group", 4).unwrap();
+    client.write_sealed_chunk(&stage, &chunk, b"next", [4; 16]).unwrap();
+    let stage = client.recover_stage("bucket", "partial-object", "writer", [2; 32]).unwrap();
+    let after = client.publish_partial_replacement(&stage, &before.manifest).unwrap();
+    assert_eq!(before.manifest.extents[0], after.manifest.extents[0]);
+    assert_eq!(before.manifest.extents[2], after.manifest.extents[2]);
+    assert_ne!(before.manifest.extents[1], after.manifest.extents[1]);
+    assert_eq!(client.read_range(&old, 0, 12).unwrap(), b"leftprevlast");
+    let current = client.pin("bucket", "partial-object", 120_000).unwrap();
+    assert_eq!(client.read_range(&current, 0, 12).unwrap(), b"leftnextlast");
+    let mut overwrite = client.begin_sealed_overwrite(&current, 3, 4, "writer", [3; 32], 120_000).unwrap();
+    client.write_sealed_overwrite(&current, &mut overwrite, 3, b"1234", "native-group").unwrap();
+    let overwrite = client.recover_stage("bucket", "partial-object", "writer", [3; 32]).unwrap();
+    let changed = client.publish_partial_replacement(&overwrite, &current.manifest).unwrap();
+    assert_eq!(changed.manifest.extents[2], current.manifest.extents[2]);
+    let latest = client.pin("bucket", "partial-object", 120_000).unwrap();
+    assert_eq!(client.read_range(&latest, 0, 12).unwrap(), b"lef1234tlast");
+    assert_eq!(client.read_range(&current, 0, 12).unwrap(), b"leftnextlast");
+    client.close_pin(&latest).unwrap();
+    client.close_pin(&old).unwrap();
+    client.close_pin(&current).unwrap();
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "release-mode comparison of full and partial sealed object replacement"]
+fn measure_native_partial_replacement() {
+    assert!(std::env::var_os("MATRIXOBJECT_TEST_NATIVE_PARTIAL_REPLACEMENT").is_some());
+    const PAIRS: usize = 24;
+    const CHUNKS: usize = 8;
+    const CHUNK_SIZE: usize = 16 * 1024;
+    const PATCH: usize = 3;
+    let base = [11; CHUNK_SIZE];
+    let changed = [22; CHUNK_SIZE];
+    let cluster = Cluster::new();
+    let mut client = cluster.client();
+    let mut samples = [[Duration::ZERO; PAIRS]; 2];
+    let mut totals = [[0u64; 4]; 2];
+    let write = |client: &mut NativeObjectClient, stage: &mut _, part: &[u8], index: usize| {
+        let chunk = client.allocate(stage, "native-group", CHUNK_SIZE as u64).unwrap();
+        client.write_sealed_chunk(stage, &chunk, part, [index as u8 + 1; 16]).unwrap();
+    };
+    for pair in 0..PAIRS {
+        let originals = [0, 1].map(|mode| {
+            let key = format!("replacement-{pair:03}-{mode}");
+            let mut stage = client.begin("bucket", &key, "writer", [1; 32],
+                (CHUNKS * CHUNK_SIZE) as u64, None, 120_000).unwrap();
+            for index in 0..CHUNKS {
+                write(&mut client, &mut stage, &base, index);
+            }
+            client.publish(&stage, false).unwrap().manifest
+        });
+        for mode in [pair % 2, 1 - pair % 2] {
+            let original = &originals[mode];
+            let range = (PATCH * CHUNK_SIZE) as u64..((PATCH + 1) * CHUNK_SIZE) as u64;
+            let before = cluster_write_bytes(&cluster);
+            allocation_measurement::start();
+            let begin = Instant::now();
+            let published = if mode == 0 {
+                let mut stage = client.begin(&original.bucket, &original.key, "writer", [2; 32],
+                    original.length, Some(original), 120_000).unwrap();
+                for index in 0..CHUNKS {
+                    let part = if index == PATCH { &changed } else { &base };
+                    write(&mut client, &mut stage, part, index);
+                }
+                client.publish(&stage, false).unwrap()
+            } else {
+                let mut stage = client.begin_partial_replacement(original, range.clone(), "writer",
+                    [2; 32], 120_000).unwrap();
+                write(&mut client, &mut stage, &changed, PATCH);
+                client.publish_partial_replacement(&stage, original).unwrap()
+            };
+            samples[mode][pair] = begin.elapsed();
+            let (calls, allocated) = allocation_measurement::finish();
+            let after = cluster_write_bytes(&cluster);
+            totals[mode][0] += calls;
+            totals[mode][1] += allocated;
+            totals[mode][2] += after.0 - before.0;
+            totals[mode][3] += after.1 - before.1;
+            assert_eq!(published.manifest.length, original.length);
+            assert_eq!(published.manifest.extents.len(), CHUNKS);
+            for (index, (old, new)) in original.extents.iter().zip(&published.manifest.extents).enumerate() {
+                assert_eq!(old == new, mode == 1 && index != PATCH);
+            }
+            let pin = client.pin(&original.bucket, &original.key, 120_000).unwrap();
+            assert_eq!(client.read_range(&pin, range.start, CHUNK_SIZE).unwrap(), changed);
+            client.close_pin(&pin).unwrap();
+        }
+    }
+    for (mode, label) in ["full", "partial"].into_iter().enumerate() {
+        samples[mode].sort_unstable();
+        let [calls, allocated, data, metadata] = totals[mode];
+        eprintln!("NATIVE_REPLACEMENT mode={label} pairs={PAIRS} changed_B={} p95_ns={} allocations={calls} allocated_B={allocated} data_B={data} metadata_B={metadata}",
+            PAIRS * CHUNK_SIZE, samples[mode][(PAIRS * 95).div_ceil(100) - 1].as_nanos());
+    }
+}
+
+#[test]
 #[ignore = "requires native shared-name capability in the process fixture"]
 fn native_names_share_writes_and_pins_through_metadata_restart() {
     assert!(std::env::var_os("MATRIXOBJECT_TEST_NATIVE_NAMES").is_some());
@@ -1031,7 +1146,28 @@ fn native_names_share_writes_and_pins_through_metadata_restart() {
     client.write_sealed_chunk(&stage, &chunk, b"next", [2; 16]).unwrap();
     let after = client.publish(&stage, false).unwrap();
     assert_eq!(after.manifest.generation, base.manifest.generation + 1);
+    let endpoints: Vec<_> = cluster.meta.iter().map(|node| node.address.clone()).collect();
+    let mut legacy = RemoteMetaClient::connect_raft_catalog(&endpoints, 71, &MetaClientOptions::default()).unwrap();
+    assert_eq!(legacy.read_chunk_manifest("bucket", "source").unwrap(), after.manifest);
+    let listing = crate::object_manifest::ManifestListRequest {
+        version: 2,
+        bucket: "bucket".into(),
+        after: String::new(),
+        limit: 8,
+        expected_revision: Vec::new(),
+        after_bucket: String::new(),
+    };
+    let before_unlink = legacy.list_chunk_manifests(listing.clone()).unwrap();
+    assert!(before_unlink.entries.iter().any(|entry| entry.key == "source"));
     client.unlink_name("bucket", "source", &source).unwrap();
+    assert!(matches!(legacy.read_chunk_manifest("bucket", "source"), Err(crate::ObjectError::NotFound(_))));
+    let stale_listing = crate::object_manifest::ManifestListRequest {
+        expected_revision: before_unlink.revision,
+        ..listing.clone()
+    };
+    assert!(matches!(legacy.list_chunk_manifests(stale_listing), Err(crate::ObjectError::PreconditionFailed(_))));
+    assert!(legacy.list_chunk_manifests(listing).unwrap().entries.is_empty());
+    drop(legacy);
 
     drop(client);
     for node in &mut cluster.meta {
@@ -1046,6 +1182,23 @@ fn native_names_share_writes_and_pins_through_metadata_restart() {
     assert_eq!(client.read_range(&old, 0, 4).unwrap(), b"base");
     let current = client.pin("bucket", "alias", 120_000).unwrap();
     assert_eq!(client.read_range(&current, 0, 4).unwrap(), b"next");
+    if std::env::var_os("MATRIXOBJECT_TEST_NATIVE_PARTIAL_REPLACEMENT").is_some() {
+        client.unlink_name("bucket", "alias", &alias).unwrap();
+        assert!(client.resolve_name("bucket", "alias").is_err());
+        assert!(client.pin("bucket", "alias", 120_000).is_err());
+        drop(client);
+        for node in &mut cluster.meta {
+            node.halt();
+        }
+        for node in &mut cluster.meta {
+            node.restart();
+        }
+        client = cluster.client();
+        assert!(client.resolve_name("bucket", "alias").is_err());
+        assert!(client.pin("bucket", "source", 120_000).is_err());
+        assert_eq!(client.read_range(&old, 0, 4).unwrap(), b"base");
+        assert_eq!(client.read_range(&current, 0, 4).unwrap(), b"next");
+    }
     client.close_pin(&old).unwrap();
     client.close_pin(&current).unwrap();
 }

@@ -368,7 +368,7 @@ impl RemoteMetaClient {
         let cursor = entry.cursor.ok_or_else(invalid)?;
         let chunk_matches = match &entry.chunk {
             None => cursor.allocation_id == 0,
-            Some(chunk) => cursor.allocation_id > cursor.stage_id
+            Some(chunk) => cursor.stage_id != 0 && cursor.allocation_id >= cursor.stage_id
                 && cursor.allocation_id == chunk.allocation_id
                 && chunk.extent.is_some()
                 && chunk.initialization.is_some(),
@@ -448,7 +448,7 @@ impl RemoteMetaClient {
         };
         let coordinates = crate::object_manifest::chunk_identity_of_index(chunk.allocation_id);
         if cursor.stage_id == 0
-            || cursor.allocation_id <= cursor.stage_id
+            || cursor.allocation_id < cursor.stage_id
             || cursor.allocation_id != chunk.allocation_id
             || cursor.allocation_id >= entry.retirement_position
             || coordinates != (extent.volume_id, extent.chunk_id)

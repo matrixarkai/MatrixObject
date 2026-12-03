@@ -1653,16 +1653,23 @@ pub(super) fn apply_to_meta(
         MetaRequest::ReadChunkManifest { bucket, key } => {
             crate::validate_bucket(&bucket)?;
             crate::validate_key(&key)?;
+            let id = crate::ObjectId::new(bucket.as_str(), key.as_str());
+            if guard.native_objects.is_unlinked_object_name(&id) {
+                return Err(ObjectError::NotFound(format!("chunk manifest {bucket}/{key} is not in the catalog")));
+            }
             let manifest = guard
                 .chunk_catalog
-                .get(&crate::ObjectId::new(bucket.clone(), key.clone()))
+                .get(&id)
                 .ok_or_else(|| ObjectError::NotFound(format!("chunk manifest {bucket}/{key} is not in the catalog")))?;
             let reply = MetaReply::ChunkManifest(manifest.as_ref().clone());
             crate::cluster::message::check_reply_size(reply.payload_len(), max_payload_bytes)?;
             Ok(reply)
         }
         MetaRequest::ListChunkManifests(request) => {
-            let reply = MetaReply::Manifests(guard.chunk_catalog.list_page(&request)?);
+            let page = guard.chunk_catalog.list_visible_page(&request, |id| {
+                !guard.native_objects.is_unlinked_object_name(id)
+            })?;
+            let reply = MetaReply::Manifests(page);
             crate::cluster::message::check_reply_size(reply.payload_len(), max_payload_bytes)?;
             Ok(reply)
         }
