@@ -46,5 +46,52 @@ pub const FEATURE_UNIFIED_LOG_WRITERS: u64 = 1 << 6;
 pub const FEATURE_NATIVE_OBJECT_STATE: u64 = 1 << 7;
 /// Bits 8 through 15 are held for the gateway recovery records.
 pub const FEATURE_GATEWAY_RESERVED_MASK: u64 = 0xff << 8;
+/// Native partial replacement with shared sealed extents.
+/// Capability declarations stay disabled while published-extent retirement is incomplete.
+pub const FEATURE_NATIVE_PARTIAL_REPLACEMENT: u64 = 1 << 16;
 /// Native public names that resolve to a shared stable object identity.
 pub const FEATURE_NATIVE_OBJECT_NAMES: u64 = 1 << 17;
+/// Every bit this build knows how to read.
+pub const SUPPORTED_FEATURES: u64 =
+    FEATURE_COMPACT_APPEND | FEATURE_RESERVE_NEXT | FEATURE_CHUNK_MANIFEST | FEATURE_READ_GRACE
+        | FEATURE_LOG_CHUNK_LEASES | FEATURE_FORGET_PREFIX
+        | FEATURE_GATEWAY_RESERVED_MASK | FEATURE_UNIFIED_LOG_WRITERS;
+
+/// Most voters a declaration table holds.
+pub const MAX_DECLARED_VOTERS: usize = 1024;
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ClusterFeatures {
+    /// Bits the group has agreed to emit.
+    pub raised: u64,
+    /// Voter id -> the bits that voter reads.
+    pub declared: BTreeMap<u64, u64>,
+}
+
+impl ClusterFeatures {
+    /// Whether `feature` (one or more bits) is raised.
+    pub fn has(&self, feature: u64) -> bool {
+        feature != 0 && self.raised & feature == feature
+    }
+    /// True while nothing has ever been declared or raised: the snapshot of such a state has
+    /// exactly the encoding it had before this existed.
+    pub fn is_default(&self) -> bool {
+        self.raised == 0 && self.declared.is_empty()
+    }
+    pub fn validate(&self) -> Result<(), ObjectError> {
+        if self.declared.len() > MAX_DECLARED_VOTERS || self.declared.contains_key(&0) {
+            return Err(ObjectError::Corruption("invalid cluster feature declarations".into()));
+        }
+        Ok(())
+    }
+    /// The bits every one of `voters` declares support for (zero if one has declared nothing).
+    pub fn common_support(&self, voters: &[u64]) -> u64 {
+        if voters.is_empty() {
+            return 0;
+        }
+        voters
+            .iter()
+            .map(|voter| self.declared.get(voter).copied().unwrap_or(0))
+            .fold(u64::MAX, |all, bits| all & bits)
+    }
+}
