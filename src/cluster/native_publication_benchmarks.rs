@@ -14,6 +14,8 @@ fn measure_native_publication_during_repair() {
     use crate::{ChunkId, PageId};
     use std::time::Duration;
 
+    let trace_checkpoints = std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_CHECKPOINTS").is_some();
+    let clock = crate::cluster::consensus_checkpoint::checkpoint_clock_ns;
     let extended = std::env::var_os("MATRIXOBJECT_NATIVE_EXTENDED_REPAIR_CATALOG").is_some();
     let (large_corpus, pairs, pages_per_repair) = if extended {
         (16_384, 128, 2)
@@ -34,11 +36,18 @@ fn measure_native_publication_during_repair() {
         let attempt = (index as u128 + 1).to_le_bytes();
         let mut nonce = [0; 32];
         nonce[..16].copy_from_slice(&attempt);
+        let started = Instant::now();
         let mut stage = client.begin("bucket", &key, "writer", nonce, PAYLOAD.len() as u64, None, 120_000).unwrap();
+        let begun = Instant::now();
         let owned = client.allocate(&mut stage, "native-group", PAYLOAD.len() as u64).unwrap();
+        let allocated = Instant::now();
         client.write_sealed_chunk(&stage, &owned, &PAYLOAD, attempt).unwrap();
+        let written = Instant::now();
         let published = client.publish(&stage, false).unwrap();
+        let committed = Instant::now();
         assert_eq!(published.manifest.length, PAYLOAD.len() as u64);
+        [begun - started, allocated - begun, written - allocated, committed - written]
+            .map(|phase| phase.as_nanos())
     };
     let options = ReplicaClientOptions {
         max_payload_bytes: 64 * 1024,
@@ -90,7 +99,7 @@ fn measure_native_publication_during_repair() {
     };
     let mut measurements = std::array::from_fn::<_, 2, _>(|_| {
         (
-            std::array::from_fn::<Vec<u128>, 3, _>(|_| Vec::new()),
+            std::array::from_fn::<Vec<_>, 3, _>(|_| Vec::new()),
             [0; 3],
             [0; 3],
             [0; 3],
@@ -107,7 +116,7 @@ fn measure_native_publication_during_repair() {
     };
     for pair in 0..pairs {
         let order = [pair % 2, 1 - pair % 2];
-        let mut reports = [[(0, 0, 0, 0); 3]; 2];
+        let mut reports = [[(0, 0, 0, 0, [0; 4], [0; 2]); 3]; 2];
         let mut overlaps = true;
         for cohort in order {
             let corpus = sizes[cohort];
@@ -118,14 +127,16 @@ fn measure_native_publication_during_repair() {
                 let index = corpus + pair * conditions + condition;
                 let before = cluster_write_bytes(cluster);
                 let measure = |client: &mut _| {
+                    let wall_start = if trace_checkpoints { clock() } else { 0 };
                     allocation_measurement::start();
                     let start = Instant::now();
-                    publish(client, index);
+                    let phases = publish(client, index);
                     let end = Instant::now();
                     let calls = allocation_measurement::finish().0;
-                    (start, end, calls)
+                    let wall_end = if trace_checkpoints { clock() } else { 0 };
+                    (start, end, calls, phases, [wall_start, wall_end])
                 };
-                let (start, end, calls) = if condition == 0 {
+                let (start, end, calls, phases, wall_span) = if condition == 0 {
                     measure(client)
                 } else {
                     repair.set_repair_transfer_limit(limit_for(cohort, condition));
@@ -146,7 +157,7 @@ fn measure_native_publication_during_repair() {
                     })
                 };
                 let after = cluster_write_bytes(cluster);
-                reports[cohort][condition] = ((end - start).as_nanos(), calls, after.0 - before.0, after.1 - before.1);
+                reports[cohort][condition] = ((end - start).as_nanos(), calls, after.0 - before.0, after.1 - before.1, phases, wall_span);
             }
         }
         if overlaps {
@@ -166,10 +177,10 @@ fn measure_native_publication_during_repair() {
                     repair_only_writes[condition].0 += after.0 - before.0;
                     repair_only_writes[condition].1 += after.1 - before.1;
                 }
-                for (condition, (elapsed, calls, data, meta)) in
+                for (condition, (elapsed, calls, data, meta, phases, wall_span)) in
                     reports[cohort].into_iter().take(conditions).enumerate()
                 {
-                    latency[condition].push(elapsed);
+                    latency[condition].push((elapsed, pair, phases, wall_span));
                     allocation_calls[condition] += calls;
                     storage_writes[condition] += data;
                     metadata_writes[condition] += meta;
@@ -177,8 +188,8 @@ fn measure_native_publication_during_repair() {
             }
         }
     }
-    for (corpus, (mut latency, allocation_calls, storage_writes, metadata_writes,
-        repair_only_writes, repair_only_elapsed)) in sizes.into_iter().zip(measurements) {
+    for ((corpus, cluster), (mut latency, allocation_calls, storage_writes, metadata_writes,
+        repair_only_writes, repair_only_elapsed)) in sizes.into_iter().zip(&clusters).zip(measurements) {
         let minimum_pairs = if extended { 100 } else { 1 };
         assert!(
             latency[0].len() >= minimum_pairs,
@@ -198,13 +209,28 @@ fn measure_native_publication_during_repair() {
             let samples = &mut latency[index];
             samples.sort_unstable();
             let count = samples.len();
-            let percentile = |p: usize| samples[(count * p).div_ceil(100) - 1];
+            let percentile = |p: usize| samples[(count * p).div_ceil(100) - 1].0;
             eprintln!(
                 "NATIVE_PUBLICATION_REPAIR corpus={corpus} condition={condition} pairs={count} p50_ns={} p95_ns={} p99_ns={} max_ns={} allocations={} data_B={} meta_B={} logical_B={}",
-                percentile(50), percentile(95), percentile(99), samples[count - 1],
+                percentile(50), percentile(95), percentile(99), samples[count - 1].0,
                 allocation_calls[index], storage_writes[index], metadata_writes[index],
                 count * PAYLOAD.len(),
             );
+            for &(total, pair, [begin, allocate, write, commit], _) in samples.iter().rev().take(5) {
+                eprintln!(
+                    "NATIVE_PUBLICATION_REPAIR_TAIL corpus={corpus} condition={condition} pair={pair} total_ns={total} begin_ns={begin} allocate_ns={allocate} write_ns={write} commit_ns={commit}",
+                );
+            }
+            if trace_checkpoints {
+                for &(total, pair, [begin, allocate, write, commit], [start, end]) in samples.iter() {
+                    eprintln!(
+                        "NATIVE_PUBLICATION_REPAIR_SAMPLE corpus={corpus} condition={condition} pair={pair} total_ns={total} begin_ns={begin} allocate_ns={allocate} write_ns={write} commit_ns={commit} start_ns={start} end_ns={end}",
+                    );
+                }
+            }
+        }
+        if trace_checkpoints {
+            cluster.report_metadata_worker_trace(&format!("repair_corpus={corpus}"));
         }
     }
 }
@@ -440,7 +466,7 @@ fn measure_concurrent_native_publication() {
                 "NATIVE_METADATA_WINDOW clients={width} mode=concurrent start_ns={start} end_ns={}",
                 clock(),
             );
-            cluster.report_metadata_worker_trace(width);
+            cluster.report_metadata_worker_trace(&format!("clients={width}"));
         }
         if let Some(samples) = control_samples {
             report_control("concurrent", samples);
