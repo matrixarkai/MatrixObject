@@ -155,20 +155,9 @@ fn capture_validated(
     if header.encoded_len() > MAX_CHECKPOINT_BYTES {
         return Ok(None);
     }
-    let mut length = 0u64;
-    // Count without retaining encoded records. The immutable snapshot is then
-    // moved into a producer which emits those same bytes through one queued buffer.
-    let counted = snapshot.visit_encoded(&mut |bytes: &[u8]| {
-        length = length.saturating_add(bytes.len() as u64);
-        if length > MAX_FILE_CHECKPOINT_BYTES {
-            Err(())
-        } else {
-            Ok(())
-        }
-    });
-    if counted.is_err() {
+    let Some(length) = snapshot.checkpoint_encoded_len(MAX_FILE_CHECKPOINT_BYTES) else {
         return Ok(None);
-    }
+    };
     // Exercise the complete decoder before compacting history. Its collection and
     // string bounds also apply to otherwise valid application state.
     let mut validation_reader = Producer::new(snapshot)?;
@@ -312,6 +301,9 @@ mod tests {
     #[test]
     fn locally_sealed_checkpoint_matches_validated_capture() {
         let snapshot = fixture(10, 1024);
+        let length = snapshot.to_bytes().unwrap().len() as u64;
+        assert_eq!(snapshot.checkpoint_encoded_len(length), Some(length));
+        assert_eq!(snapshot.checkpoint_encoded_len(length - 1), None);
         let mut local = snapshot.clone();
         local.checksum.clear();
         let mut old = capture(snapshot, vec![1, 2], id()).unwrap().unwrap();
