@@ -13,7 +13,11 @@ fn publication_progresses_while_replica_repair_install_is_held() {
 
     let cluster = Cluster::new();
     let mut endpoints = cluster.data_endpoints();
-    let options = ReplicaClientOptions::default();
+    let options = ReplicaClientOptions {
+        max_payload_bytes: 64 * 1024,
+        read_timeout: Duration::from_secs(10),
+        ..Default::default()
+    };
     let page = PageId { chunk_id: ChunkId::new(81, 1).unwrap(), page_index: 0 };
     let data = [19; 1024];
     for endpoint in &endpoints[..2] {
@@ -37,7 +41,10 @@ fn publication_progresses_while_replica_repair_install_is_held() {
     let mut repair = RemoteReplicaSet::connect(&endpoints, 2, 2, &options).unwrap();
     std::thread::scope(|scope| {
         let worker = scope.spawn(|| repair.repair_chunk(&page));
-        blocked.recv_timeout(Duration::from_secs(5)).expect("repair did not reach the destination");
+        if let Err(error) = blocked.recv_timeout(Duration::from_secs(5)) {
+            let _ = release.try_send(());
+            panic!("repair did not reach the destination: {error}; result: {:?}", worker.join().unwrap());
+        }
 
         let mut client = cluster.client();
         for index in 0..8u8 {
