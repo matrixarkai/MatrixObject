@@ -134,12 +134,27 @@ impl Committer {
         // Deferred jobs retain the originating connection's bounded input charge.
         let (sender, receiver) = mpsc::sync_channel(if deferred { MAX_GROUP_REQUESTS } else { 0 });
         let worker_replica = Arc::clone(&replica);
+        let offered_requests = Arc::new(AtomicUsize::new(0));
+        #[cfg(test)]
+        let worker_offers = Arc::clone(&offered_requests);
+        #[cfg(test)]
+        let ownership_dwell = std::env::var("MATRIXOBJECT_TEST_OWNERSHIP_DWELL_US")
+            .ok()
+            .map(|value| {
+                let micros: u64 = value.parse().expect("invalid ownership batching dwell");
+                assert!(micros <= 1000, "ownership batching dwell exceeds 1 ms");
+                std::time::Duration::from_micros(micros)
+            })
+            .unwrap_or_default();
         let worker = std::thread::Builder::new()
             .name("star-journal-sync".into())
-            .spawn(move || run(receiver, worker_replica, max_payload_bytes))?;
+            .spawn(move || run(
+                receiver, worker_replica, max_payload_bytes,
+                #[cfg(test)] worker_offers, #[cfg(test)] ownership_dwell,
+            ))?;
         Ok(Arc::new(Self {
             replica,
-            offered_requests: Arc::new(AtomicUsize::new(0)),
+            offered_requests,
             sender: Some(sender),
             worker: Some(worker),
             max_payload_bytes,
@@ -324,7 +339,13 @@ fn collect_ready(
     None
 }
 
-fn run(receiver: Receiver<Job>, replica: Arc<Mutex<NodeReplica>>, max_payload_bytes: usize) {
+fn run(
+    receiver: Receiver<Job>,
+    replica: Arc<Mutex<NodeReplica>>,
+    max_payload_bytes: usize,
+    #[cfg(test)] offered_requests: Arc<AtomicUsize>,
+    #[cfg(test)] ownership_dwell: std::time::Duration,
+) {
     let mut pending = None;
     let mut jobs = Vec::with_capacity(MAX_GROUP_REQUESTS);
     let mut sync_handles = Vec::new();
@@ -333,6 +354,15 @@ fn run(receiver: Receiver<Job>, replica: Arc<Mutex<NodeReplica>>, max_payload_by
             Some(job) => job,
             None => return,
         };
+        #[cfg(test)]
+        if !ownership_dwell.is_zero()
+            && offered_requests.load(Ordering::Acquire) > 1
+            && first.request.as_ref().and_then(fresh_create).is_some()
+        {
+            // Compare a bounded coalescing delay only when another request is
+            // already offered. Keep the replica lock available during the delay.
+            std::thread::sleep(ownership_dwell);
+        }
         jobs.push(first);
         commit_jobs_with_ready(
             &replica,
