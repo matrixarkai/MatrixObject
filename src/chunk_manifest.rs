@@ -20,7 +20,7 @@
 //!
 //! This module holds the types, validation rules and framed encoding. Catalog commands and
 //! data clients publish and read manifests through their respective storage-kind paths.
-use crate::object_manifest::{frame, unframe};
+use crate::object_manifest::{frame_into, unframe};
 use crate::{ChunkId, ObjectError, ObjectId};
 use prost::Message;
 
@@ -404,8 +404,14 @@ impl ChunkManifest {
     }
 
     pub fn to_bytes(&self) -> Result<Vec<u8>, ObjectError> {
+        let mut bytes = Vec::new();
+        self.encode_framed(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    pub(crate) fn encode_framed(&self, bytes: &mut Vec<u8>) -> Result<(), ObjectError> {
         self.validate()?;
-        frame(MAGIC, self, MAX_CHUNK_MANIFEST)
+        frame_into(MAGIC, self, MAX_CHUNK_MANIFEST, bytes)
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ObjectError> {

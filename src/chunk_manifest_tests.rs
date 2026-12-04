@@ -53,6 +53,25 @@ fn paged_manifest(extents: Vec<ChunkExtent>) -> ChunkManifest {
     }
 }
 
+#[test]
+fn reused_manifest_buffer_matches_fresh_frame_and_digest() {
+    let small = paged_manifest(vec![paged("group-a", 1, 0, 0, PAGE)]);
+    let large = paged_manifest(vec![
+        paged("group-a", 1, 0, 0, PAGE),
+        paged("group-a", 2, 0, PAGE, PAGE),
+    ]);
+    let mut scratch = vec![0xff; 4096];
+    let capacity = scratch.capacity();
+    for manifest in [large, small] {
+        let fresh = manifest.to_bytes().unwrap();
+        manifest.encode_framed(&mut scratch).unwrap();
+        assert_eq!(scratch, fresh);
+        assert_eq!(crate::chunk_integrity::sha256(&scratch), crate::chunk_integrity::sha256(&fresh));
+        assert_eq!(scratch.capacity(), capacity);
+        assert_eq!(ChunkManifest::from_bytes(&scratch).unwrap(), manifest);
+    }
+}
+
 fn log_manifest(extents: Vec<ChunkExtent>) -> ChunkManifest {
     let length = extents.iter().map(|extent| extent.length).sum();
     ChunkManifest {

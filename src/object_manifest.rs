@@ -1429,17 +1429,29 @@ fn digest(bytes: &[u8]) -> u64 {
     })
 }
 pub(crate) fn frame<T: Message>(magic: &[u8; 4], value: &T, limit: usize) -> Result<Vec<u8>, ObjectError> {
+    let mut bytes = Vec::new();
+    frame_into(magic, value, limit, &mut bytes)?;
+    Ok(bytes)
+}
+
+pub(crate) fn frame_into<T: Message>(
+    magic: &[u8; 4],
+    value: &T,
+    limit: usize,
+    bytes: &mut Vec<u8>,
+) -> Result<(), ObjectError> {
     let encoded_len = value.encoded_len();
     if encoded_len > limit {
         return Err(invalid("manifest encoding exceeds size bound"));
     }
-    let mut bytes = Vec::with_capacity(encoded_len + 12);
+    bytes.clear();
+    bytes.reserve_exact(encoded_len + 12);
     bytes.extend_from_slice(magic);
     value
-        .encode(&mut bytes)
+        .encode(&mut *bytes)
         .map_err(|_| invalid("manifest encode failed"))?;
-    bytes.extend_from_slice(&digest(&bytes).to_le_bytes());
-    Ok(bytes)
+    bytes.extend_from_slice(&digest(bytes).to_le_bytes());
+    Ok(())
 }
 pub(crate) fn unframe<T: Message + Default>(
     magic: &[u8; 4],
