@@ -85,18 +85,19 @@ impl InitializedLogManifest {
                     "invalid initialized LOG chunk generation, epoch or replicas",
                 ));
             }
-            let mut members = BTreeSet::new();
-            let mut storage = BTreeSet::new();
-            for replica in &chunk.replicas {
+            for (replica_index, replica) in chunk.replicas.iter().enumerate() {
+                let earlier = &chunk.replicas[..replica_index];
                 if !member_name(&replica.member_id)
                     || !identity(&replica.initialization)
-                    || !members.insert(&replica.member_id)
-                    || !initializations.insert(&replica.initialization)
+                    || earlier.iter().any(|prior| prior.member_id == replica.member_id)
+                    || (self.chunks.len() == 1
+                        && earlier.iter().any(|prior| prior.initialization == replica.initialization))
+                    || (self.chunks.len() > 1 && !initializations.insert(&replica.initialization))
                     || (manifest.format_version == CHUNK_MANIFEST_INITIALIZED_FORMAT
                         && !replica.storage_incarnation.is_empty())
                     || (manifest.format_version == CHUNK_MANIFEST_PHYSICAL_FORMAT
                         && (!identity(&replica.storage_incarnation)
-                            || !storage.insert(&replica.storage_incarnation)))
+                            || earlier.iter().any(|prior| prior.storage_incarnation == replica.storage_incarnation)))
                 {
                     return Err(invalid(
                         "initialized LOG chunk repeats or omits a storage identity",
