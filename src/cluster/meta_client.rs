@@ -1330,6 +1330,15 @@ impl RemoteMetaClient {
                     owned_frame.as_slice()
                 }
             }
+            MetaRequest::ReadChunkRoute { placement_id }
+                if placement_id.len() <= super::chunk_group_route::RouteRead::MAX_PLACEMENT_ID_BYTES =>
+            {
+                super::meta_message::encode_chunk_route_request_frame(
+                    placement_id,
+                    &mut self.frame_scratch,
+                );
+                self.frame_scratch.as_slice()
+            }
             _ => {
                 owned_frame = encode_meta_request(request);
                 owned_frame.as_slice()

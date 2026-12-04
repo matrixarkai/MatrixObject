@@ -262,6 +262,8 @@ impl RouteBatch {
     }
 }
 impl RouteRead {
+    pub(super) const MAX_PLACEMENT_ID_BYTES: usize = 128;
+
     pub(super) fn from_payload(bytes: &[u8]) -> Result<Self, ObjectError> {
         if bytes.len() > 256 {
             return Err(invalid("chunk route request exceeds bound"));
@@ -270,7 +272,7 @@ impl RouteRead {
             Self::decode(bytes).map_err(|_| invalid("invalid chunk route request protobuf"))?;
         if request.version != 1
             || request.placement_id.is_empty()
-            || request.placement_id.len() > 128
+            || request.placement_id.len() > Self::MAX_PLACEMENT_ID_BYTES
             || !request
                 .placement_id
                 .bytes()
