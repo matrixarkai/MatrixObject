@@ -597,3 +597,35 @@ fn physical_replacement_rejects_stale_initialization_and_unowned_adoption() {
         .apply(&LogOpRequest::publication_tail(3, 11, 1).for_storage(next, [7; 16]))
         .is_err());
 }
+
+#[cfg(feature = "metadata-consensus")]
+#[test]
+fn stale_retirement_cannot_remove_a_replacement_chunk() {
+    let original = Directory::new();
+    let mut old = store(&original.0);
+    let old_root = probe(&mut old);
+    let owner = owner();
+    old.apply(&initialize(old_root)).unwrap();
+    old.retire_confirmed_native_member(old_root, &owner).unwrap();
+
+    let replacement = Directory::new();
+    let mut fresh = store(&replacement.0);
+    let new_root = probe(&mut fresh);
+    assert_ne!(old_root, new_root);
+    fresh.apply(&initialize(new_root)).unwrap();
+    drop(fresh);
+
+    let mut fresh = store(&replacement.0);
+    assert!(fresh.retire_confirmed_native_member(old_root, &owner).is_err());
+    let tail = super::super::log_op::LogOpRequest::publication_tail(3, 11, 1)
+        .for_storage(new_root, [7; 16]);
+    assert!(fresh.apply(&tail).is_ok());
+
+    fresh.retire_confirmed_native_member(new_root, &owner).unwrap();
+    drop(fresh);
+
+    let mut fresh = store(&replacement.0);
+    fresh.retire_confirmed_native_member(new_root, &owner).unwrap();
+    fresh.verify_native_retirement(new_root, &owner).unwrap();
+    assert!(fresh.apply(&tail).is_err());
+}
