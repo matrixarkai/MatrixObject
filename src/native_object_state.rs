@@ -1552,6 +1552,7 @@ impl NativeObjectState {
         )?;
         let size = self.budget(cost, added)?;
         let publication = catalog.prepare_validated_publication(&object, before.as_deref(), after, admission)?;
+        let tenant = stage.tenant;
         if retain_partial_receipt && stage.replacement.is_some() {
             let receipt = PartialPublicationReceipt {
                 stage_id: id,
@@ -1568,6 +1569,7 @@ impl NativeObjectState {
         }
         self.install_published_retirements(&object, additions);
         self.stages.remove(&id);
+        self.remove_tenant_stage(tenant);
         self.owners.remove(&object);
         self.last_position = position;
         self.revision = revision;

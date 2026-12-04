@@ -640,3 +640,29 @@ fn tenant_stage_quota_survives_retirement_and_snapshot_restore() {
     assert!(begin(&restored, "another-a", 1, 10_000).is_ok());
     assert!(begin(&restored, "another-b", 2, 10_000).is_err());
 }
+
+#[test]
+fn tenant_stage_quota_releases_a_published_slot() {
+    let mut metadata = service();
+    metadata.cluster_features.raised |= crate::cluster_features::FEATURE_NATIVE_TENANT_STAGES;
+    let quota = NativeStageQuota {
+        tenant_id: vec![1; 32],
+        max_stages: 1,
+    };
+    let [(begin, now), (extend, extend_at), (publish, publish_at)] = commands().try_into().ok().unwrap();
+    let first = NativeObjectChange::decide_with_quota(&metadata, begin, now, Some(quota.clone())).unwrap();
+    PlacementOutcome::from_payload(&first.to_payload().unwrap())
+        .unwrap()
+        .apply(&mut metadata)
+        .unwrap();
+    commit(&mut metadata, extend, extend_at);
+    commit(&mut metadata, publish, publish_at);
+
+    let mut next = start(metadata.placement_commit_index + 1, None, 4);
+    next.created_ms = publish_at;
+    next.header.as_mut().unwrap().key = "next".into();
+    let incarnation = next.replacement_incarnation().unwrap();
+    next.header.as_mut().unwrap().initialized_log.as_mut().unwrap().object_incarnation = incarnation.to_vec();
+    let begin = Operation::Begin(NativeBegin { start: Some(next), ..Default::default() });
+    NativeObjectChange::decide_with_quota(&metadata, begin, publish_at, Some(quota)).unwrap();
+}
