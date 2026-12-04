@@ -321,26 +321,6 @@ impl Connection {
         true
     }
 }
-pub(super) fn accept_loop(
-    listener: TcpListener,
-    requests: &AtomicU64,
-    failures: &AtomicU64,
-    respond: impl FnMut(u8, &[u8]) -> Vec<u8> + Send,
-    stop: Arc<ServerShutdown>,
-    options: Options,
-    dispatch: Dispatch,
-) {
-    accept_loop_with_responders(
-        listener,
-        requests,
-        failures,
-        vec![respond],
-        stop,
-        options,
-        dispatch,
-    );
-}
-
 /// Execution concurrency does not enlarge this loop's connection or byte budgets.
 pub(super) fn accept_loop_with_responders(
     listener: TcpListener,
