@@ -659,8 +659,10 @@ fn tenant_stage_quota_releases_a_published_slot() {
         .unwrap()
         .apply(&mut metadata)
         .unwrap();
+    assert!(metadata.native_objects.has_tenant_stages());
     commit(&mut metadata, extend, extend_at);
     commit(&mut metadata, publish, publish_at);
+    assert!(!metadata.native_objects.has_tenant_stages());
 
     let mut next = start(metadata.placement_commit_index + 1, None, 4);
     next.created_ms = publish_at;
