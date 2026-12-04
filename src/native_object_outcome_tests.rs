@@ -623,6 +623,7 @@ fn tenant_stage_quota_survives_retirement_and_snapshot_restore() {
     PlacementOutcome::from_payload(&payload).unwrap().apply(&mut live).unwrap();
     assert!(begin(&live, "another-a", 1, 1000).is_err());
     begin(&live, "b", 2, 1000).unwrap().apply(&mut live).unwrap();
+    begin(&live, "c", 3, 1000).unwrap().apply(&mut live).unwrap();
     commit(&mut live, Operation::ExpireStage(NativeStageExpiry {
         stage_id: 2, expected_revision: 2, expected_expiry: 10_000,
     }), 10_000);
@@ -639,6 +640,9 @@ fn tenant_stage_quota_survives_retirement_and_snapshot_restore() {
     }), 10_000);
     assert!(begin(&restored, "another-a", 1, 10_000).is_ok());
     assert!(begin(&restored, "another-b", 2, 10_000).is_err());
+    assert!(begin(&restored, "another-c", 3, 10_000).is_err());
+    begin(&restored, "another-a", 1, 10_000).unwrap().apply(&mut restored).unwrap();
+    assert!(begin(&restored, "third-a", 1, 10_000).is_err());
 }
 
 #[test]
