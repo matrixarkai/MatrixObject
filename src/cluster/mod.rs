@@ -238,6 +238,9 @@ pub use meta_server::{DataNodeSeed, MetaNodeOptions, MetaNodeServer, MetaNodeShu
 #[cfg(feature = "meta-server")]
 pub use meta_wire::{MetaRequestCode, META_CODE_BASE};
 
+#[cfg(all(test, target_os = "linux", any(feature = "replica-server", feature = "metadata-consensus")))]
+mod benchmark_block_io;
+
 #[cfg(feature = "replica-server")]
 mod replica_checkpoint_catalog;
 #[cfg(feature = "replica-server")]
