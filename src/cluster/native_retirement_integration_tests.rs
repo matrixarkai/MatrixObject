@@ -286,11 +286,20 @@ fn authenticated_retirement_verifies_each_member_before_completion() {
             RemoteMetaClient::connect(&endpoint.to_string(), &options).unwrap(),
             replica_options.clone(),
         );
+        let mut backlog_paths = Vec::new();
         for index in 0..BACKLOG {
             let key = format!("retirement-backlog-{index}");
             let mut stage = foreground.begin("bucket", &key, "writer", [index + 16; 32], 4, None, 5_000).unwrap();
             let owned = foreground.allocate(&mut stage, &group_name, 4).unwrap();
             foreground.write_sealed_chunk(&stage, &owned, b"data", [index + 16; 16]).unwrap();
+            let extent = owned.extent.as_ref().unwrap();
+            for directory in &directories {
+                let path = directory.join(format!(
+                    "logchunks/{:016x}-{:016x}.log", extent.volume_id, extent.chunk_id,
+                ));
+                assert!(path.exists(), "missing seeded allocation at {path:?}");
+                backlog_paths.push(path);
+            }
         }
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
@@ -336,6 +345,8 @@ fn authenticated_retirement_verifies_each_member_before_completion() {
             latency.push(start.elapsed().as_nanos());
         }
         assert!(!latency.is_empty());
+        assert!(backlog_paths.iter().all(|path| !path.exists()));
+        assert!(paths.iter().all(|path| !path.exists()));
         latency.sort_unstable();
         eprintln!(
             "NATIVE_RETIREMENT_DAEMON retired={} elapsed_ns={} foreground_samples={} foreground_p95_ns={}",
@@ -343,7 +354,6 @@ fn authenticated_retirement_verifies_each_member_before_completion() {
             latency[(latency.len() * 95).div_ceil(100) - 1],
         );
         drop(daemon);
-        assert!(paths.iter().all(|path| !path.exists()));
         for (stop, thread) in servers {
             stop.stop();
             thread.join().unwrap();
