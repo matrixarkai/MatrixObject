@@ -167,12 +167,16 @@ fn measure_native_publication_during_repair() {
         page_index: index as u64,
     };
     let sizes = [128, large_corpus];
+    let prefill_timeout = Cluster::benchmark_prefill_timeout();
+    if let Some(timeout) = prefill_timeout {
+        eprintln!("NATIVE_REPAIR_PREFILL_TIMEOUT ms={}", timeout.as_millis());
+    }
     let clusters = [Cluster::new(), Cluster::new()];
     let seed = vec![19; 32 * 1024];
     let fixtures = std::array::from_fn::<_, 2, _>(|cohort| {
         let corpus = sizes[cohort];
         let cluster = &clusters[cohort];
-        let mut client = cluster.client();
+        let mut client = cluster.benchmark_prefill_client(prefill_timeout);
         for index in 0..corpus {
             publish(&mut client, index, false);
             if extended && (index + 1) % 1024 == 0 {
@@ -189,6 +193,9 @@ fn measure_native_publication_during_repair() {
                         .unwrap();
                 }
             }
+        }
+        if prefill_timeout.is_some() {
+            client = cluster.client();
         }
         (client, endpoints)
     });

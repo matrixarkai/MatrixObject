@@ -416,6 +416,23 @@ impl Cluster {
         self.client_with_replica_read_timeout(Duration::from_secs(2))
     }
 
+    pub(super) fn benchmark_prefill_timeout() -> Option<Duration> {
+        std::env::var("MATRIXOBJECT_NATIVE_PREFILL_REPLICA_TIMEOUT_MS")
+            .ok()
+            .map(|value| {
+                let millis: u64 = value.parse().expect("invalid benchmark prefill replica timeout");
+                assert!(millis > 0, "benchmark prefill replica timeout must be positive");
+                Duration::from_millis(millis)
+            })
+    }
+
+    pub(super) fn benchmark_prefill_client(&self, timeout: Option<Duration>) -> NativeObjectClient {
+        match timeout {
+            Some(timeout) => self.client_with_replica_read_timeout(timeout),
+            None => self.client(),
+        }
+    }
+
     fn client_with_replica_read_timeout(&self, read_timeout: Duration) -> NativeObjectClient {
         let options = MetaClientOptions {
             read_timeout: Duration::from_secs(10),
@@ -787,20 +804,12 @@ fn measure_native_publication_at_interleaved_catalogs() {
         (timings, [begin_alloc, allocate_alloc, write_alloc], write_timings)
     };
 
-    let prefill_timeout = std::env::var("MATRIXOBJECT_NATIVE_PREFILL_REPLICA_TIMEOUT_MS")
-        .ok()
-        .map(|value| {
-            let millis: u64 = value.parse().expect("invalid benchmark prefill replica timeout");
-            assert!(millis > 0, "benchmark prefill replica timeout must be positive");
-            eprintln!("NATIVE_INTERLEAVED_PREFILL_TIMEOUT ms={millis}");
-            Duration::from_millis(millis)
-        });
-    let prefill_client = |cluster: &Cluster| match prefill_timeout {
-        Some(timeout) => cluster.client_with_replica_read_timeout(timeout),
-        None => cluster.client(),
-    };
+    let prefill_timeout = Cluster::benchmark_prefill_timeout();
+    if let Some(timeout) = prefill_timeout {
+        eprintln!("NATIVE_INTERLEAVED_PREFILL_TIMEOUT ms={}", timeout.as_millis());
+    }
     let large = Cluster::new();
-    let mut large_client = prefill_client(&large);
+    let mut large_client = large.benchmark_prefill_client(prefill_timeout);
     if compare_placement {
         large.report_placement_ready();
     }
@@ -811,7 +820,7 @@ fn measure_native_publication_at_interleaved_catalogs() {
         }
     }
     let small = Cluster::new();
-    let mut small_client = prefill_client(&small);
+    let mut small_client = small.benchmark_prefill_client(prefill_timeout);
     if compare_placement {
         small.report_placement_ready();
     }
