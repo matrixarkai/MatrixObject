@@ -95,6 +95,7 @@ struct Entry {
 }
 struct Request {
     request: MetaRequest,
+    _admission: Option<super::metadata_tenant_admission::Permit>,
     reply: SyncSender<Result<MetaReply, ObjectError>>,
     deadline: Instant,
     progress: RequestProgress,
@@ -392,7 +393,11 @@ impl MetaConsensus {
     pub(super) fn is_failed(&self) -> bool {
         self.failed.load(Ordering::SeqCst)
     }
-    pub(super) fn request(&self, request: MetaRequest) -> Result<MetaReply, ObjectError> {
+    pub(super) fn request(
+        &self,
+        request: MetaRequest,
+        admission: Option<super::metadata_tenant_admission::Permit>,
+    ) -> Result<MetaReply, ObjectError> {
         if let MetaRequest::Membership(command) = &request {
             command.validate()?;
             if self.identity.version != 2 || command.bootstrap_id != self.identity.bootstrap_id {
@@ -426,6 +431,7 @@ impl MetaConsensus {
         self.requests
             .try_send(Request {
                 request,
+                _admission: admission,
                 reply,
                 deadline,
                 progress: progress.clone(),
@@ -714,6 +720,7 @@ fn run(
                 let (reply, _) = mpsc::sync_channel(1);
                 queued.push_back(Request {
                     request: command,
+                    _admission: None,
                     reply,
                     deadline: Instant::now() + Duration::from_secs(30),
                     progress: RequestProgress::new(false),
@@ -2188,10 +2195,21 @@ mod tests {
         };
         // With no worker, catalog reads must time out instead of returning a
         // bootstrap copy. The request is queued for the worker's read barrier.
-        assert!(consensus.request(request.clone()).is_err());
+        assert!(consensus.request(request.clone(), None).is_err());
         assert_eq!(receiver.try_recv().unwrap().request, request);
+        // The caller can time out while the worker still owns the queued mutation.
+        let tenant = super::super::NativeTenantAdmission::parse(
+            &format!("{} service", "01".repeat(32)),
+            std::num::NonZeroUsize::new(1).unwrap(),
+        ).unwrap();
+        let permit = tenant.reserve(Some([1; 32])).unwrap();
+        let mutation = MetaRequest::NativeObject(super::super::native_object_commands::tests::begin_request("admission"));
+        assert!(consensus.request(mutation, Some(permit)).is_err());
+        assert!(tenant.reserve(Some([1; 32])).is_err());
+        drop(receiver.try_recv().unwrap());
+        assert!(tenant.reserve(Some([1; 32])).is_ok());
         assert!(matches!(
-            consensus.request(MetaRequest::GroupIdentity),
+            consensus.request(MetaRequest::GroupIdentity, None),
             Ok(MetaReply::GroupIdentity(_))
         ));
         assert!(matches!(
@@ -2199,13 +2217,13 @@ mod tests {
             Err(mpsc::TryRecvError::Empty)
         ));
         consensus.reply_limit = 1;
-        assert!(consensus.request(MetaRequest::GroupIdentity).is_err());
+        assert!(consensus.request(MetaRequest::GroupIdentity, None).is_err());
         consensus.reply_limit = 4096;
         consensus.failed.store(true, Ordering::SeqCst);
-        assert!(consensus.request(request.clone()).is_err());
+        assert!(consensus.request(request.clone(), None).is_err());
         consensus.failed.store(false, Ordering::SeqCst);
         consensus.stop.stop();
-        assert!(consensus.request(request).is_err());
+        assert!(consensus.request(request, None).is_err());
         assert!(matches!(
             receiver.try_recv(),
             Err(mpsc::TryRecvError::Empty)
@@ -3093,6 +3111,7 @@ mod tests {
         let (reply, rx) = mpsc::sync_channel(1);
         (
             Request {
+                _admission: None,
                 progress: RequestProgress::new(read_only(&request)),
                 request,
                 deadline,
@@ -4472,7 +4491,7 @@ mod native_object_batch_tests {
     #[test]
     fn native_stage_batches_restore_every_live_table_before_committed_replay() {
         let mut leader=crate::native_object_outcome_tests::service();let before=leader.export_snapshot().to_bytes().unwrap();let mut followers=[leader.clone(),leader.clone(),leader.clone()];
-        let mut queued:VecDeque<_>=["a","b"].into_iter().map(|key|{let (reply,_receiver)=mpsc::sync_channel(1);Request{request:MetaRequest::NativeObject(super::super::native_object_commands::tests::begin_request(key)),reply,deadline:Instant::now()+Duration::from_secs(30),progress:RequestProgress::new(false)}}).collect();
+        let mut queued:VecDeque<_>=["a","b"].into_iter().map(|key|{let (reply,_receiver)=mpsc::sync_channel(1);Request{_admission:None,request:MetaRequest::NativeObject(super::super::native_object_commands::tests::begin_request(key)),reply,deadline:Instant::now()+Duration::from_secs(30),progress:RequestProgress::new(false)}}).collect();
         let membership=matrixraft::peer_runtime::MembershipState{voters:vec![1],outgoing_voters:vec![],learners:vec![],next_learners:vec![],auto_leave:false,automatic_learners:vec![],witnesses:vec![],witness_voting:false,nonvoting_witnesses:vec![]};let (payloads,prepared)=prepare_batch(&mut leader,&super::super::ChunkGroupCatalog::default(),1<<20,&mut queued,None,&membership).unwrap();assert_eq!(payloads.len(),2);assert!(prepared.iter().all(|(_,reply)|matches!(reply,Some(Ok(MetaReply::NativeObject(_))))));assert_eq!(leader.export_snapshot().to_bytes().unwrap(),before);
         for follower in &mut followers {for payload in &payloads {let entry=Entry::decode(payload.as_slice()).unwrap();PlacementOutcome::from_payload(&entry.outcome).unwrap().apply(follower).unwrap();}assert_eq!(follower.native_objects.stage_count(),2);assert_eq!(follower.placement_commit_index,3);}
         assert_eq!(followers[0].export_snapshot().to_bytes().unwrap(),followers[1].export_snapshot().to_bytes().unwrap());assert_eq!(followers[1].export_snapshot().to_bytes().unwrap(),followers[2].export_snapshot().to_bytes().unwrap());

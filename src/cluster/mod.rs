@@ -185,6 +185,10 @@ pub mod meta_message;
 #[cfg(feature = "meta-server")]
 pub mod meta_server;
 #[cfg(feature = "meta-server")]
+mod metadata_tenant_admission;
+#[cfg(feature = "meta-server")]
+pub use metadata_tenant_admission::NativeTenantAdmission;
+#[cfg(feature = "meta-server")]
 pub mod meta_wire;
 #[cfg(feature = "meta-server")]
 mod read_session_commands;

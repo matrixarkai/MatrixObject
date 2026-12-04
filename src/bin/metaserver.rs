@@ -165,6 +165,22 @@ fn main() {
     )
     .max(1);
 
+    let native_tenant_admission = std::env::var_os("MATRIXOBJECT_NATIVE_TENANT_ADMISSION_FILE")
+        .map(|path| -> std::io::Result<_> {
+            let limit = std::env::var("MATRIXOBJECT_NATIVE_TENANT_MAX_IN_FLIGHT")
+                .unwrap_or_else(|_| "1".into())
+                .parse::<std::num::NonZeroUsize>()
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput,
+                    "native tenant limit must be a positive integer"))?;
+            matrixobjectstore_rs::cluster::NativeTenantAdmission::from_file(
+                std::path::Path::new(&path), limit,
+            )
+        })
+        .transpose()
+        .unwrap_or_else(|error| {
+            eprintln!("invalid native tenant admission configuration: {error}");
+            std::process::exit(2);
+        });
     let options = MetaNodeOptions {
         tls: matrixobjectstore_rs::cluster::ApiTlsConfig::from_env("MATRIXOBJECT_API").unwrap_or_else(|error| {
             eprintln!("invalid API TLS configuration: {error}");
@@ -427,6 +443,13 @@ fn main() {
                 }
             };
             storage = "raft";
+        }
+    }
+
+    if let Some(admission) = native_tenant_admission {
+        if let Err(error) = server.enable_native_tenant_admission(admission) {
+            eprintln!("invalid native tenant admission configuration: {error}");
+            std::process::exit(2);
         }
     }
 
