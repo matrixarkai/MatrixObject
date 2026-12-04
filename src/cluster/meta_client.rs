@@ -42,7 +42,7 @@ use prost::Message;
 
 /// How long a read may be asked to wait before the client gives up on it.
 pub const SHORT_READ: Duration = Duration::from_secs(30);
-const MAX_RETAINED_NATIVE_PAYLOAD: usize = 4 * 1024;
+const MAX_RETAINED_FRAME_PAYLOAD: usize = 4 * 1024;
 
 /// How a metaserver client is bounded.
 #[derive(Clone, Debug)]
@@ -110,7 +110,7 @@ pub struct RemoteMetaClient {
     endpoint: String,
     reader: BufReader<super::api_tls::ApiSocket>,
     writer: super::api_tls::ApiSocket,
-    native_frame: Vec<u8>,
+    frame_scratch: Vec<u8>,
     max_payload_bytes: usize,
     live: bool,
     reconnect_options: MetaClientOptions,
@@ -183,7 +183,7 @@ impl RemoteMetaClient {
             endpoint: endpoint.to_string(),
             reader: BufReader::new(stream),
             writer,
-            native_frame: Vec::new(),
+            frame_scratch: Vec::new(),
             max_payload_bytes: options.max_payload_bytes,
             live: true,
             reconnect_options: options.clone(),
@@ -344,12 +344,12 @@ impl RemoteMetaClient {
         &mut self,
         manifest: &crate::chunk_manifest::ChunkManifest,
     ) -> Result<[u8; 32], ObjectError> {
-        if manifest.encoded_len() > MAX_RETAINED_NATIVE_PAYLOAD - 12 {
+        if manifest.encoded_len() > MAX_RETAINED_FRAME_PAYLOAD - 12 {
             return Ok(crate::chunk_integrity::sha256(&manifest.to_bytes()?));
         }
         // A native exchange always rewrites this buffer before sending it.
-        manifest.encode_framed(&mut self.native_frame)?;
-        Ok(crate::chunk_integrity::sha256(&self.native_frame))
+        manifest.encode_framed(&mut self.frame_scratch)?;
+        Ok(crate::chunk_integrity::sha256(&self.frame_scratch))
     }
 
     /// One recoverable stage or read-pin operation. Mutations are never replayed after
@@ -1258,7 +1258,7 @@ impl RemoteMetaClient {
         next.read_protection_fence = self.read_protection_fence;
         next.read_grace = self.read_grace.take();
         next.short_read = self.short_read;
-        next.native_frame = std::mem::take(&mut self.native_frame);
+        next.frame_scratch = std::mem::take(&mut self.frame_scratch);
         // Settings and short-lived memory of the caller outlive the connection they ran on.
         next.confirmed_allocation = self.confirmed_allocation.take();
         #[cfg(feature = "replica-server")]
@@ -1322,9 +1322,9 @@ impl RemoteMetaClient {
         let frame = match request {
             MetaRequest::NativeObject(native) => {
                 let length = native.encoded_len();
-                if length <= MAX_RETAINED_NATIVE_PAYLOAD {
-                    encode_native_request_frame(native, length, &mut self.native_frame);
-                    self.native_frame.as_slice()
+                if length <= MAX_RETAINED_FRAME_PAYLOAD {
+                    encode_native_request_frame(native, length, &mut self.frame_scratch);
+                    self.frame_scratch.as_slice()
                 } else {
                     owned_frame = encode_meta_request(request);
                     owned_frame.as_slice()
@@ -1392,12 +1392,15 @@ impl RemoteMetaClient {
             ))));
         }
         let mut owned_payload;
-        let payload = if matches!(request, MetaRequest::NativeObject(_))
-            && payload_len <= MAX_RETAINED_NATIVE_PAYLOAD
+        let payload = if matches!(
+            request,
+            MetaRequest::NativeObject(_) | MetaRequest::ReadChunkRoute { .. }
+        )
+            && payload_len <= MAX_RETAINED_FRAME_PAYLOAD
         {
             // The request has already been sent, so its frame storage is available.
-            self.native_frame.resize(payload_len, 0);
-            self.native_frame.as_mut_slice()
+            self.frame_scratch.resize(payload_len, 0);
+            self.frame_scratch.as_mut_slice()
         } else {
             owned_payload = vec![0u8; payload_len];
             owned_payload.as_mut_slice()
