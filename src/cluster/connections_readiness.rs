@@ -79,7 +79,7 @@ mod tests {
             write_timeout: Duration::from_secs(5),
             connections_per_worker: 128,
         };
-        let mut connection = Connection::new(server, active, &options, Some(&waiter.notifier())).unwrap();
+        let mut connection = Connection::new(server, active, &options, Some(&waiter.notifier()), false).unwrap();
         client.write_all(&[7]).unwrap();
         assert!(waiter.wait(&listener, std::slice::from_ref(&connection), 128, &stop));
         let mut byte = [0];

@@ -205,6 +205,21 @@ impl ApiSocket {
         }
         Ok(result)
     }
+    /// Metadata can bind requests to the verified client certificate without trusting the frame.
+    pub(super) fn authenticated_client_fingerprint(&self) -> Option<[u8; 32]> {
+        #[cfg(feature = "peer-tls")]
+        if let Some(tls) = &self.tls {
+            let connection = tls.lock().unwrap_or_else(|e| e.into_inner());
+            if let rustls::Connection::Server(server) = &*connection {
+                if !server.is_handshaking() {
+                    return server.peer_certificates()
+                        .and_then(|chain| chain.first())
+                        .map(|certificate| crate::chunk_integrity::sha256(certificate.as_ref()));
+                }
+            }
+        }
+        None
+    }
     pub(super) fn raw(&self) -> &TcpStream {
         &self.socket
     }
@@ -668,6 +683,64 @@ mod tests {
         assert!(denied, "anonymous client received application bytes");
         let mut client = RemoteReplicaClient::connect(&endpoint, &options(&tls)).unwrap();
         assert_eq!(client.ping().unwrap(), 0);
+    }
+
+    #[test]
+    fn metadata_dispatch_distinguishes_authenticated_client_certificates() {
+        use super::super::connections::{self, Dispatch, Options};
+        use super::super::shutdown::ServerShutdown;
+        use super::super::wire::PROTOCOL_STAMP;
+        use std::{net::TcpListener, sync::atomic::AtomicU64};
+
+        let files = TlsFiles::new();
+        files.issue("other-client", "127.0.0.1");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = Arc::new(ServerShutdown::default());
+        let stop_on_drop = Arc::clone(&stop);
+        let tls = config(&files);
+        let _running = Running {
+            stop: Box::new(move || stop_on_drop.stop()),
+            worker: Some(std::thread::spawn(move || {
+                connections::accept_loop_with_authenticated_responders(
+                    listener, &AtomicU64::new(0), &AtomicU64::new(0),
+                    vec![|_, _: &[u8], peer: Option<[u8; 32]>| peer.unwrap().to_vec()],
+                    stop,
+                    Options {
+                        tls: Some(tls),
+                        max_payload_bytes: 64,
+                        read_timeout: Duration::from_secs(2),
+                        write_timeout: Duration::from_secs(2),
+                        connections_per_worker: 4,
+                    },
+                    Dispatch::new(1, 4),
+                );
+                Ok(())
+            })),
+        };
+        for name in ["peer", "other-client"] {
+            let certificate = files.path(format!("{name}.pem"));
+            let der = std::fs::read(&certificate).unwrap();
+            let leaf = rustls_pemfile::certs(&mut der.as_slice()).next().unwrap().unwrap();
+            let expected = crate::chunk_integrity::sha256(leaf.as_ref());
+            let tls = ApiTlsConfig::load(&ApiTlsOptions {
+                ca_certificate: files.path("ca.pem"),
+                certificate,
+                private_key: files.path(format!("{name}.key")),
+            }).unwrap();
+            let tcp = TcpStream::connect(address).unwrap();
+            let mut client = ApiSocket::client(
+                tcp, address, Some(&tls), Instant::now() + Duration::from_secs(2),
+            ).unwrap();
+            for _ in 0..2 {
+                client.write_all(&[PROTOCOL_STAMP, 1, 0, 0, 0, 0]).unwrap();
+                client.flush().unwrap();
+                let mut actual = [0; 32];
+                client.read_exact(&mut actual).unwrap();
+                assert_eq!(actual, expected);
+            }
+        }
     }
 
     #[test]

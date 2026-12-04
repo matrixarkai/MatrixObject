@@ -59,6 +59,7 @@ struct Reply {
 }
 struct Job {
     code: u8,
+    peer_fingerprint: Option<[u8; 32]>,
     payload: Vec<u8>,
     charge: Charge,
     reply: SyncSender<Option<Reply>>,
@@ -120,6 +121,8 @@ impl Dispatch {
 struct Connection {
     wake: Option<readiness::Notify>,
     stream: super::api_tls::ApiSocket,
+    capture_peer_fingerprint: bool,
+    peer_fingerprint: Option<[u8; 32]>,
     _active: ActiveConnection,
     header: [u8; HEADER_BYTES],
     header_read: usize,
@@ -143,10 +146,13 @@ impl Connection {
         active: ActiveConnection,
         options: &Options,
         wake: Option<&readiness::Notify>,
+        capture_peer_fingerprint: bool,
     ) -> std::io::Result<Self> {
         Ok(Self {
             wake: wake.cloned(),
             stream: super::api_tls::ApiSocket::server(stream, options.tls.as_ref())?,
+            capture_peer_fingerprint: capture_peer_fingerprint && options.tls.is_some(),
+            peer_fingerprint: None,
             _active: active,
             header: [0; HEADER_BYTES],
             header_read: 0,
@@ -300,9 +306,14 @@ impl Connection {
                 return true;
             }
         }
+        if self.capture_peer_fingerprint {
+            self.peer_fingerprint = self.stream.authenticated_client_fingerprint();
+            self.capture_peer_fingerprint = false;
+        }
         let (reply, rx) = mpsc::sync_channel(1);
         let job = Job {
             code: self.header[1],
+            peer_fingerprint: self.peer_fingerprint,
             payload: std::mem::take(&mut self.payload),
             charge: self
                 .charge
@@ -322,25 +333,28 @@ impl Connection {
     }
 }
 /// Execution concurrency does not enlarge this loop's connection or byte budgets.
-pub(super) fn accept_loop_with_responders(
+pub(super) fn accept_loop_with_authenticated_responders(
     listener: TcpListener,
     requests: &AtomicU64,
     failures: &AtomicU64,
-    responders: Vec<impl FnMut(u8, &[u8]) -> Vec<u8> + Send>,
+    responders: Vec<impl FnMut(u8, &[u8], Option<[u8; 32]>) -> Vec<u8> + Send>,
     stop: Arc<ServerShutdown>,
     options: Options,
     dispatch: Dispatch,
 ) {
     let responders = responders
         .into_iter()
-        .map(|mut respond| move |code, payload: &[u8]| Response::Immediate(respond(code, payload)))
+        .map(|mut respond| move |code, payload: Vec<u8>, peer| {
+            Response::Immediate(respond(code, &payload, peer))
+        })
         .collect();
-    accept_loop_with_deferred_responders(
-        listener, requests, failures, responders, stop, options, dispatch,
+    accept_loop_with_peer_context(
+        listener, requests, failures, responders, stop, options, dispatch, true,
     );
 }
 
-pub(super) fn accept_loop_with_deferred_responders(
+#[cfg(test)]
+fn accept_loop_with_deferred_responders(
     listener: TcpListener,
     requests: &AtomicU64,
     failures: &AtomicU64,
@@ -366,6 +380,24 @@ pub(super) fn accept_loop_with_owned_deferred_responders(
     stop: Arc<ServerShutdown>,
     options: Options,
     dispatch: Dispatch,
+) {
+    let responders = responders.into_iter()
+        .map(|mut respond| move |code, payload, _peer| respond(code, payload))
+        .collect();
+    accept_loop_with_peer_context(
+        listener, requests, failures, responders, stop, options, dispatch, false,
+    );
+}
+
+fn accept_loop_with_peer_context(
+    listener: TcpListener,
+    requests: &AtomicU64,
+    failures: &AtomicU64,
+    responders: Vec<impl FnMut(u8, Vec<u8>, Option<[u8; 32]>) -> Response + Send>,
+    stop: Arc<ServerShutdown>,
+    options: Options,
+    dispatch: Dispatch,
+    capture_peer_fingerprint: bool,
 ) {
     let budget = Budget {
         used: Arc::new(AtomicUsize::new(0)),
@@ -397,7 +429,7 @@ pub(super) fn accept_loop_with_owned_deferred_responders(
                 if worker_stop.is_stopped() {
                     break;
                 }
-                let response = respond(job.code, job.payload);
+                let response = respond(job.code, job.payload, job.peer_fingerprint);
                 let completion = Completion {
                     charge: Some(job.charge),
                     reply: Some(job.reply),
@@ -431,7 +463,7 @@ pub(super) fn accept_loop_with_owned_deferred_responders(
                             Err(_) => continue,
                         };
                         if let Ok(connection) =
-                            Connection::new(stream, active, &options, wake.as_ref())
+                            Connection::new(stream, active, &options, wake.as_ref(), capture_peer_fingerprint)
                         {
                             connections.push(connection);
                         }
@@ -511,7 +543,8 @@ mod tests {
                     .map(|_| {
                         let entered = entered.clone();
                         let release_rx = Arc::clone(&release_rx);
-                        move |code, _: &[u8]| {
+                        move |code, _: &[u8], peer: Option<[u8; 32]>| {
+                            assert!(peer.is_none());
                             if code == 1 {
                                 entered.send(()).unwrap();
                                 let _ = release_rx
@@ -523,7 +556,7 @@ mod tests {
                         }
                     })
                     .collect();
-                accept_loop_with_responders(
+                accept_loop_with_authenticated_responders(
                     listener,
                     &AtomicU64::new(0),
                     &AtomicU64::new(0),
