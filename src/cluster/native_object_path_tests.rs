@@ -555,7 +555,7 @@ fn measure_native_publication_at_growing_catalogs() {
                 allocation_measurement::start();
             }
             let [connect, initialize, capability, append] = client
-                .measure_sealed_chunk_write(&stage, &owned, &body, attempt, mode == 0)
+                .measure_sealed_chunk_write(&stage, &owned, &body, attempt, mode == 0, None)
                 .unwrap();
             #[cfg(target_os = "linux")]
             if measure_allocations && count >= corpus {
@@ -706,7 +706,7 @@ fn measure_native_publication_at_interleaved_catalogs() {
         let mut write_timings = [Duration::ZERO; 4];
         if trace_write {
             write_timings = client
-                .measure_sealed_chunk_write(&stage, &owned, &body, attempt, !separate)
+                .measure_sealed_chunk_write(&stage, &owned, &body, attempt, !separate, None)
                 .unwrap();
         } else if separate {
             client.write_chunk(&stage, &owned, &body, attempt).unwrap();
