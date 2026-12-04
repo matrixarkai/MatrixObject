@@ -415,9 +415,29 @@ fn commit_jobs_with_ready(
     ready: impl FnOnce(&mut Vec<Job>),
     sync: impl FnOnce(&mut NodeReplica) -> Result<(), ObjectError>,
 ) {
+    #[cfg(test)]
+    let requested_at = {
+        static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        TRACE.get_or_init(|| std::env::var_os("MATRIXOBJECT_TEST_TRACE_REPLICA_DURABILITY").is_some())
+            .then(std::time::Instant::now)
+    };
+    #[cfg(test)]
+    let mut timing = None;
     let mut failure = match replica.lock() {
         Ok(mut guard) => {
+            #[cfg(test)]
+            let lock_elapsed = requested_at.map(|start| start.elapsed());
             ready(jobs);
+            #[cfg(test)]
+            if let Some(lock) = lock_elapsed {
+                let chunks: Vec<_> = jobs.iter()
+                    .filter_map(|job| job.request.as_ref().and_then(fresh_create))
+                    .map(|op| (op.volume, op.chunk))
+                    .collect();
+                if !chunks.is_empty() {
+                    timing = Some((chunks, jobs.len(), lock, std::time::Instant::now()));
+                }
+            }
             let before = guard
                 .journal
                 .as_ref()
@@ -435,11 +455,17 @@ fn commit_jobs_with_ready(
         }
         Err(_) => Some("replica state lock is poisoned".to_string()),
     };
+    #[cfg(test)]
+    let sync_started = timing.as_ref().map(|_| std::time::Instant::now());
     if failure.is_none() {
         if let Err(error) = finish_log_syncs(replica, sync_handles) {
             failure = Some(error.to_string());
         }
     }
+    #[cfg(test)]
+    let trace = timing.zip(sync_started).map(|((chunks, jobs, lock, apply), sync)| {
+        (chunks, jobs, lock, sync.duration_since(apply), sync.elapsed(), failure.is_none())
+    });
     sync_handles.clear();
     // Keep the service lock across mutation and durable sync. Direct readers and
     // repair cannot observe this group's state before its persistence completes.
@@ -450,6 +476,15 @@ fn commit_jobs_with_ready(
             None => job.result.take().unwrap(),
         };
         job.reply.finish(result);
+    }
+    #[cfg(test)]
+    if let Some((chunks, jobs, lock, apply, sync, success)) = trace {
+        for (volume, chunk) in chunks {
+            eprintln!(
+                "NATIVE_REPLICA_DURABILITY volume={volume} chunk={chunk} jobs={jobs} lock_ns={} locked_apply_ns={} deferred_sync_ns={} success={success}",
+                lock.as_nanos(), apply.as_nanos(), sync.as_nanos(),
+            );
+        }
     }
 }
 
