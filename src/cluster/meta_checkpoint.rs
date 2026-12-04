@@ -115,12 +115,29 @@ impl Read for Stream {
         self.reader.read(out)
     }
 }
+pub(super) fn capture_local(
+    snapshot: MetaSnapshot,
+    catalog: Vec<u8>,
+    id: LogId,
+) -> Result<Option<Stream>, RaftError> {
+    capture_validated(snapshot.seal_for_checkpoint().map_err(storage)?, catalog, id)
+}
+
+#[cfg(test)]
 pub(super) fn capture(
     snapshot: MetaSnapshot,
     catalog: Vec<u8>,
     id: LogId,
 ) -> Result<Option<Stream>, RaftError> {
     snapshot.validate().map_err(storage)?;
+    capture_validated(snapshot, catalog, id)
+}
+
+fn capture_validated(
+    snapshot: MetaSnapshot,
+    catalog: Vec<u8>,
+    id: LogId,
+) -> Result<Option<Stream>, RaftError> {
     if id.index == 0 || id.term == 0 {
         return Err(storage("metadata checkpoint position is invalid"));
     }
@@ -292,6 +309,24 @@ mod tests {
         snapshot.checksum = snapshot.checksum_material_hash();
         snapshot
     }
+    #[test]
+    fn locally_sealed_checkpoint_matches_validated_capture() {
+        let snapshot = fixture(10, 1024);
+        let mut local = snapshot.clone();
+        local.checksum.clear();
+        let mut old = capture(snapshot, vec![1, 2], id()).unwrap().unwrap();
+        let mut new = capture_local(local, vec![1, 2], id()).unwrap().unwrap();
+        let mut old_bytes = Vec::new();
+        let mut new_bytes = Vec::new();
+        old.read_to_end(&mut old_bytes).unwrap();
+        new.read_to_end(&mut new_bytes).unwrap();
+        assert_eq!(new_bytes, old_bytes);
+
+        let mut invalid = fixture(1, 16);
+        invalid.next_commit_index = 0;
+        assert!(capture_local(invalid, vec![1, 2], id()).is_err());
+    }
+
     #[test]
     fn metadata_checkpoint_stream_preserves_state_and_old_envelopes() {
         let snapshot = fixture(10, 1024);
