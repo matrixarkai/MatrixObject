@@ -2193,6 +2193,7 @@ impl NativeObjectState {
         }
         let has_partial = state.requires_partial_replacement();
         if (image_version == 6) != state.has_tenant_stages()
+            || (image_version < 4 && (image_version == 3) != has_partial)
             || (image_version < 3 && (image_version == 2) != state.has_physical_bindings())
         {
             return Err(corrupt("native state version does not bind physical identities"));
@@ -2206,4 +2207,17 @@ impl NativeObjectState {
         }
         Ok(state)
     }
+}
+
+
+#[test]
+fn legacy_snapshot_version_matches_partial_replacement_state() {
+    let state = NativeObjectState::default();
+    let bytes = state.to_bytes().unwrap();
+    assert_eq!(NativeObjectState::from_bytes(&bytes).unwrap(), state);
+
+    let mut image: StateImage = unframe(b"MONS", &bytes, MAX_IMAGE).unwrap();
+    image.version = 3;
+    let wrong_version = frame(b"MONS", &image, MAX_IMAGE).unwrap();
+    assert!(NativeObjectState::from_bytes(&wrong_version).is_err());
 }
