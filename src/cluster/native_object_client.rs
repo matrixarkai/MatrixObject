@@ -1056,6 +1056,7 @@ impl NativeObjectClient {
         let mut previous = self.sealed_write_connections.take()
             .filter(|connections| connections.allocation_id == owned.allocation_id)
             .map_or_else(|| std::array::from_fn(|_| None), |connections| connections.clients);
+        let mut reused = [false; 3];
         let mut connect_member = |i: usize, endpoint: Cow<'_, str>| -> Result<_, NativeObjectError> {
             let root = binding.replicas[i]
                 .storage_incarnation
@@ -1069,7 +1070,10 @@ impl NativeObjectClient {
                 .unwrap();
             let client = match previous[i].take() {
                 Some(client) if client.endpoint() == endpoint.as_ref()
-                    && client.reusable_standalone_socket() => client,
+                    && client.reusable_standalone_socket() => {
+                    reused[i] = true;
+                    client
+                },
                 _ => RemoteReplicaClient::connect_for_native_control(endpoint, &self.replica)?,
             };
             Ok((client, root, init, None))
@@ -1080,16 +1084,19 @@ impl NativeObjectClient {
             connect_member(1, second)?,
             connect_member(2, third)?,
         ];
+        let publication_probe = |root, init| {
+            LogOpRequest::publication_probe(
+                extent.volume_id,
+                extent.chunk_id,
+                binding.chunk_generation,
+            )
+            .for_storage(root, init)
+        };
         let mut probes = std::array::from_fn(|_| None);
         {
             let mut pending = std::array::from_fn(|_| None);
             for (index, (client, root, init, _)) in members.iter_mut().enumerate() {
-                let request = LogOpRequest::publication_probe(
-                    extent.volume_id,
-                    extent.chunk_id,
-                    binding.chunk_generation,
-                )
-                .for_storage(*root, *init);
+                let request = publication_probe(*root, *init);
                 match client.begin_log_control(&request) {
                     Ok(reply) => pending[index] = Some(reply),
                     Err(error) => probes[index] = Some(Err(error)),
@@ -1097,8 +1104,16 @@ impl NativeObjectClient {
             }
             collect_member_replies(&mut pending, &mut probes, #[cfg(test)] None);
         }
-        for ((client, root, init, slot), result) in members.iter_mut().zip(probes) {
-            let probe = member_log_reply(result.unwrap(), client)?;
+        for (index, ((client, root, init, slot), result)) in members.iter_mut().zip(probes).enumerate() {
+            let result = result.unwrap();
+            let probe = if reused[index] && result.is_err() && client.needs_standalone_reconnect() {
+                // The peer closed after the liveness check. Retry only the probe,
+                // before any seal or metadata mutation can enter the transport.
+                *client = RemoteReplicaClient::connect_for_native_control(client.endpoint(), &self.replica)?;
+                client.log_call(publication_probe(*root, *init))?
+            } else {
+                member_log_reply(result, client)?
+            };
             check_member(&probe, *root, *init, binding.writer_epoch)?;
             *slot = Some(probe);
         }
