@@ -14,6 +14,8 @@ const ANCHOR_MAGIC: &[u8] = b"MOSRSANCHOR1";
 const MAX_RECORD: usize = 512;
 const MAX_ANCHOR: usize = 2048;
 const RECORD_OVERHEAD: usize = 4 + 32;
+const MAX_RECORD_FRAME: usize = RECORD_OVERHEAD + MAX_RECORD;
+const REGISTRY_WRITE_BUFFER: usize = 4096;
 const MAX_REPLAY_RESERVATION: u64 = 128 * 1024;
 const PENDING: u32 = 1;
 const READY: u32 = 2;
@@ -395,8 +397,21 @@ impl NativeStorageAuthority {
         }
         // Any partial suffix is uncommitted until its final anchor is published.
         self.poisoned = true;
-        for &(key, owner) in transitions {
-            self.append_transition(key, owner)?;
+        if let [(key, owner)] = transitions {
+            let mut record = [0; MAX_RECORD_FRAME];
+            let len = self.encode_transition(*key, *owner, &mut record)?;
+            self.registry.write_all(&record[..len])?;
+        } else {
+            let mut buffer = [0; REGISTRY_WRITE_BUFFER];
+            let mut used = 0;
+            for &(key, owner) in transitions {
+                if buffer.len() - used < MAX_RECORD_FRAME {
+                    self.registry.write_all(&buffer[..used])?;
+                    used = 0;
+                }
+                used += self.encode_transition(key, owner, &mut buffer[used..])?;
+            }
+            self.registry.write_all(&buffer[..used])?;
         }
         self.registry.sync_all()?;
         Self::persist_anchor(&self.paths, &self.anchor)?;
@@ -409,7 +424,12 @@ impl NativeStorageAuthority {
         Ok(())
     }
 
-    fn append_transition(&mut self, key: (u64, u64), owner: OwnerState) -> io::Result<()> {
+    fn encode_transition(
+        &mut self,
+        key: (u64, u64),
+        owner: OwnerState,
+        record: &mut [u8],
+    ) -> io::Result<usize> {
         let sequence = self
             .anchor
             .sequence
@@ -429,7 +449,6 @@ impl NativeStorageAuthority {
         if size > MAX_RECORD {
             return Err(invalid("storage entry too large"));
         }
-        let mut record = [0; 4 + MAX_RECORD + 32];
         let payload_end = 4 + size;
         record[..4].copy_from_slice(&(size as u32).to_be_bytes());
         entry.encode(&mut &mut record[4..payload_end])
@@ -441,11 +460,10 @@ impl NativeStorageAuthority {
             .length
             .checked_add((payload_end + 32) as u64)
             .ok_or_else(|| invalid("storage registry exhausted"))?;
-        self.registry.write_all(&record[..payload_end + 32])?;
         self.anchor.sequence = sequence;
         self.anchor.length = length;
         self.anchor.digest.copy_from_slice(&checksum);
-        Ok(())
+        Ok(payload_end + 32)
     }
     pub(super) fn incarnation(&self) -> io::Result<[u8; 16]> {
         self.healthy()?;

@@ -55,31 +55,40 @@ fn an_unpublished_ownership_batch_recovers_to_the_previous_anchor() {
     let directory = Directory::new();
     let mut authority = NativeStorageAuthority::open(&directory.0).unwrap();
     let pending = OwnerState::from_wire(&owner()).unwrap();
-    let first = (3, 11);
-    let second = (3, 12);
+    let keys: Vec<_> = (11..91).map(|chunk| (3, chunk)).collect();
+    let first = keys[0];
     assert!(authority.commit_distinct(&[(first, pending), (first, pending)]).is_err());
     assert_eq!(authority.anchor.sequence, 0);
-    authority.commit_distinct(&[(first, pending), (second, pending)]).unwrap();
+    let initial_length = authority.anchor.length;
+    let reservations: Vec<_> = keys.iter().map(|&key| (key, pending)).collect();
+    authority.commit_distinct(&reservations).unwrap();
+    let committed_length = authority.anchor.length;
+    assert!(committed_length - initial_length > REGISTRY_WRITE_BUFFER as u64);
     let ready = OwnerState { state: READY, ..pending };
+    let completions: Vec<_> = keys.iter().map(|&key| (key, ready)).collect();
 
     // Simulate a synchronized registry whose new anchor could not be installed.
     std::fs::create_dir(&authority.paths.pending).unwrap();
-    assert!(authority.commit_distinct(&[(first, ready), (second, ready)]).is_err());
+    assert!(authority.commit_distinct(&completions).is_err());
+    assert!(authority.registry.metadata().unwrap().len() > committed_length);
     assert!(authority.incarnation().is_err());
     drop(authority);
     std::fs::remove_dir(directory.0.join(".native-authority/anchor.pending")).unwrap();
 
     let mut authority = NativeStorageAuthority::open(&directory.0).unwrap();
-    assert_eq!(authority.anchor.sequence, 2);
-    assert!(authority.authorize(3, 11, 1, [7; 16]).is_err());
-    assert!(authority.authorize(3, 12, 1, [7; 16]).is_err());
-    authority.commit_distinct(&[(first, ready), (second, ready)]).unwrap();
+    assert_eq!(authority.anchor.sequence, keys.len() as u64);
+    assert_eq!(authority.registry.metadata().unwrap().len(), committed_length);
+    for &(volume, chunk) in &keys {
+        assert!(authority.authorize(volume, chunk, 1, [7; 16]).is_err());
+    }
+    authority.commit_distinct(&completions).unwrap();
     drop(authority);
 
     let authority = NativeStorageAuthority::open(&directory.0).unwrap();
-    assert_eq!(authority.anchor.sequence, 4);
-    authority.authorize(3, 11, 1, [7; 16]).unwrap();
-    authority.authorize(3, 12, 1, [7; 16]).unwrap();
+    assert_eq!(authority.anchor.sequence, 2 * keys.len() as u64);
+    for (volume, chunk) in keys {
+        authority.authorize(volume, chunk, 1, [7; 16]).unwrap();
+    }
 }
 
 #[test]
