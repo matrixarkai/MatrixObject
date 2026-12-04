@@ -471,12 +471,33 @@ fn measure_repair_pacing_across_destinations() {
 fn measure_concurrent_native_publication() {
     const PER_CLIENT: usize = 64;
     const PAYLOAD: [u8; 4096] = [63; 4096];
+    let starting_objects = std::env::var("MATRIXOBJECT_NATIVE_CONCURRENT_PREFILL_OBJECTS")
+        .map(|value| value.parse::<usize>().expect("invalid concurrent publication prefill count"))
+        .unwrap_or(0);
     let measure_control = std::env::var_os("MATRIXOBJECT_NATIVE_MEASURE_CONTROL_LATENCY").is_some();
     let trace_control = measure_control
         && std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_METADATA_READS").is_some();
     let clock = crate::cluster::consensus_checkpoint::checkpoint_clock_ns;
     for width in [1, 8] {
         let cluster = Cluster::new();
+        if starting_objects != 0 {
+            let mut prefill = cluster.benchmark_prefill_client(Cluster::benchmark_prefill_timeout());
+            for index in 0..starting_objects {
+                let key = format!("prefill-{index:08}");
+                let attempt = (index as u128 + 1).to_le_bytes();
+                let mut nonce = [0; 32];
+                nonce[..16].copy_from_slice(&attempt);
+                let mut stage = prefill.begin(
+                    "bucket", &key, "prefill", nonce, PAYLOAD.len() as u64, None, 120_000,
+                ).unwrap();
+                let chunk = prefill.allocate(&mut stage, "native-group", PAYLOAD.len() as u64).unwrap();
+                prefill.write_sealed_chunk(&stage, &chunk, &PAYLOAD, attempt).unwrap();
+                prefill.publish(&stage, false).unwrap();
+                if (index + 1) % 1024 == 0 || index + 1 == starting_objects {
+                    eprintln!("NATIVE_CONCURRENT_PREFILL clients={width} objects={}", index + 1);
+                }
+            }
+        }
         let clients = (0..width).map(|_| cluster.client()).collect::<Vec<_>>();
         let mut control = measure_control.then(|| cluster.client());
         let measure = |client: &mut crate::cluster::native_object_client::NativeObjectClient, mode| {
@@ -615,7 +636,7 @@ fn measure_concurrent_native_publication() {
         let percentile =
             |percent: usize| samples[(samples.len() * percent).div_ceil(100) - 1].as_nanos();
         eprintln!(
-            "NATIVE_CONCURRENT baseline={baseline} clients={width} objects={} data_B={} meta_B={} logical_B={} elapsed_ms={} p50_ns={} p95_ns={} p99_ns={} groups={groups:?}",
+            "NATIVE_CONCURRENT baseline={baseline} clients={width} objects={} data_B={} meta_B={} logical_B={} elapsed_ms={} p50_ns={} p95_ns={} p99_ns={} groups={groups:?} starting_objects={starting_objects}",
             samples.len(), after.0 - before.0, after.1 - before.1, samples.len() * PAYLOAD.len(),
             elapsed.as_millis(), percentile(50), percentile(95), percentile(99),
         );
