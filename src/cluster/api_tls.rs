@@ -744,6 +744,61 @@ mod tests {
     }
 
     #[test]
+    fn native_publication_admission_uses_the_authenticated_tenant() {
+        use super::super::native_object_commands::tests::begin_request;
+        use std::{fmt::Write as _, num::NonZeroUsize};
+
+        let files = TlsFiles::new();
+        files.issue("second", "127.0.0.1");
+        files.issue("unmapped", "127.0.0.1");
+        let fingerprint = |name: &str| {
+            let pem = std::fs::read(files.path(format!("{name}.pem"))).unwrap();
+            let leaf = rustls_pemfile::certs(&mut pem.as_slice()).next().unwrap().unwrap();
+            crate::chunk_integrity::sha256(leaf.as_ref())
+        };
+        let hex = |digest: [u8; 32]| {
+            digest.iter().fold(String::with_capacity(64), |mut text, byte| {
+                write!(&mut text, "{byte:02x}").unwrap();
+                text
+            })
+        };
+        let first = fingerprint("peer");
+        let admission = NativeTenantAdmission::parse(
+            &format!("{} first\n{} second\n", hex(first), hex(fingerprint("second"))),
+            NonZeroUsize::new(1).unwrap(),
+        ).unwrap();
+        let held = admission.reserve(Some(first)).unwrap();
+        let tls = config(&files);
+        let mut server = MetaNodeServer::bind(
+            "127.0.0.1:0",
+            MetaNodeOptions { tls: Some(tls), ..Default::default() },
+        ).unwrap();
+        server.enable_native_tenant_admission(admission).unwrap();
+        let endpoint = server.local_addr().unwrap().to_string();
+        let stop = server.shutdown_handle();
+        let _running = Running {
+            stop: Box::new(move || stop.stop()),
+            worker: Some(std::thread::spawn(move || server.serve())),
+        };
+        let call = |name: &str, key: &str| {
+            let tls = ApiTlsConfig::load(&ApiTlsOptions {
+                ca_certificate: files.path("ca.pem"),
+                certificate: files.path(format!("{name}.pem")),
+                private_key: files.path(format!("{name}.key")),
+            }).unwrap();
+            let mut client = RemoteMetaClient::connect(
+                &endpoint, &MetaClientOptions { tls: Some(tls), ..Default::default() },
+            ).unwrap();
+            client.native_object(begin_request(key)).unwrap_err().to_string()
+        };
+        assert!(call("peer", "first").contains("native tenant publication limit reached"));
+        assert!(call("second", "first").contains("requires durable metadata storage"));
+        assert!(call("unmapped", "second").contains("native publication requires a configured tenant"));
+        drop(held);
+        assert!(call("peer", "second").contains("requires durable metadata storage"));
+    }
+
+    #[test]
     fn api_tls_bounds_stalled_handshakes_and_server_shutdown() {
         let files = TlsFiles::new();
         let tls = config(&files);

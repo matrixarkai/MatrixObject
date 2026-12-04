@@ -35,6 +35,7 @@ mod log_chunk_pipeline_tests {
             .map(|request| {
                 let (reply, _kept) = std::sync::mpsc::sync_channel(1);
                 Request {
+                    _admission: None,
                     progress: RequestProgress::new(false),
                     request,
                     reply,

@@ -293,6 +293,7 @@ pub struct MetaNodeServer {
     listener: TcpListener,
     meta: Arc<Mutex<NodeMeta>>,
     options: MetaNodeOptions,
+    native_tenant_admission: Option<super::NativeTenantAdmission>,
     counters: Arc<MetaCounters>,
     stop: Arc<ServerShutdown>,
     heartbeat_ttl_ms: Option<u64>,
@@ -359,6 +360,7 @@ impl MetaNodeServer {
                 retirement_progress: Arc::default(),
             })),
             options,
+            native_tenant_admission: None,
             counters: Arc::new(MetaCounters::default()),
             stop: Arc::new(ServerShutdown::default()),
             heartbeat_ttl_ms: None,
@@ -659,6 +661,19 @@ impl MetaNodeServer {
         }
     }
 
+    /// Configure an outstanding native publication limit per authenticated tenant.
+    pub fn enable_native_tenant_admission(
+        &mut self,
+        admission: super::NativeTenantAdmission,
+    ) -> std::io::Result<()> {
+        if self.options.tls.is_none() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
+                "native tenant admission requires mutual TLS"));
+        }
+        self.native_tenant_admission = Some(admission);
+        Ok(())
+    }
+
     /// Accept and serve until the shutdown handle is used.
     pub fn serve(self) -> std::io::Result<()> {
         let worker_threads = self.options.worker_threads.max(1);
@@ -693,8 +708,9 @@ impl MetaNodeServer {
             let counters = Arc::clone(&self.counters);
             let stop = Arc::clone(&self.stop);
             let options = self.options.clone();
+            let tenant_admission = self.native_tenant_admission.clone();
             handles.push(std::thread::spawn(move || {
-                accept_loop(listener, meta, counters, stop, options, dispatch, responders);
+                accept_loop(listener, meta, counters, stop, options, dispatch, responders, tenant_admission);
             }));
         }
         // Replicated storage runs cleanup on its leader's bounded proposal path.
@@ -782,10 +798,11 @@ fn accept_loop(
     options: MetaNodeOptions,
     dispatch: super::connections::Dispatch,
     responders: usize,
+    tenant_admission: Option<super::NativeTenantAdmission>,
 ) {
     let handlers = (0..responders).map(|_| {
         |code, payload: &[u8], peer_fingerprint| {
-            frame_response(code, payload, peer_fingerprint, &meta, &counters, &options)
+            frame_response(code, payload, peer_fingerprint, &meta, &counters, &options, tenant_admission.as_ref())
         }
     }).collect();
     super::connections::accept_loop_with_authenticated_responders(
@@ -812,6 +829,7 @@ fn frame_response(
     meta: &Arc<Mutex<NodeMeta>>,
     counters: &Arc<MetaCounters>,
     options: &MetaNodeOptions,
+    tenant_admission: Option<&super::NativeTenantAdmission>,
 ) -> Vec<u8> {
     #[cfg(all(test, feature = "metadata-consensus"))]
     let received = (code == MetaRequestCode::NativeObject as u8 && trace_native_metadata_dispatch())
@@ -849,7 +867,7 @@ fn frame_response(
                         "retirement discovery requires authenticated metadata transport",
                     );
                 }
-                let response = dispatch_with_retirement_verification(meta, request, options).and_then(|reply| {
+                let response = dispatch_with_retirement_verification(meta, request, options, peer_fingerprint, tenant_admission).and_then(|reply| {
                     crate::cluster::message::check_reply_size(
                         reply.payload_len(),
                         options.max_payload_bytes,
@@ -888,6 +906,8 @@ fn dispatch_with_retirement_verification(
     meta: &Arc<Mutex<NodeMeta>>,
     request: MetaRequest,
     options: &MetaNodeOptions,
+    peer_fingerprint: Option<[u8; 32]>,
+    tenant_admission: Option<&super::NativeTenantAdmission>,
 ) -> Result<MetaReply, ObjectError> {
     use crate::native_object_outcome::native_operation::Operation;
 
@@ -902,7 +922,15 @@ fn dispatch_with_retirement_verification(
             }
         }
     }
-    apply(meta, request, options.max_payload_bytes)
+    let admission = match (tenant_admission, &request) {
+        (Some(admission), MetaRequest::NativeObject(command))
+            if matches!(command.operation.as_ref(), Some(Operation::Begin(_) | Operation::Extend(_) | Operation::Publish(_))) =>
+        {
+            Some(admission.reserve(peer_fingerprint)?)
+        }
+        _ => None,
+    };
+    apply_with_admission(meta, request, options.max_payload_bytes, admission)
 }
 
 #[cfg(all(feature = "metadata-consensus", feature = "replica-server"))]
@@ -997,6 +1025,15 @@ fn apply(
     request: MetaRequest,
     max_payload_bytes: usize,
 ) -> Result<MetaReply, ObjectError> {
+    apply_with_admission(meta, request, max_payload_bytes, None)
+}
+
+fn apply_with_admission(
+    meta: &Arc<Mutex<NodeMeta>>,
+    request: MetaRequest,
+    max_payload_bytes: usize,
+    _admission: Option<super::metadata_tenant_admission::Permit>,
+) -> Result<MetaReply, ObjectError> {
     #[cfg(all(test, feature = "metadata-consensus"))]
     let lock_requested = (trace_native_metadata_dispatch() && is_native_metadata_position(&request))
         .then(super::consensus_checkpoint::checkpoint_clock_ns);
@@ -1017,7 +1054,7 @@ fn apply(
     #[cfg(feature = "metadata-consensus")]
     if let Some(consensus) = guard.consensus.clone() {
         drop(guard);
-        let result = consensus.request(request);
+        let result = consensus.request(request, _admission);
         #[cfg(test)]
         if let Some((requested, acquired)) = lock_requested.zip(lock_acquired) {
             eprintln!("NATIVE_METADATA_SERVER_LOCK {requested} {acquired}");

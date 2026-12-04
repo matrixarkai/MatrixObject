@@ -384,3 +384,9 @@ no journal or metadata service in the measured path. They demonstrate overlap of
 replica processing and response waits; they do not rate durable throughput,
 metadata capacity, multihost performance or a saturated cluster. CI checks stored
 results and completion, never a timing ratio or throughput threshold.
+
+### Native metadata tenant admission
+
+Set `MATRIXOBJECT_NATIVE_TENANT_ADMISSION_FILE` on each metadata node to enable node-local admission for native begin, extend, and publish requests. The metadata API must use mutual TLS. The file contains one SHA-256 fingerprint of the DER-encoded client leaf certificate and one tenant name per line, separated by whitespace. Map both the old and new fingerprints to the same name during credential rotation.
+
+`MATRIXOBJECT_NATIVE_TENANT_MAX_IN_FLIGHT` sets the positive outstanding-request limit per tenant and defaults to one. Connections authenticated as the same tenant share the limit. A request continues to count while consensus owns it, including after a client timeout. Unmapped credentials receive a refusal for these publication operations. Existing connection and frame limits still apply.
