@@ -119,3 +119,7 @@ lock. Segmented journal checkpoints capture state and fold dirty index paths in 
 background worker. Pinned snapshots can require payload copy-on-write, and general
 overwrites still scan page data. Checkpoint and repair interference require their
 own measurements before claiming flat tail latency.
+
+### Ownership batching delay
+
+Set `MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US` to request a short wait before a queued native create when another mutation is already offered. The default is zero and the maximum is 1,000 microseconds. The worker waits before acquiring the replica lock. Idle requests keep their immediate path. The setting applies to standalone replicas with a local journal.

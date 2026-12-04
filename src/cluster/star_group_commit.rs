@@ -135,22 +135,17 @@ impl Committer {
         let (sender, receiver) = mpsc::sync_channel(if deferred { MAX_GROUP_REQUESTS } else { 0 });
         let worker_replica = Arc::clone(&replica);
         let offered_requests = Arc::new(AtomicUsize::new(0));
-        #[cfg(test)]
         let worker_offers = Arc::clone(&offered_requests);
+        let configured_dwell = std::env::var_os("MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US");
         #[cfg(test)]
-        let ownership_dwell = std::env::var("MATRIXOBJECT_TEST_OWNERSHIP_DWELL_US")
-            .ok()
-            .map(|value| {
-                let micros: u64 = value.parse().expect("invalid ownership batching dwell");
-                assert!(micros <= 1000, "ownership batching dwell exceeds 1 ms");
-                std::time::Duration::from_micros(micros)
-            })
-            .unwrap_or_default();
+        let configured_dwell = configured_dwell
+            .or_else(|| std::env::var_os("MATRIXOBJECT_TEST_OWNERSHIP_DWELL_US"));
+        let ownership_dwell = parse_ownership_dwell(configured_dwell.as_deref())?;
         let worker = std::thread::Builder::new()
             .name("star-journal-sync".into())
             .spawn(move || run(
                 receiver, worker_replica, max_payload_bytes,
-                #[cfg(test)] worker_offers, #[cfg(test)] ownership_dwell,
+                worker_offers, ownership_dwell,
             ))?;
         Ok(Arc::new(Self {
             replica,
@@ -339,12 +334,25 @@ fn collect_ready(
     None
 }
 
+fn parse_ownership_dwell(value: Option<&std::ffi::OsStr>) -> std::io::Result<std::time::Duration> {
+    let Some(value) = value else {
+        return Ok(std::time::Duration::ZERO);
+    };
+    let micros = value.to_str().and_then(|value| value.parse::<u64>().ok())
+        .filter(|&value| value <= 1000)
+        .ok_or_else(|| std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US must be an integer from 0 to 1000",
+        ))?;
+    Ok(std::time::Duration::from_micros(micros))
+}
+
 fn run(
     receiver: Receiver<Job>,
     replica: Arc<Mutex<NodeReplica>>,
     max_payload_bytes: usize,
-    #[cfg(test)] offered_requests: Arc<AtomicUsize>,
-    #[cfg(test)] ownership_dwell: std::time::Duration,
+    offered_requests: Arc<AtomicUsize>,
+    ownership_dwell: std::time::Duration,
 ) {
     let mut pending = None;
     let mut jobs = Vec::with_capacity(MAX_GROUP_REQUESTS);
@@ -354,12 +362,11 @@ fn run(
             Some(job) => job,
             None => return,
         };
-        #[cfg(test)]
         if !ownership_dwell.is_zero()
             && offered_requests.load(Ordering::Acquire) > 1
             && first.request.as_ref().and_then(fresh_create).is_some()
         {
-            // Compare a bounded coalescing delay only when another request is
+            // Allow a short coalescing delay only when another request is
             // already offered. Keep the replica lock available during the delay.
             std::thread::sleep(ownership_dwell);
         }
