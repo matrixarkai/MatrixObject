@@ -172,3 +172,30 @@ To run the benchmark with four metadata clients, set
 dedicated ext4 fixture, and set `MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US` for
 each run. On Linux, `MATRIXOBJECT_NATIVE_TEST_BLOCK_IO=1` enables fixture
 block-device accounting.
+
+## Warm publication latency across catalog sizes
+
+The optimized metaserver at commit `c0df2cb6` ran against fresh clusters at
+three catalog sizes in both orders. Each cluster used three metadata voters,
+three memory-backed storage replicas, and the same tenant admission limits.
+Under saturated load, eight competing writers ran alongside the foreground
+client. Each window warmed up for 64 iterations before timing 256
+foreground 4 KiB publications. Every run verified the final payload.
+
+| Run order | Objects | Saturated publish p95 | Saturated publish p99 |
+| --- | ---: | ---: | ---: |
+| Ascending | 128 | 8.056 ms | 8.971 ms |
+| Ascending | 16,384 | 8.122 ms | 8.957 ms |
+| Ascending | 32,768 | 7.586 ms | 8.275 ms |
+| Descending | 128 | 7.020 ms | 7.624 ms |
+| Descending | 16,384 | 7.354 ms | 7.723 ms |
+| Descending | 32,768 | 7.927 ms | 9.422 ms |
+
+At 16,384 objects, saturated p95 stayed within 5% of the 128-object
+measurement in both orders. At 32,768 objects it fell by 5.8% in the
+ascending order and rose by 12.9% in the descending order. Saturated p99 at
+32,768 objects moved by −7.7% and +23.6%, respectively. These results leave
+latency at 32,768 objects sensitive to run order. With normal checkpoint
+cadence and tracing enabled, all six runs recorded zero checkpoint phases.
+The memory-backed workload leaves durable-storage latency and latency
+during checkpoint work open.
