@@ -34,11 +34,18 @@ fn measure_native_publication_during_repair() {
         let attempt = (index as u128 + 1).to_le_bytes();
         let mut nonce = [0; 32];
         nonce[..16].copy_from_slice(&attempt);
+        let started = Instant::now();
         let mut stage = client.begin("bucket", &key, "writer", nonce, PAYLOAD.len() as u64, None, 120_000).unwrap();
+        let begun = Instant::now();
         let owned = client.allocate(&mut stage, "native-group", PAYLOAD.len() as u64).unwrap();
+        let allocated = Instant::now();
         client.write_sealed_chunk(&stage, &owned, &PAYLOAD, attempt).unwrap();
+        let written = Instant::now();
         let published = client.publish(&stage, false).unwrap();
+        let committed = Instant::now();
         assert_eq!(published.manifest.length, PAYLOAD.len() as u64);
+        [begun - started, allocated - begun, written - allocated, committed - written]
+            .map(|phase| phase.as_nanos())
     };
     let options = ReplicaClientOptions {
         max_payload_bytes: 64 * 1024,
@@ -90,7 +97,7 @@ fn measure_native_publication_during_repair() {
     };
     let mut measurements = std::array::from_fn::<_, 2, _>(|_| {
         (
-            std::array::from_fn::<Vec<u128>, 3, _>(|_| Vec::new()),
+            std::array::from_fn::<Vec<_>, 3, _>(|_| Vec::new()),
             [0; 3],
             [0; 3],
             [0; 3],
@@ -107,7 +114,7 @@ fn measure_native_publication_during_repair() {
     };
     for pair in 0..pairs {
         let order = [pair % 2, 1 - pair % 2];
-        let mut reports = [[(0, 0, 0, 0); 3]; 2];
+        let mut reports = [[(0, 0, 0, 0, [0; 4]); 3]; 2];
         let mut overlaps = true;
         for cohort in order {
             let corpus = sizes[cohort];
@@ -120,12 +127,12 @@ fn measure_native_publication_during_repair() {
                 let measure = |client: &mut _| {
                     allocation_measurement::start();
                     let start = Instant::now();
-                    publish(client, index);
+                    let phases = publish(client, index);
                     let end = Instant::now();
                     let calls = allocation_measurement::finish().0;
-                    (start, end, calls)
+                    (start, end, calls, phases)
                 };
-                let (start, end, calls) = if condition == 0 {
+                let (start, end, calls, phases) = if condition == 0 {
                     measure(client)
                 } else {
                     repair.set_repair_transfer_limit(limit_for(cohort, condition));
@@ -146,7 +153,7 @@ fn measure_native_publication_during_repair() {
                     })
                 };
                 let after = cluster_write_bytes(cluster);
-                reports[cohort][condition] = ((end - start).as_nanos(), calls, after.0 - before.0, after.1 - before.1);
+                reports[cohort][condition] = ((end - start).as_nanos(), calls, after.0 - before.0, after.1 - before.1, phases);
             }
         }
         if overlaps {
@@ -166,10 +173,10 @@ fn measure_native_publication_during_repair() {
                     repair_only_writes[condition].0 += after.0 - before.0;
                     repair_only_writes[condition].1 += after.1 - before.1;
                 }
-                for (condition, (elapsed, calls, data, meta)) in
+                for (condition, (elapsed, calls, data, meta, phases)) in
                     reports[cohort].into_iter().take(conditions).enumerate()
                 {
-                    latency[condition].push(elapsed);
+                    latency[condition].push((elapsed, pair, phases));
                     allocation_calls[condition] += calls;
                     storage_writes[condition] += data;
                     metadata_writes[condition] += meta;
@@ -198,13 +205,18 @@ fn measure_native_publication_during_repair() {
             let samples = &mut latency[index];
             samples.sort_unstable();
             let count = samples.len();
-            let percentile = |p: usize| samples[(count * p).div_ceil(100) - 1];
+            let percentile = |p: usize| samples[(count * p).div_ceil(100) - 1].0;
             eprintln!(
                 "NATIVE_PUBLICATION_REPAIR corpus={corpus} condition={condition} pairs={count} p50_ns={} p95_ns={} p99_ns={} max_ns={} allocations={} data_B={} meta_B={} logical_B={}",
-                percentile(50), percentile(95), percentile(99), samples[count - 1],
+                percentile(50), percentile(95), percentile(99), samples[count - 1].0,
                 allocation_calls[index], storage_writes[index], metadata_writes[index],
                 count * PAYLOAD.len(),
             );
+            for &(total, pair, [begin, allocate, write, commit]) in samples.iter().rev().take(5) {
+                eprintln!(
+                    "NATIVE_PUBLICATION_REPAIR_TAIL corpus={corpus} condition={condition} pair={pair} total_ns={total} begin_ns={begin} allocate_ns={allocate} write_ns={write} commit_ns={commit}",
+                );
+            }
         }
     }
 }
