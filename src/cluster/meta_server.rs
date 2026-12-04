@@ -253,7 +253,7 @@ pub struct MetaNodeOptions {
     /// frame can make the node allocate.
     /// Also bounds outgoing payloads, including failure messages; minimum 24 bytes.
     pub max_payload_bytes: usize,
-    /// Request workers; each has a companion that shares persistent connections.
+    /// Connection loops. Replicated metadata can use additional request responders per loop.
     pub worker_threads: usize,
     /// Maximum persistent API connections handled by each I/O loop.
     pub connections_per_worker: usize,
@@ -662,6 +662,25 @@ impl MetaNodeServer {
     /// Accept and serve until the shutdown handle is used.
     pub fn serve(self) -> std::io::Result<()> {
         let worker_threads = self.options.worker_threads.max(1);
+        let node = self.meta.lock().map_err(|_| std::io::Error::other("metadata lock poisoned"))?;
+        let local_storage = node.storage.is_some();
+        #[cfg(feature = "metadata-consensus")]
+        let responders = if node.consensus.is_some() {
+            // Waiting on one quorum round should not block every connection on the I/O loop.
+            // Preserve the connection and frame-memory budgets while bounding extra responders.
+            (8 / worker_threads).clamp(1, 2)
+        } else {
+            1
+        };
+        #[cfg(not(feature = "metadata-consensus"))]
+        let responders = 1;
+        #[cfg(test)]
+        let responders = if std::env::var_os("MATRIXOBJECT_TEST_SERIAL_META_RESPONDERS").is_some() {
+            1
+        } else {
+            responders
+        };
+        drop(node);
         let dispatch = super::connections::Dispatch::new(
             worker_threads,
             self.options.connections_per_worker.max(1),
@@ -675,13 +694,11 @@ impl MetaNodeServer {
             let stop = Arc::clone(&self.stop);
             let options = self.options.clone();
             handles.push(std::thread::spawn(move || {
-                accept_loop(listener, meta, counters, stop, options, dispatch);
+                accept_loop(listener, meta, counters, stop, options, dispatch, responders);
             }));
         }
         // Replicated storage runs cleanup on its leader's bounded proposal path.
         // Only standalone durable storage needs a separate local timer.
-        let local_storage = self.meta.lock()
-            .map_err(|_| std::io::Error::other("metadata lock poisoned"))?.storage.is_some();
         if local_storage {
             let meta = Arc::clone(&self.meta);
             let stop = Arc::clone(&self.stop);
@@ -764,12 +781,16 @@ fn accept_loop(
     stop: Arc<ServerShutdown>,
     options: MetaNodeOptions,
     dispatch: super::connections::Dispatch,
+    responders: usize,
 ) {
-    super::connections::accept_loop(
+    let handlers = (0..responders).map(|_| {
+        |code, payload: &[u8]| frame_response(code, payload, &meta, &counters, &options)
+    }).collect();
+    super::connections::accept_loop_with_responders(
         listener,
         &counters.requests,
         &counters.failures,
-        |code, payload| frame_response(code, payload, &meta, &counters, &options),
+        handlers,
         stop,
         super::connections::Options {
             tls: options.tls.clone(),
