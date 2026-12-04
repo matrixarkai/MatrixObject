@@ -29,7 +29,7 @@ impl MetaSnapshot {
         let version = magic
             .strip_prefix("MOSRSMETA")
             .and_then(|suffix| suffix.parse::<u64>().ok())
-            .filter(|version| (1..=27).contains(version))
+            .filter(|version| (1..=28).contains(version))
             .ok_or_else(|| {
                 ObjectError::Corruption("metadata snapshot byte magic mismatch".to_string())
             })?;
@@ -38,8 +38,8 @@ impl MetaSnapshot {
                 "metadata snapshot byte magic mismatch".to_string(),
             ));
         }
-        if cursor.stream.is_some() && !(18..=27).contains(&version) {
-            return Err(ObjectError::Corruption("streamed metadata snapshot needs version 18 through 27".into()));
+        if cursor.stream.is_some() && !(18..=28).contains(&version) {
+            return Err(ObjectError::Corruption("streamed metadata snapshot needs version 18 through 28".into()));
         }
         let has_transaction_read_versions = version >= 2;
         let has_tombstone_compaction_counters = version >= 3;
@@ -373,6 +373,9 @@ impl MetaSnapshot {
         }
         if (version >= 25) != cluster_features.has(crate::cluster_features::FEATURE_NATIVE_OBJECT_STATE) {
             return Err(ObjectError::Corruption("native object snapshot reader floor mismatch".into()));
+        }
+        if (version >= 28) != cluster_features.has(crate::cluster_features::FEATURE_NATIVE_TENANT_STAGES) {
+            return Err(ObjectError::Corruption("metadata tenant stage reader floor differs".into()));
         }
         if (version >= 27) != cluster_features.has_native_extensions() {
             return Err(ObjectError::Corruption("native extension snapshot reader floor mismatch".into()));

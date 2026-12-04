@@ -131,6 +131,7 @@ fn historical_snapshot25_and_outcome18_remain_readable() {
     let mut s = crate::native_object_outcome_tests::service();
     let start = start(2, None, 4);
     let change = NativeObjectChange {
+        stage_quota: None,
         version: 1,
         now_ms: 1000,
         operation: Some(Operation::Begin(NativeBegin {
@@ -230,6 +231,7 @@ fn legacy_native_commands_cannot_operate_on_physical_member_state() {
     let id = start(2, None, 4).header.unwrap().object_id();
     let m = (**s.chunk_catalog.get(&id).unwrap()).clone();
     let change = NativeObjectChange {
+        stage_quota: None,
         version: 1,
         now_ms: 1003,
         operation: Some(Operation::OpenPin(

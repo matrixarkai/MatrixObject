@@ -172,9 +172,20 @@ fn main() {
                 .parse::<std::num::NonZeroUsize>()
                 .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput,
                     "native tenant limit must be a positive integer"))?;
-            matrixobjectstore_rs::cluster::NativeTenantAdmission::from_file(
+            let admission = matrixobjectstore_rs::cluster::NativeTenantAdmission::from_file(
                 std::path::Path::new(&path), limit,
-            )
+            )?;
+            match std::env::var("MATRIXOBJECT_NATIVE_TENANT_MAX_STAGES") {
+                Ok(value) => {
+                    let stages = value.parse::<std::num::NonZeroUsize>().map_err(|_| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidInput,
+                            "native tenant stage limit must be a positive integer")
+                    })?;
+                    admission.with_stage_limit(stages)
+                }
+                Err(std::env::VarError::NotPresent) => Ok(admission),
+                Err(error) => Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, error)),
+            }
         })
         .transpose()
         .unwrap_or_else(|error| {

@@ -1706,7 +1706,7 @@ fn prepare_batch(
             Ok(())
         };
         let (outcome, reply) = match admission
-            .and_then(|_| prepare_with(draft.service, &request.request, limit, groups, live))
+            .and_then(|_| prepare_with(draft.service, &request.request, limit, groups, live, request.reply.admission.as_ref()))
         {
             Ok((outcome, reply)) => (outcome, reply.map(Ok)),
             Err(error) => (Vec::new(), Some(Err(error))),
@@ -1761,7 +1761,7 @@ fn prepare(
     limit: usize,
     groups: &super::ChunkGroupCatalog,
 ) -> Result<(Vec<u8>, Option<MetaReply>), ObjectError> {
-    prepare_with(service, request, limit, groups, None)
+    prepare_with(service, request, limit, groups, None, None)
 }
 
 fn prepare_with(
@@ -1770,8 +1770,9 @@ fn prepare_with(
     limit: usize,
     groups: &super::ChunkGroupCatalog,
     live: Option<&LeaderLiveness>,
+    admission: Option<&super::metadata_tenant_admission::Permit>,
 ) -> Result<(Vec<u8>, Option<MetaReply>), ObjectError> {
-    let result = prepare_with_inner(service, request, limit, groups, live)?;
+    let result = prepare_with_inner(service, request, limit, groups, live, admission)?;
     if service
         .cluster_features
         .has(crate::cluster_features::FEATURE_NATIVE_OBJECT_STATE)
@@ -1789,6 +1790,7 @@ fn prepare_with_inner(
     limit: usize,
     groups: &super::ChunkGroupCatalog,
     live: Option<&LeaderLiveness>,
+    admission: Option<&super::metadata_tenant_admission::Permit>,
 ) -> Result<(Vec<u8>, Option<MetaReply>), ObjectError> {
     let stamped = if matches!(request, MetaRequest::ReportChunkNode { .. }) {
         Some(super::health_report::stamp(request.clone(), service)?)
@@ -1819,7 +1821,7 @@ fn prepare_with_inner(
     }
     if let MetaRequest::NativeObject(command) = request {
         if !command.is_read() {
-            let (outcome, reply) = super::native_object_commands::prepare(service, groups, command, limit, super::staged_lease_sweeper::now_ms()?)?;
+            let (outcome, reply) = super::native_object_commands::prepare_with_admission(service, groups, command, limit, super::staged_lease_sweeper::now_ms()?, admission)?;
             return Ok((outcome.to_payload()?, Some(reply)));
         }
     }

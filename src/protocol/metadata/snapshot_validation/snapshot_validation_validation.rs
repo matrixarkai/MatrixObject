@@ -42,6 +42,11 @@ impl MetaSnapshot {
             {
                 return Err(ObjectError::Corruption("native extent retirement reader floor is not activated".into()));
             }
+            if self.native_objects.has_tenant_stages()
+                && !self.cluster_features.has(crate::cluster_features::FEATURE_NATIVE_TENANT_STAGES)
+            {
+                return Err(ObjectError::Corruption("native tenant stages require tenant stage readers".into()));
+            }
             self.native_objects.validate_snapshot(&self.chunk_catalog, self.placement_commit_index)?;
             if self.chunk_catalog.iter().filter(|(_, m)| m.initialized_log.is_some()).any(|(id, _)| self.object_manifests.get(id).is_some())
                 || self.native_objects.staged_objects().any(|id| self.object_manifests.get(id).is_some()) {

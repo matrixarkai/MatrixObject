@@ -174,6 +174,26 @@ pub struct NativeObjectChange {
         tags = "3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18"
     )]
     pub operation: Option<native_operation::Operation>,
+    #[prost(message, optional, tag = "19")]
+    pub stage_quota: Option<NativeStageQuota>,
+}
+
+/// Leader-assigned quota bound to an authenticated tenant, carried only in the outcome.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct NativeStageQuota {
+    #[prost(bytes = "vec", tag = "1")]
+    pub tenant_id: Vec<u8>,
+    #[prost(uint32, tag = "2")]
+    pub max_stages: u32,
+}
+
+impl NativeStageQuota {
+    pub(crate) fn tenant(&self) -> Result<[u8; 32], ObjectError> {
+        if self.max_stages == 0 || self.max_stages as usize >= crate::native_object_state::MAX_NATIVE_STAGES {
+            return Err(invalid("invalid native tenant stage limit"));
+        }
+        crate::native_object_state::decode_stage_tenant(&self.tenant_id)
+    }
 }
 pub mod native_operation {
     #[derive(Clone, PartialEq, Eq, prost::Oneof)]
@@ -266,6 +286,15 @@ impl NativeObjectChange {
         operation: Operation,
         now_ms: u64,
     ) -> Result<crate::placement_outcome::PlacementOutcome, ObjectError> {
+        Self::decide_with_quota(service, operation, now_ms, None)
+    }
+
+    pub(crate) fn decide_with_quota(
+        service: &MatrixMetaService,
+        operation: Operation,
+        now_ms: u64,
+        stage_quota: Option<NativeStageQuota>,
+    ) -> Result<crate::placement_outcome::PlacementOutcome, ObjectError> {
         let before_index = service.placement_commit_index;
         let after_index = before_index
             .checked_add(1)
@@ -274,6 +303,7 @@ impl NativeObjectChange {
             version: 2,
             now_ms,
             operation: Some(operation),
+            stage_quota,
         };
         change.check(
             service,
@@ -282,7 +312,7 @@ impl NativeObjectChange {
             Some(crate::object_manifest::admission_cap()),
         )?;
         let outcome = crate::placement_outcome::PlacementOutcome {
-            version: 19,
+            version: if change.stage_quota.is_some() { 20 } else { 19 },
             before_index,
             after_index,
             native: Some(change),
@@ -298,6 +328,12 @@ impl NativeObjectChange {
             || before.checked_add(1) != Some(after)
         {
             return Err(invalid("invalid native outcome version, time or positions"));
+        }
+        if let Some(quota) = &self.stage_quota {
+            quota.tenant()?;
+            if self.version != 2 || !matches!(self.operation.as_ref(), Some(Operation::Begin(_))) {
+                return Err(invalid("native tenant quota requires a physical stage begin"));
+            }
         }
         match self
             .operation
@@ -563,6 +599,11 @@ impl NativeObjectChange {
                 ));
             }
         }
+        if self.stage_quota.is_some()
+            && !service.cluster_features.has(crate::cluster_features::FEATURE_NATIVE_TENANT_STAGES)
+        {
+            return Err(refused("native tenant stage readers are not activated"));
+        }
         let mut draft = NativeDraft {
             state: service.native_objects.clone(),
             publication: None,
@@ -657,7 +698,7 @@ impl NativeObjectChange {
                 }
                 if !draft
                     .state
-                    .begin(start.clone(), catalog, self.now_ms)?
+                    .begin_with_quota(start.clone(), catalog, self.now_ms, self.stage_quota.as_ref())?
                 {
                     return Err(invalid("committed native begin is not a new transition"));
                 }
