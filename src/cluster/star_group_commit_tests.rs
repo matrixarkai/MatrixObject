@@ -4,6 +4,25 @@ use super::super::super::message::ConditionalChunkWrite;
 use super::super::append_outcome_tests::{page, Fixture};
 use super::*;
 
+#[test]
+fn ownership_dwell_is_opt_in_and_bounded() {
+    use std::{ffi::OsStr, time::Duration};
+
+    assert_eq!(parse_ownership_dwell(None).unwrap(), Duration::ZERO);
+    for micros in [0, 750, 1000] {
+        assert_eq!(
+            parse_ownership_dwell(Some(OsStr::new(&micros.to_string()))).unwrap(),
+            Duration::from_micros(micros),
+        );
+    }
+    for invalid in ["", "-1", "1.5", "1001"] {
+        assert_eq!(
+            parse_ownership_dwell(Some(OsStr::new(invalid))).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput,
+        );
+    }
+}
+
 fn job(request: ReplicaRequest, wire_bytes: usize) -> (Job, Receiver<ResultReply>) {
     let (reply, receive) = mpsc::sync_channel(1);
     (
