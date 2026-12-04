@@ -457,13 +457,51 @@ mod worker {
         }
     }
 
-    fn run_retirement(config: Config, identity: MetaGroupIdentity) {
+    fn retirement_poll(mut step: impl FnMut() -> bool) {
         const STEPS_PER_POLL: usize = 8;
+        for _ in 0..STEPS_PER_POLL {
+            if !step() {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn retirement_poll_bounds_backlog_and_stops_when_idle() {
+        let backlog = std::cell::Cell::new(11);
+        let calls = std::cell::Cell::new(0);
+        let step = || {
+            calls.set(calls.get() + 1);
+            if backlog.get() == 0 {
+                return false;
+            }
+            backlog.set(backlog.get() - 1);
+            true
+        };
+        retirement_poll(step);
+        assert_eq!(backlog.get(), 3);
+        assert_eq!(calls.get(), 8);
+        retirement_poll(step);
+        assert_eq!(backlog.get(), 0);
+        assert_eq!(calls.get(), 12);
+    }
+
+    #[test]
+    fn retirement_poll_stops_after_the_first_blocked_step() {
+        let mut calls = 0;
+        retirement_poll(|| {
+            calls += 1;
+            false
+        });
+        assert_eq!(calls, 1);
+    }
+
+    fn run_retirement(config: Config, identity: MetaGroupIdentity) {
         let mut cursor = NativeRetirementCursor::default();
         let mut active = None;
         let mut client = None;
         loop {
-            for _ in 0..STEPS_PER_POLL {
+            retirement_poll(|| {
                 let step = (|| -> Result<bool, matrixobjectstore_rs::ObjectError> {
                     if client.is_none() {
                         client = Some(RemoteMetaClient::connect_verified_raft_catalog(
@@ -497,8 +535,7 @@ mod worker {
                     Ok(true)
                 })();
                 match step {
-                    Ok(true) => {}
-                    Ok(false) => break,
+                    Ok(more) => more,
                     Err(error) => {
                         eprintln!("native retirement will retry: {error}");
                         if let Some((stage_id, _)) = active.take() {
@@ -506,10 +543,10 @@ mod worker {
                             cursor = NativeRetirementCursor { stage_id, allocation_id: u64::MAX };
                         }
                         client = None;
-                        break;
+                        false
                     }
                 }
-            }
+            });
             std::thread::sleep(config.interval);
         }
     }
