@@ -1299,9 +1299,13 @@ impl NativeObjectState {
             None
         };
         if let (Some(tenant), Some(quota)) = (tenant, quota) {
-            let usage = self.stages.values().filter(|stage| stage.tenant == Some(tenant)).count()
-                + self.retired_stages.values().filter(|stage| stage.stage.tenant == Some(tenant)).count();
-            if usage >= quota.max_stages as usize {
+            let limit_reached = self.stages.values()
+                .map(|stage| stage.tenant)
+                .chain(self.retired_stages.values().map(|retired| retired.stage.tenant))
+                .filter(|&owner| owner == Some(tenant))
+                .nth(quota.max_stages as usize - 1)
+                .is_some();
+            if limit_reached {
                 return Err(refused("native tenant durable staging limit reached"));
             }
         }
