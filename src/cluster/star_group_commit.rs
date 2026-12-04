@@ -405,10 +405,14 @@ fn apply_jobs(
     mut jobs: &mut [Job],
     max_payload: usize,
 ) -> Result<(), ObjectError> {
+    #[cfg(test)]
+    let ownership_batching = std::env::var_os("MATRIXOBJECT_TEST_DISABLE_OWNERSHIP_BATCHING").is_none();
+    #[cfg(not(test))]
+    let ownership_batching = true;
     while !jobs.is_empty() {
         let count = jobs.iter().map_while(|job| fresh_create(job.request.as_ref().unwrap())).count();
         let (run, rest) = jobs.split_at_mut(count.max(1));
-        if count > 1 && !guard.health.maintenance() {
+        if ownership_batching && count > 1 && !guard.health.maintenance() {
             check_replica_health(guard)?;
             if let Some(store) = guard.log_chunks.as_mut() {
                 let requests: Vec<_> = run.iter()
