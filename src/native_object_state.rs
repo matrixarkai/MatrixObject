@@ -740,6 +740,7 @@ struct PartialPublicationReceipt {
 pub struct NativeObjectState {
     stages: OrdMap<u64, Arc<Stage>>,
     retired_stages: OrdMap<u64, RetiredStage>,
+    tenant_stage_counts: OrdMap<[u8; 32], usize>,
     published_retirements: OrdMap<u64, Arc<NativePublishedRetirement>>,
     ready_published_retirements: OrdSet<u64>,
     partial_publication_receipts: OrdMap<u64, PartialPublicationReceipt>,
@@ -1299,13 +1300,7 @@ impl NativeObjectState {
             None
         };
         if let (Some(tenant), Some(quota)) = (tenant, quota) {
-            let limit_reached = self.stages.values()
-                .map(|stage| stage.tenant)
-                .chain(self.retired_stages.values().map(|retired| retired.stage.tenant))
-                .filter(|&owner| owner == Some(tenant))
-                .nth(quota.max_stages as usize - 1)
-                .is_some();
-            if limit_reached {
+            if self.tenant_stage_counts.get(&tenant).copied().unwrap_or_default() >= quota.max_stages as usize {
                 return Err(refused("native tenant durable staging limit reached"));
             }
         }
@@ -1314,12 +1309,29 @@ impl NativeObjectState {
         let position = stage.start.stage_id;
         let revision = self.next_revision(position)?;
         let size = self.budget(0, stage.cost())?;
+        self.add_tenant_stage(tenant);
         self.stages.insert(position, Arc::new(stage));
         self.owners.insert(id, position);
         self.last_position = position;
         self.revision = revision;
         self.body_bytes = size;
         Ok(true)
+    }
+    // Counts both live and retired stages. Moving a stage to retirement preserves its count.
+    fn add_tenant_stage(&mut self, tenant: Option<[u8; 32]>) {
+        if let Some(tenant) = tenant {
+            *self.tenant_stage_counts.entry(tenant).or_default() += 1;
+        }
+    }
+
+    fn remove_tenant_stage(&mut self, tenant: Option<[u8; 32]>) {
+        if let Some(tenant) = tenant {
+            let count = self.tenant_stage_counts.get_mut(&tenant).expect("stage tenant is indexed");
+            *count -= 1;
+            if *count == 0 {
+                self.tenant_stage_counts.remove(&tenant);
+            }
+        }
     }
     fn live_stage(
         &self,
@@ -1444,7 +1456,9 @@ impl NativeObjectState {
         }
         let size = self.budget(retired.stage.cost() + 64, 0)?;
         let revision = self.next_revision(position)?;
+        let tenant = retired.stage.tenant;
         self.retired_stages.remove(&id);
+        self.remove_tenant_stage(tenant);
         self.last_position = position;
         self.revision = revision;
         self.body_bytes = size;
@@ -1975,6 +1989,7 @@ impl NativeObjectState {
             previous = id;
             state.body_bytes = state.budget(0, stage.cost())?;
             state.owners.insert(stage.start.header()?.object_id(), id);
+            state.add_tenant_stage(stage.tenant);
             state.stages.insert(id, Arc::new(stage));
         }
         let mut previous_retired = 0;
@@ -2004,6 +2019,7 @@ impl NativeObjectState {
             }
             previous_retired = id;
             state.body_bytes = state.budget(0, stage.cost() + 64)?;
+            state.add_tenant_stage(stage.tenant);
             state.retired_stages.insert(
                 id,
                 RetiredStage {
