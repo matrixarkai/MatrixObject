@@ -518,11 +518,7 @@ impl NativeObjectClient {
         group_id: &str,
         length: u64,
     ) -> Result<NativeOwnedChunk, NativeObjectError> {
-        if length == 0 || length > self.chunk_bytes {
-            return Err(invalid("allocation exceeds configured native chunk capacity").into());
-        }
-        let group = self.group(group_id)?;
-        self.allocate_in_group(stage, group, length)
+        self.allocate_inner(stage, Some(group_id), length, #[cfg(test)] None)
     }
 
     /// Select an eligible native chunk group using quorum-confirmed metadata.
@@ -531,21 +527,52 @@ impl NativeObjectClient {
         stage: &mut NativeStageHandle,
         length: u64,
     ) -> Result<NativeOwnedChunk, NativeObjectError> {
+        self.allocate_inner(stage, None, length, #[cfg(test)] None)
+    }
+
+    #[cfg(all(test, feature = "metadata-consensus"))]
+    pub(crate) fn measure_allocate(
+        &mut self,
+        stage: &mut NativeStageHandle,
+        group_id: Option<&str>,
+        length: u64,
+    ) -> Result<(NativeOwnedChunk, [Duration; 4]), NativeObjectError> {
+        let mut timings = [Duration::ZERO; 4];
+        let owned = self.allocate_inner(stage, group_id, length, Some(&mut timings))?;
+        Ok((owned, timings))
+    }
+
+    fn allocate_inner(
+        &mut self,
+        stage: &mut NativeStageHandle,
+        group_id: Option<&str>,
+        length: u64,
+        #[cfg(test)] timings: Option<&mut [Duration; 4]>,
+    ) -> Result<NativeOwnedChunk, NativeObjectError> {
         if length == 0 || length > self.chunk_bytes {
             return Err(invalid("allocation exceeds configured native chunk capacity").into());
         }
-        let reply = self.call(NativeObjectRequest::query(NativeObjectRead {
-            kind: 7,
-            stage_id: stage.start.stage_id,
-            holder: stage.start.holder.clone(),
-            request_nonce: stage.start.request_nonce.clone(),
-            placement_length: length,
-            ..Default::default()
-        }))?.0;
-        let route = reply.placement_route
-            .ok_or_else(|| invalid("native placement reply omitted its route"))?;
-        route.membership_fence()?;
-        self.allocate_in_group(stage, Self::native_group(route)?, length)
+        #[cfg(test)]
+        let routing = timings.as_ref().map(|_| Instant::now());
+        let group = if let Some(group_id) = group_id {
+            self.group(group_id)?
+        } else {
+            let reply = self.call(NativeObjectRequest::query(NativeObjectRead {
+                kind: 7,
+                stage_id: stage.start.stage_id,
+                holder: stage.start.holder.clone(),
+                request_nonce: stage.start.request_nonce.clone(),
+                placement_length: length,
+                ..Default::default()
+            }))?.0;
+            let route = reply.placement_route
+                .ok_or_else(|| invalid("native placement reply omitted its route"))?;
+            route.membership_fence()?;
+            Self::native_group(route)?
+        };
+        #[cfg(test)]
+        let routing = routing.map(|start| start.elapsed());
+        self.allocate_in_group(stage, group, length, #[cfg(test)] timings.zip(routing))
     }
 
     fn allocate_in_group(
@@ -553,13 +580,18 @@ impl NativeObjectClient {
         stage: &mut NativeStageHandle,
         group: ChunkGroupConfig,
         length: u64,
+        #[cfg(test)] timings: Option<(&mut [Duration; 4], Duration)>,
     ) -> Result<NativeOwnedChunk, NativeObjectError> {
+        #[cfg(test)]
+        let connecting = timings.as_ref().map(|_| Instant::now());
         let [first, second, third]: [String; 3] = group.api_endpoints.try_into().unwrap();
         let mut clients = [
             RemoteReplicaClient::connect_for_native_control(first, &self.replica)?,
             RemoteReplicaClient::connect_for_native_control(second, &self.replica)?,
             RemoteReplicaClient::connect_for_native_control(third, &self.replica)?,
         ];
+        #[cfg(test)]
+        let probing = connecting.map(|_| Instant::now());
         let request = LogOpRequest::storage_probe();
         let mut replies = std::array::from_fn(|_| None);
         {
@@ -589,6 +621,8 @@ impl NativeObjectClient {
                 ..Default::default()
             });
         }
+        #[cfg(test)]
+        let probe_time = probing.map(|start| start.elapsed());
         let offset = stage
             .chunks
             .last()
@@ -619,6 +653,8 @@ impl NativeObjectClient {
             }),
             ..Default::default()
         };
+        #[cfg(test)]
+        let committing = connecting.map(|_| Instant::now());
         let reply = self
             .call(NativeObjectRequest::mutation(
                 Operation::Extend(NativeExtend {
@@ -628,6 +664,10 @@ impl NativeObjectClient {
                 0,
             ))?
             .0;
+        #[cfg(test)]
+        if let Some((timings, route)) = timings {
+            *timings = [route, probing.unwrap() - connecting.unwrap(), probe_time.unwrap(), committing.unwrap().elapsed()];
+        }
         let owned = reply
             .chunks
             .into_iter()
