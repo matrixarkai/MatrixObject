@@ -420,7 +420,7 @@ impl Cluster {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn report_metadata_worker_trace(&self, clients: usize) {
+    pub(super) fn report_metadata_worker_trace(&self, cohort: &str) {
         for node in &self.meta {
             let log = std::fs::read_to_string(node.root.join("process.stderr")).unwrap();
             for event in log.lines().filter(|line| {
@@ -430,7 +430,7 @@ impl Cluster {
                     || line.starts_with("NATIVE_WORKER_STALL ")
                     || line.starts_with("NATIVE_CHECKPOINT ")
             }) {
-                eprintln!("NATIVE_METADATA_WORKER clients={clients} node={} {event}", node.id);
+                eprintln!("NATIVE_METADATA_WORKER {cohort} node={} {event}", node.id);
             }
         }
     }
