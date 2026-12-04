@@ -1517,6 +1517,48 @@ fn verify_native_drain(cluster: &Cluster, client: &mut NativeObjectClient) {
     assert_eq!(owned.extent.unwrap().group, "native-group");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn native_placement_publishes_to_the_healthy_group_during_drain() {
+    let mut cluster = Cluster::with_independent_placement_groups();
+    let mut client = cluster.client();
+    cluster.report_placement_ready();
+    let endpoints: Vec<_> = cluster.meta.iter().map(|node| node.address.clone()).collect();
+    let mut meta = RemoteMetaClient::connect_raft_catalog(
+        &endpoints,
+        71,
+        &MetaClientOptions::default(),
+    )
+    .unwrap();
+
+    let contents = b"published during drain";
+    let len = contents.len() as u64;
+    let mut stage = client
+        .begin("bucket", "drain-fallback", "writer", [1; 32], len, None, 120_000)
+        .unwrap();
+    assert!(meta
+        .heartbeat_placement_node("native-2", 0, 1 << 30, true, true, 2)
+        .unwrap()
+        .draining);
+    let revision = stage.revision;
+    assert!(client.allocate(&mut stage, "native-group", len).is_err());
+    assert_eq!(stage.revision, revision);
+
+    let owned = client.allocate_placed(&mut stage, len).unwrap();
+    assert_eq!(owned.extent.as_ref().unwrap().group, "native-group-2");
+    client.write_sealed_chunk(&stage, &owned, contents, [1; 16]).unwrap();
+    let published = client.publish(&stage, false).unwrap();
+
+    for process in &mut cluster.meta {
+        process.restart();
+    }
+    let mut client = cluster.client();
+    let pin = client.pin("bucket", "drain-fallback", 30_000).unwrap();
+    assert_eq!(client.read_range(&pin, 0, contents.len()).unwrap(), contents);
+    client.close_pin(&pin).unwrap();
+    assert_eq!(published.manifest.extents[0].group, "native-group-2");
+}
+
 #[test]
 fn native_object_stages_pins_and_data_only_appends_survive_six_process_restarts() {
     let mut cluster = Cluster::new();
