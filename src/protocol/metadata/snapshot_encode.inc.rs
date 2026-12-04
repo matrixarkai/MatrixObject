@@ -18,11 +18,44 @@ impl MetaSnapshot {
     /// Emit the existing snapshot encoding with scratch space per record.
     pub(crate) fn visit_encoded<E>(&self, emit: &mut impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
         let mut digest = FNV1A64_OFFSET_BASIS;
+        self.visit_encoded_body(true, &mut |bytes| {
+            digest = fnv1a64_resumed(digest, bytes);
+            emit(bytes)
+        })?;
+        let mut checksum = String::with_capacity(24);
+        append_etag_of_digest(&mut checksum, digest);
+        let mut trailer = Vec::with_capacity(32);
+        append_string(&mut trailer, &checksum);
+        emit(&trailer)
+    }
+
+    #[cfg(feature = "metadata-consensus")]
+    pub(crate) fn checkpoint_encoded_len(&self, limit: u64) -> Option<u64> {
+        // The wire checksum is a length-prefixed, fixed-width hexadecimal tag.
+        let mut length = encoded_string_len("fnv1a64:0000000000000000") as u64;
+        // The catalog tracks its exact framed length as manifests change.
+        if !self.object_manifests.is_empty() {
+            length = length.checked_add(self.object_manifests.encoded_size() as u64)?;
+        }
+        if length > limit {
+            return None;
+        }
+        self.visit_encoded_body(false, &mut |bytes| -> Result<(), ()> {
+            length = length
+                .checked_add(bytes.len() as u64)
+                .filter(|&size| size <= limit)
+                .ok_or(())?;
+            Ok(())
+        }).ok()?;
+        Some(length)
+    }
+
+    fn visit_encoded_body<E>(
+        &self,
+        include_manifest_payload: bool,
+        emit_body: &mut impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
         {
-            let mut emit_body = |bytes: &[u8]| {
-                digest = fnv1a64_resumed(digest, bytes);
-                emit(bytes)
-            };
             let mut out = Vec::with_capacity(1024);
             let has_group_bytes = self
                 .placements
@@ -230,7 +263,7 @@ impl MetaSnapshot {
                 // version, so there is no older shape of it to stay compatible with.
                 true,
                 has_group_bytes,
-                &mut emit_body,
+                emit_body,
             )?;
             if has_features {
                 append_u64(&mut out, u64::from(!self.object_manifests.is_empty()));
@@ -242,7 +275,9 @@ impl MetaSnapshot {
                 append_u64(&mut out, self.object_manifests.encoded_size() as u64);
                 emit_body(&out)?;
                 out.clear();
-                self.object_manifests.visit_encoded(&mut emit_body)?;
+                if include_manifest_payload {
+                    self.object_manifests.visit_encoded(emit_body)?;
+                }
             }
             if has_features {
                 append_u64(&mut out, self.cluster_features.raised);
@@ -272,20 +307,15 @@ impl MetaSnapshot {
                 append_u64(&mut out, size as u64);
                 emit_body(&out)?;
                 out.clear();
-                self.chunk_catalog.visit_encoded(&mut emit_body)?;
+                self.chunk_catalog.visit_encoded(emit_body)?;
             }
             if native_objects {
                 let bytes = self.native_objects.to_bytes().expect("valid native object state");
                 append_u64(&mut out, bytes.len() as u64); emit_body(&out)?; out.clear(); emit_body(&bytes)?;
             }
             append_string(&mut out, &self.checksum);
-            emit_body(&out)?;
+            emit_body(&out)
         }
-        let mut checksum = String::with_capacity(24);
-        append_etag_of_digest(&mut checksum, digest);
-        let mut trailer = Vec::with_capacity(32);
-        append_string(&mut trailer, &checksum);
-        emit(&trailer)
     }
 
     pub(crate) fn encoded_size_hint(&self) -> usize {
