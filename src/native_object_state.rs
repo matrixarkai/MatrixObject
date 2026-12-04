@@ -1212,7 +1212,7 @@ impl NativeObjectState {
             }
             Some(m)
                 if m.generation == start.expected_generation
-                    && digest(m)? == start.expected_manifest_digest =>
+                    && m.validated_digest()?.as_slice() == start.expected_manifest_digest =>
             {
                 Ok(Some(m.clone()))
             }
@@ -1493,7 +1493,7 @@ impl NativeObjectState {
             |(base, range)| self.prepare_published_retirements(base, range, position),
         )?;
         let size = self.budget(cost, added)?;
-        let publication = catalog.prepare_publication(&object, before.as_deref(), after, admission)?;
+        let publication = catalog.prepare_validated_publication(&object, before.as_deref(), after, admission)?;
         if retain_partial_receipt && stage.replacement.is_some() {
             let receipt = PartialPublicationReceipt {
                 stage_id: id,

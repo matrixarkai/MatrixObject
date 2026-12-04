@@ -82,9 +82,15 @@ impl ChunkOutcome {
 
     fn validate_transition(before: Option<&ChunkManifest>, after: &ChunkManifest) -> Result<(), ObjectError> {
         after.validate()?;
+        if let Some(before) = before {
+            before.validate()?;
+        }
+        Self::validate_successor(before, after)
+    }
+
+    fn validate_successor(before: Option<&ChunkManifest>, after: &ChunkManifest) -> Result<(), ObjectError> {
         let expected = match before {
             Some(before) => {
-                before.validate()?;
                 if before.bucket != after.bucket || before.key != after.key {
                     return Err(invalid("a chunk outcome changes the object it names"));
                 }
@@ -248,14 +254,16 @@ impl ChunkCatalog {
         self.apply_manifest(after.object_id(), outcome.before.as_ref(), Cow::Owned(after))
     }
 
-    pub(crate) fn prepare_publication(
+    /// The native stage validates the successor's structure and takes its predecessor
+    /// from this catalog before preparing the transition.
+    pub(crate) fn prepare_validated_publication(
         &self,
         id: &ObjectId,
         before: Option<&ChunkManifest>,
         after: ChunkManifest,
         admission: Option<usize>,
     ) -> Result<Option<PreparedChunkPublication>, ObjectError> {
-        ChunkOutcome::validate_transition(before, &after)?;
+        ChunkOutcome::validate_successor(before, &after)?;
         if id.bucket.as_str() != after.bucket || id.key.as_str() != after.key {
             return Err(invalid("chunk publication does not match the catalog key"));
         }
