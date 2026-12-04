@@ -123,3 +123,28 @@ own measurements before claiming flat tail latency.
 ### Ownership batching delay
 
 Set `MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US` to request a short wait before a queued native create when another mutation is already offered. The default is zero and the maximum is 1,000 microseconds. The worker waits before acquiring the replica lock. Idle requests keep their immediate path. The setting applies to standalone replicas with a local journal.
+
+The following RAM-backed ext4 runs used 16,384 starting objects and eight
+writers with 512 timed publications per setting. Each pair ran both settings
+on the same fixture. Block-device accounting excludes the catalog prefill.
+
+| Workload | Run order | Block amplification at 0 µs | Block amplification at 750 µs | Publication p95 at 0 µs | Publication p95 at 750 µs |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Publication only | 0, 750 | 122.383× | 115.756× | 24.303 ms | 24.305 ms |
+| Publication only | 750, 0 | 123.186× | 116.684× | 24.257 ms | 21.060 ms |
+| Four metadata clients | 0, 750 | 127.014× | 125.820× | 22.595 ms | 24.564 ms |
+| Four metadata clients | 750, 0 | 128.033× | 125.447× | 25.151 ms | 24.530 ms |
+
+The delay reduced measured block writes in both orders. The p95 effect varied
+with workload and run order. With four metadata clients, each client completed
+64 position reads and 64 pin open/close cycles during the publication phase in
+both modes and orders. These measurements use a RAM-backed device. Validate the
+setting with the production storage and workload before enabling it.
+
+To run the benchmark with four metadata clients, set
+`MATRIXOBJECT_NATIVE_CONCURRENT_PREFILL_OBJECTS=16384` and
+`MATRIXOBJECT_NATIVE_CONTROL_CLIENTS=4`. Run
+`measure_concurrent_native_publication` as an ignored release test with a
+dedicated ext4 fixture, and set `MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US` for
+each run. On Linux, `MATRIXOBJECT_NATIVE_TEST_BLOCK_IO=1` enables fixture
+block-device accounting.
