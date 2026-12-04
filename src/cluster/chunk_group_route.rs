@@ -10,6 +10,17 @@ fn invalid(message: &str) -> ObjectError {
     ObjectError::Corruption(message.into())
 }
 
+fn matches_route_payload(message: &impl Message, bytes: &[u8]) -> bool {
+    const INLINE_ROUTE_BYTES: usize = 1024;
+    if bytes.len() > INLINE_ROUTE_BYTES {
+        return message.encode_to_vec() == bytes;
+    }
+    let mut storage = [0; INLINE_ROUTE_BYTES];
+    let encoded = &mut storage[..bytes.len()];
+    let mut output = &mut encoded[..];
+    message.encode(&mut output).is_ok() && output.is_empty() && encoded == bytes
+}
+
 #[derive(Clone, PartialEq, Eq, Message)]
 pub struct ChunkGroupRoute {
     #[prost(uint32, tag = "1")]
@@ -91,19 +102,7 @@ impl ChunkGroupRoute {
         }
         let route = Self::decode(bytes).map_err(|_| invalid("invalid chunk route protobuf"))?;
         route.membership_fence()?;
-        const INLINE_ROUTE_BYTES: usize = 1024;
-        if route.encoded_len() != bytes.len() {
-            return Err(invalid("noncanonical chunk route protobuf"));
-        }
-        let canonical = if bytes.len() <= INLINE_ROUTE_BYTES {
-            let mut storage = [0; INLINE_ROUTE_BYTES];
-            let encoded = &mut storage[..bytes.len()];
-            let mut output = &mut encoded[..];
-            route.encode(&mut output).is_ok() && output.is_empty() && encoded == bytes
-        } else {
-            route.encode_to_vec() == bytes
-        };
-        if !canonical {
+        if !matches_route_payload(&route, bytes) {
             return Err(invalid("noncanonical chunk route protobuf"));
         }
         Ok(route)
@@ -165,7 +164,7 @@ impl RoutePageRead {
             || !(1..=32).contains(&request.limit)
             || request.after.len() > 128
             || !request.after.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-            || request.encode_to_vec() != bytes
+            || !matches_route_payload(&request, bytes)
         {
             return Err(invalid("invalid route listing request"));
         }
@@ -198,7 +197,7 @@ impl RoutePage {
             || page.routes.iter().any(|route| route.membership_fence().is_err())
             || names.iter().any(Option::is_none)
             || names.windows(2).any(|pair| pair[0] >= pair[1])
-            || page.encode_to_vec() != bytes
+            || !matches_route_payload(&page, bytes)
         {
             return Err(invalid("invalid route listing reply"));
         }
@@ -230,7 +229,7 @@ impl RouteReads {
             })
             || request.placement_ids.iter().collect::<BTreeSet<_>>().len()
                 != request.placement_ids.len()
-            || request.encode_to_vec() != bytes
+            || !matches_route_payload(&request, bytes)
         {
             return Err(invalid("invalid chunk route batch request"));
         }
@@ -266,7 +265,7 @@ impl RouteBatch {
             || batch.routes.iter().filter_map(|route| route.group.as_ref())
                 .map(|group| &group.placement_id).collect::<BTreeSet<_>>().len()
                 != batch.routes.len()
-            || batch.encode_to_vec() != bytes
+            || !matches_route_payload(&batch, bytes)
         {
             return Err(invalid("invalid chunk route batch reply"));
         }
@@ -289,7 +288,7 @@ impl RouteRead {
                 .placement_id
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-            || request.encode_to_vec() != bytes
+            || !matches_route_payload(&request, bytes)
         {
             return Err(invalid("invalid chunk route request"));
         }
