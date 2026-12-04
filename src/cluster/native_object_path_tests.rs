@@ -302,17 +302,18 @@ impl Cluster {
     fn with_operation_gate(
         gate: Option<(u32, std::sync::Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>)>,
     ) -> Self {
-        Self::start_with_groups(1, gate)
+        Self::start_with_groups(1, gate, None)
     }
 
     #[cfg(target_os = "linux")]
     pub(super) fn with_independent_placement_groups() -> Self {
-        Self::start_with_groups(2, None)
+        Self::start_with_groups(2, None, None)
     }
 
     fn start_with_groups(
         groups: usize,
         gate: Option<(u32, std::sync::Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>)>,
+        drop_reply_for: Option<u32>,
     ) -> Self {
         let root = std::env::temp_dir().join(format!(
             "native-object-processes-{}-{}",
@@ -336,18 +337,24 @@ impl Cluster {
                 "",
             ));
         }
-        let data = if let Some((operation, gate)) = gate {
+        let data = if gate.is_some() || drop_reply_for.is_some() {
             result.proxies = result
                 .data
                 .iter()
                 .map(|node| {
-                    crate::cluster::chunk_log_tests::FaultProxy::with_operation_gate(
-                        node.address.clone(),
-                        0,
-                        false,
-                        Some(std::sync::Arc::clone(&gate)),
-                        operation,
-                    )
+                    if let Some((operation, gate)) = &gate {
+                        crate::cluster::chunk_log_tests::FaultProxy::with_operation_gate(
+                            node.address.clone(),
+                            0,
+                            false,
+                            Some(std::sync::Arc::clone(gate)),
+                            *operation,
+                        )
+                    } else {
+                        crate::cluster::chunk_log_tests::FaultProxy::new(
+                            node.address.clone(), drop_reply_for.unwrap(), true,
+                        )
+                    }
                 })
                 .collect();
             result
@@ -2005,6 +2012,30 @@ fn native_first_write_reconnects_after_a_probed_replica_restarts() {
     client.write_sealed_chunk(&stage, &owned, &body, [2; 16]).unwrap();
     client.publish(&stage, false).unwrap();
     let pin = client.pin("bucket", "reconnected-allocation", 120_000).unwrap();
+    assert_eq!(client.read_range(&pin, 0, body.len()).unwrap(), body);
+    client.close_pin(&pin).unwrap();
+}
+
+#[test]
+fn native_publication_reconnects_after_a_lost_probe_reply() {
+    use crate::cluster::log_op::OP_TAIL;
+
+    let cluster = Cluster::start_with_groups(1, None, Some(OP_TAIL));
+    let mut client = cluster.client();
+    let body = [49; 4096];
+    let mut stage = client.begin(
+        "bucket", "lost-publication-probe", "writer", [1; 32],
+        body.len() as u64, None, 120_000,
+    ).unwrap();
+    let owned = client.allocate(&mut stage, "native-group", body.len() as u64).unwrap();
+    client.write_sealed_chunk(&stage, &owned, &body, [2; 16]).unwrap();
+
+    client.publish(&stage, false).unwrap();
+    for proxy in &cluster.proxies {
+        let operations = proxy.operations.lock().unwrap();
+        assert_eq!(operations.iter().filter(|&&op| op == OP_TAIL).count(), 2);
+    }
+    let pin = client.pin("bucket", "lost-publication-probe", 120_000).unwrap();
     assert_eq!(client.read_range(&pin, 0, body.len()).unwrap(), body);
     client.close_pin(&pin).unwrap();
 }
