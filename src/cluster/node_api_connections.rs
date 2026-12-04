@@ -552,11 +552,23 @@ mod tests {
         second
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        second
-            .write_all(&[super::super::wire::PROTOCOL_STAMP, 2, 0, 0, 0, 0])
-            .unwrap();
-        let mut reply = [0];
-        let second_result = second.read_exact(&mut reply);
+        let second_result = (|| -> std::io::Result<()> {
+            for code in 2..34 {
+                second.write_all(&[super::super::wire::PROTOCOL_STAMP, code, 0, 0, 0, 0])?;
+                let mut reply = [0];
+                second.read_exact(&mut reply)?;
+                if reply != [code] {
+                    return Err(std::io::Error::new(
+                        ErrorKind::InvalidData,
+                        "responder returned a different request code",
+                    ));
+                }
+            }
+            Ok(())
+        })();
+        first.set_nonblocking(true).unwrap();
+        let blocked_reply = first.peek(&mut [0]);
+        first.set_nonblocking(false).unwrap();
         // Always release and join, including on assertion failure.
         release.send(()).unwrap();
         let mut first_reply = [0];
@@ -567,9 +579,9 @@ mod tests {
         }
         admitted.unwrap();
         second_result
-            .expect("idle executor must serve a second connection while the first request blocks");
+            .expect("idle executor must keep serving a connection while the first request blocks");
         first_result.unwrap();
-        assert_eq!(reply, [2]);
+        assert!(matches!(blocked_reply, Err(error) if error.kind() == ErrorKind::WouldBlock));
         assert_eq!(first_reply, [1]);
     }
     #[test]
