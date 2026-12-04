@@ -674,6 +674,24 @@ impl FaultProxy {
         probe_gate:Option<Arc<(std::sync::Mutex<usize>,std::sync::Condvar)>>,
         gate_operation:u32,
     )->Self {
+        Self::with_frame_hook(target, operation, drop_reply, probe_gate, gate_operation, None)
+    }
+
+    pub(super) fn with_state_install_hook(
+        target: String,
+        hook: impl Fn() -> std::io::Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        Self::with_frame_hook(target, 0, false, None, 0, Some(Arc::new(hook)))
+    }
+
+    fn with_frame_hook(
+        target: String,
+        operation: u32,
+        drop_reply: bool,
+        probe_gate: Option<Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>>,
+        gate_operation: u32,
+        state_install_hook: Option<Arc<dyn Fn() -> std::io::Result<()> + Send + Sync>>,
+    ) -> Self {
         use prost::Message as _;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -706,6 +724,7 @@ impl FaultProxy {
                 let fault = Arc::clone(&fault);
                 let recorded = Arc::clone(&recorded);
                 let probe_gate = probe_gate.clone();
+                let state_install_hook = state_install_hook.clone();
                 scope.spawn(move || {
                     let mut transfer = || -> std::io::Result<()> {
                         loop {
@@ -715,6 +734,11 @@ impl FaultProxy {
                             if size > 8 * 1024 * 1024 { return Err(std::io::ErrorKind::InvalidData.into()); }
                             let mut body = vec![0; size];
                             client.read_exact(&mut body)?;
+                            if header[1] == crate::cluster::wire::RequestCode::StateInstall as u8 {
+                                if let Some(hook) = &state_install_hook {
+                                    hook()?;
+                                }
+                            }
                             let seen = (header[1] == crate::cluster::wire::RequestCode::LogOp as u8)
                                 .then(|| LogOpRequest::decode(body.as_slice()).ok().map(|request| request.op)).flatten();
                             if let Some(op) = seen { recorded.lock().unwrap().push(op); }

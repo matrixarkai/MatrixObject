@@ -4,6 +4,59 @@ use super::native_object_path_tests::{cluster_write_bytes, Cluster};
 use std::time::Instant;
 
 #[test]
+fn publication_progresses_while_replica_repair_install_is_held() {
+    use crate::cluster::chunk_log_tests::FaultProxy;
+    use crate::cluster::{PageRepairStatus, RemoteReplicaClient, RemoteReplicaSet, ReplicaClientOptions};
+    use crate::{ChunkId, PageId};
+    use std::sync::{atomic::{AtomicBool, Ordering}, mpsc, Mutex};
+    use std::time::Duration;
+
+    let cluster = Cluster::new();
+    let mut endpoints = cluster.data_endpoints();
+    let options = ReplicaClientOptions::default();
+    let page = PageId { chunk_id: ChunkId::new(81, 1).unwrap(), page_index: 0 };
+    let data = [19; 1024];
+    for endpoint in &endpoints[..2] {
+        RemoteReplicaClient::connect(endpoint, &options).unwrap()
+            .write_chunk(page.clone(), 0, &data).unwrap();
+    }
+
+    let (entered, blocked) = mpsc::sync_channel(1);
+    let (release, resume) = mpsc::sync_channel(1);
+    let resume = Mutex::new(resume);
+    let first = AtomicBool::new(true);
+    let proxy = FaultProxy::with_state_install_hook(endpoints[2].clone(), move || {
+        if first.swap(false, Ordering::Relaxed) {
+            entered.send(()).map_err(std::io::Error::other)?;
+            resume.lock().unwrap().recv_timeout(Duration::from_secs(10))
+                .map_err(std::io::Error::other)?;
+        }
+        Ok(())
+    });
+    let destination = std::mem::replace(&mut endpoints[2], proxy.addr.clone());
+    let mut repair = RemoteReplicaSet::connect(&endpoints, 2, 2, &options).unwrap();
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| repair.repair_chunk(&page));
+        blocked.recv_timeout(Duration::from_secs(5)).expect("repair did not reach the destination");
+
+        let mut client = cluster.client();
+        for index in 0..8u8 {
+            let key = format!("foreground-during-held-repair-{index}");
+            let mut stage = client.begin("bucket", &key, "writer", [index + 1; 32], 4, None, 30_000).unwrap();
+            let owned = client.allocate(&mut stage, "native-group", 4).unwrap();
+            client.write_sealed_chunk(&stage, &owned, b"data", [index + 1; 16]).unwrap();
+            assert_eq!(client.publish(&stage, false).unwrap().manifest.length, 4);
+        }
+        assert!(!worker.is_finished(), "repair returned while the install was held");
+        release.send(()).expect("repair stopped waiting before foreground publications finished");
+        assert_eq!(worker.join().unwrap().unwrap().members[2], PageRepairStatus::Installed);
+    });
+
+    let mut replica = RemoteReplicaClient::connect(&destination, &options).unwrap();
+    assert_eq!(replica.read_chunk(&page, 0, data.len() as u64).unwrap().data, data);
+}
+
+#[test]
 #[ignore = "release-mode publication and repair interference benchmark"]
 fn measure_native_publication_during_repair() {
     use crate::cluster::meta_server::native_object_path_tests::allocation_measurement;
