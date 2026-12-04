@@ -18,7 +18,11 @@ fn measure_native_publication_during_repair() {
     let clock = crate::cluster::consensus_checkpoint::checkpoint_clock_ns;
     let extended = std::env::var_os("MATRIXOBJECT_NATIVE_EXTENDED_REPAIR_CATALOG").is_some();
     let (large_corpus, pairs, pages_per_repair) = if extended {
-        (16_384, 128, 2)
+        let pairs = std::env::var("MATRIXOBJECT_NATIVE_EXTENDED_REPAIR_PAIRS")
+            .map(|value| value.parse::<usize>().expect("invalid extended repair round count"))
+            .unwrap_or(128);
+        assert!((128..=512).contains(&pairs), "extended repair rounds must be in 128..=512");
+        (16_384, pairs, 2)
     } else {
         (4096, 48, 4)
     };
@@ -31,6 +35,8 @@ fn measure_native_publication_during_repair() {
     let conditions = if interleave { 3 } else { 2 };
     let repair_cases = conditions - 1;
     let seed_writes = if interleave || extended { 8 } else { 1 };
+    let minimum_pairs = if extended { pairs * 25 / 32 } else { 1 };
+    eprintln!("NATIVE_REPAIR_CONFIGURATION planned_pairs={pairs} minimum_pairs={minimum_pairs}");
     let publish = |client: &mut crate::cluster::native_object_client::NativeObjectClient, index: usize| {
         let key = format!("repair-publish-{index:08}");
         let attempt = (index as u128 + 1).to_le_bytes();
@@ -190,7 +196,6 @@ fn measure_native_publication_during_repair() {
     }
     for ((corpus, cluster), (mut latency, allocation_calls, storage_writes, metadata_writes,
         repair_only_writes, repair_only_elapsed)) in sizes.into_iter().zip(&clusters).zip(measurements) {
-        let minimum_pairs = if extended { 100 } else { 1 };
         assert!(
             latency[0].len() >= minimum_pairs,
             "corpus {corpus} produced only {} overlapping repair comparisons",

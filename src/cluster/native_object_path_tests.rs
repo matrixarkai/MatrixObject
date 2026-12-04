@@ -81,11 +81,15 @@ fn native_object_process_node() {
     std::fs::create_dir_all(&root).unwrap();
     let address = std::env::var("MATRIXOBJECT_NATIVE_PROCESS_ADDRESS").unwrap();
     if role == "data" {
-        let options = ReplicaNodeOptions {
+        let mut options = ReplicaNodeOptions {
             publication_writes: true,
             max_payload_bytes: 64 * 1024,
             ..Default::default()
         };
+        if std::env::var_os("MATRIXOBJECT_NATIVE_EXTENDED_REPAIR_PAIRS").is_some() {
+            // Allow the larger repair fixture to seed 256 KiB pages before timing.
+            options.capacity_bytes = 1 << 30;
+        }
         let journal = root.join("journal");
         let server = if std::env::var_os("MATRIXOBJECT_NATIVE_SEGMENTED_JOURNAL").is_some() {
             ReplicaNodeServer::bind_with_segmented_journal(&address, options, &journal)
