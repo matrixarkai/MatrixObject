@@ -1029,7 +1029,13 @@ fn native_partial_replacement_publishes_only_changed_chunks() {
     let chunk = client.allocate(&mut stage, "native-group", 4).unwrap();
     client.write_sealed_chunk(&stage, &chunk, b"next", [4; 16]).unwrap();
     let stage = client.recover_stage("bucket", "partial-object", "writer", [2; 32]).unwrap();
+    assert!(matches!(
+        client.confirm_partial_replacement(&stage, &before.manifest),
+        Err(crate::cluster::native_object_client::NativeObjectError::Unknown(_))
+    ));
     let after = client.publish_partial_replacement(&stage, &before.manifest).unwrap();
+    let mut verifier = cluster.client();
+    assert_eq!(verifier.confirm_partial_replacement(&stage, &before.manifest).unwrap(), after.manifest);
     assert_eq!(before.manifest.extents[0], after.manifest.extents[0]);
     assert_eq!(before.manifest.extents[2], after.manifest.extents[2]);
     assert_ne!(before.manifest.extents[1], after.manifest.extents[1]);
@@ -1040,6 +1046,10 @@ fn native_partial_replacement_publishes_only_changed_chunks() {
     client.write_sealed_overwrite(&current, &mut overwrite, 3, b"1234", "native-group").unwrap();
     let overwrite = client.recover_stage("bucket", "partial-object", "writer", [3; 32]).unwrap();
     let changed = client.publish_partial_replacement(&overwrite, &current.manifest).unwrap();
+    assert!(matches!(
+        verifier.confirm_partial_replacement(&stage, &before.manifest),
+        Err(crate::cluster::native_object_client::NativeObjectError::Unknown(_))
+    ));
     assert_eq!(changed.manifest.extents[2], current.manifest.extents[2]);
     let latest = client.pin("bucket", "partial-object", 120_000).unwrap();
     assert_eq!(client.read_range(&latest, 0, 12).unwrap(), b"lef1234tlast");
