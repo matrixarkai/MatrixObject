@@ -753,6 +753,13 @@ impl Default for TenantStageCounts {
 }
 
 impl TenantStageCounts {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Inline(entries) => entries.iter().all(Option::is_none),
+            Self::Indexed(entries) => entries.is_empty(),
+        }
+    }
+
     fn get(&self, tenant: &[u8; 32]) -> usize {
         match self {
             Self::Inline(entries) => entries
@@ -913,8 +920,7 @@ impl NativePublishedRetirement {
 
 impl NativeObjectState {
     pub(crate) fn has_tenant_stages(&self) -> bool {
-        self.stages.values().any(|stage| stage.tenant.is_some())
-            || self.retired_stages.values().any(|stage| stage.stage.tenant.is_some())
+        !self.tenant_stage_counts.is_empty()
     }
 
     pub(crate) fn requires_object_names(&self) -> bool {
