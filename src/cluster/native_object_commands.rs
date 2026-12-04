@@ -69,7 +69,7 @@ pub struct NativeRetirementEntry {
 #[derive(Clone, PartialEq, Eq, Message)]
 pub struct NativeObjectRead {
     /// 1: owned stage, 2: pinned manifest, 3: pin validity, 4: metadata position,
-    /// 5: retirement check, 6: next retirement entry, 7: allocation route, 8: native name lookup.
+    /// 5: retirement check, 6: next retirement entry, 7: allocation route, 8: native name lookup, 9: publication receipt.
     #[prost(uint32, tag = "1")]
     pub kind: u32,
     #[prost(uint64, tag = "2")]
@@ -90,6 +90,8 @@ pub struct NativeObjectRead {
     pub retirement_cursor: Option<NativeRetirementCursor>,
     #[prost(uint64, tag = "10")]
     pub placement_length: u64,
+    #[prost(uint64, tag = "11")]
+    pub stage_revision: u64,
 }
 /// Leader-assigned positions, clocks, allocation coordinates and resulting leases must
 /// be zero/absent on input. The TTL is separate from every persisted absolute deadline.
@@ -145,6 +147,10 @@ pub struct NativeObjectReply {
     pub placement_route: Option<super::chunk_group_route::ChunkGroupRoute>,
     #[prost(message, optional, tag = "12")]
     pub name: Option<NativeNameResolution>,
+    #[prost(uint64, tag = "13")]
+    pub published_generation: u64,
+    #[prost(uint64, tag = "14")]
+    pub publication_position: u64,
 }
 impl NativeObjectRequest {
     pub fn mutation(operation: Operation, ttl_ms: u64) -> Self {
@@ -204,6 +210,9 @@ impl NativeObjectRequest {
             let stage = read.kind == 1 && stage_owner && ((read.stage_id != 0 && named) || object);
             let name = read.kind == 8 && object && read.holder.is_empty()
                 && read.request_nonce.is_empty();
+            let receipt = read.kind == 9 && read.stage_id != 0 && read.stage_revision > read.stage_id
+                && read.pin_id == 0 && named && read.holder.is_empty()
+                && read.request_nonce.len() == 32 && read.request_nonce.iter().any(|&part| part != 0);
             let placement = read.kind == 7 && stage_owner && read.stage_id != 0 && named;
             let pin = matches!(read.kind, 2 | 3)
                 && read.pin_id != 0
@@ -243,10 +252,11 @@ impl NativeObjectRequest {
                                     .all(|id| id.len() == 16 && id.iter().any(|&part| part != 0))
                         })
                 }
-                None => stage || pin || position || discovery || placement || name,
+                None => stage || pin || position || discovery || placement || name || receipt,
             };
             if !valid
                 || (read.kind != 6 && read.retirement_cursor.is_some())
+                || ((read.kind == 9) != (read.stage_revision != 0))
                 || ((read.kind == 7) != (read.placement_length != 0))
             {
                 return Err(invalid("invalid native object query"));
@@ -407,6 +417,16 @@ pub(super) fn read(
                 object_identity: binding.object_identity,
                 binding_position: binding.position,
             });
+        }
+        9 => {
+            if !service.cluster_features.has(crate::cluster_features::FEATURE_NATIVE_PARTIAL_PUBLICATION_RECEIPTS) {
+                return Err(refused("native partial publication receipts are disabled"));
+            }
+            let (generation, position) = state.partial_publication_receipt(
+                command.stage_id, command.stage_revision, &command.request_nonce,
+            ).ok_or_else(|| refused("native partial publication is unconfirmed"))?;
+            result.published_generation = generation;
+            result.publication_position = position;
         }
         _ => return Err(invalid("invalid native query action")),
     }

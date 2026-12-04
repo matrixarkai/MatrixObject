@@ -1309,6 +1309,32 @@ impl NativeObjectClient {
         Ok(manifest)
     }
 
+    /// Confirm a committed partial replacement even if a later generation is current.
+    /// Returns the confirmed generation and its metadata commit position. An unavailable
+    /// or evicted receipt leaves the earlier operation uncertain.
+    pub fn confirm_partial_publication_receipt(
+        &mut self,
+        stage: &NativeStageHandle,
+    ) -> Result<(u64, u64), NativeObjectError> {
+        if stage.start.kind != crate::native_object_state::STAGE_REPLACE_RANGE {
+            return Err(invalid("confirmation requires a partial replacement stage").into());
+        }
+        let response = self.meta.native_object(NativeObjectRequest::query(NativeObjectRead {
+            kind: 9,
+            stage_id: stage.start.stage_id,
+            stage_revision: stage.revision,
+            request_nonce: stage.start.request_nonce.clone(),
+            ..Default::default()
+        })).map_err(NativeObjectError::Unknown)?;
+        if response.published_generation != stage.start.header()?.generation
+            || response.publication_position <= stage.revision
+            || response.publication_position > response.commit_index
+        {
+            return Err(NativeObjectError::Unknown(invalid("native publication receipt does not match its stage")));
+        }
+        Ok((response.published_generation, response.publication_position))
+    }
+
     pub fn writer(
         &mut self,
         published: &NativePublishedObject,

@@ -20,6 +20,9 @@ pub const MAX_NATIVE_STAGES: usize = 128;
 pub const MAX_NATIVE_READ_PINS: usize = 4096;
 const MAX_IMAGE: usize = 64 * 1024 * 1024;
 const IMAGE_HEADER_ALLOWANCE: usize = 4096;
+// Each receipt occupies at most 80 framed bytes. The full set fits in the
+// existing header allowance without consuming stage, pin, or retirement space.
+const MAX_PARTIAL_PUBLICATION_RECEIPTS: usize = 32;
 const MAX_CHUNK_LENGTH: u64 = 512 * 1024 * 1024;
 pub const STAGE_REPLACE: u32 = 1;
 pub const STAGE_ADD_TAIL: u32 = 2;
@@ -703,12 +706,27 @@ fn measure_native_pin_digest_reuse() {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, Message)]
+struct PartialPublicationReceipt {
+    #[prost(uint64, tag = "1")]
+    stage_id: u64,
+    #[prost(uint64, tag = "2")]
+    stage_revision: u64,
+    #[prost(uint64, tag = "3")]
+    position: u64,
+    #[prost(uint64, tag = "4")]
+    generation: u64,
+    #[prost(bytes = "vec", tag = "5")]
+    request_nonce: Vec<u8>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NativeObjectState {
     stages: OrdMap<u64, Arc<Stage>>,
     retired_stages: OrdMap<u64, RetiredStage>,
     published_retirements: OrdMap<u64, Arc<NativePublishedRetirement>>,
     ready_published_retirements: OrdSet<u64>,
+    partial_publication_receipts: OrdMap<u64, PartialPublicationReceipt>,
     names: NativeObjectNames,
     owners: OrdMap<ObjectId, u64>,
     pins: OrdMap<u64, NativeReadPin>,
@@ -738,6 +756,8 @@ struct StateImage {
     published_retirements: Vec<NativePublishedRetirement>,
     #[prost(message, optional, tag = "9")]
     names: Option<NativeNamesImage>,
+    #[prost(message, repeated, tag = "10")]
+    partial_publication_receipts: Vec<PartialPublicationReceipt>,
 }
 #[derive(Clone, Eq, PartialEq, Message)]
 pub struct NativePublishedRetirement {
@@ -798,6 +818,22 @@ impl NativePublishedRetirement {
 impl NativeObjectState {
     pub(crate) fn requires_object_names(&self) -> bool {
         !self.names.is_empty()
+    }
+
+    pub(crate) fn requires_partial_publication_receipts(&self) -> bool {
+        !self.partial_publication_receipts.is_empty()
+    }
+
+    pub(crate) fn partial_publication_receipt(
+        &self, stage_id: u64, stage_revision: u64, request_nonce: &[u8],
+    ) -> Option<(u64, u64)> {
+        self.partial_publication_receipts
+            .range((std::ops::Bound::Excluded(stage_revision), std::ops::Bound::Unbounded))
+            .find(|(_, receipt)| {
+                receipt.stage_id == stage_id && receipt.stage_revision == stage_revision
+                    && receipt.request_nonce == request_nonce
+            })
+            .map(|(&position, receipt)| (receipt.generation, position))
     }
 
     pub(crate) fn requires_partial_replacement(&self) -> bool {
@@ -1416,7 +1452,7 @@ impl NativeObjectState {
         catalog: &mut ChunkCatalog,
     ) -> Result<(), ObjectError> {
         if let Some(publication) = self.prepare_publish(
-            id, expected_revision, holder, now, position, after, catalog, None, false,
+            id, expected_revision, holder, now, position, after, catalog, None, false, false,
         )? {
             catalog.install_publication(publication);
         }
@@ -1434,6 +1470,7 @@ impl NativeObjectState {
         catalog: &ChunkCatalog,
         admission: Option<usize>,
         retire_full_replacement: bool,
+        retain_partial_receipt: bool,
     ) -> Result<Option<PreparedChunkPublication>, ObjectError> {
         let stage = self.live_stage(id, expected_revision, holder, now)?;
         stage.check_publication(&after)?;
@@ -1457,6 +1494,20 @@ impl NativeObjectState {
         )?;
         let size = self.budget(cost, added)?;
         let publication = catalog.prepare_publication(&object, before.as_deref(), after, admission)?;
+        if retain_partial_receipt && stage.replacement.is_some() {
+            let receipt = PartialPublicationReceipt {
+                stage_id: id,
+                stage_revision: expected_revision,
+                position,
+                generation: stage.start.header()?.generation,
+                request_nonce: stage.start.request_nonce.clone(),
+            };
+            if self.partial_publication_receipts.len() == MAX_PARTIAL_PUBLICATION_RECEIPTS {
+                let oldest = *self.partial_publication_receipts.keys().next().unwrap();
+                self.partial_publication_receipts.remove(&oldest);
+            }
+            self.partial_publication_receipts.insert(position, receipt);
+        }
         self.install_published_retirements(&object, additions);
         self.stages.remove(&id);
         self.owners.remove(&object);
@@ -1793,7 +1844,9 @@ impl NativeObjectState {
     }
     pub fn to_bytes(&self) -> Result<Vec<u8>, ObjectError> {
         let image = StateImage {
-            version: if self.requires_object_names() {
+            version: if self.requires_partial_publication_receipts() {
+                5
+            } else if self.requires_object_names() {
                 4
             } else if self.requires_partial_replacement() {
                 3
@@ -1819,19 +1872,22 @@ impl NativeObjectState {
             published_retirements: self.published_retirements.values()
                 .map(|record| (**record).clone()).collect(),
             names: (!self.names.is_empty()).then(|| self.names.image()),
+            partial_publication_receipts: self.partial_publication_receipts.values().cloned().collect(),
         };
         frame(b"MONS", &image, MAX_IMAGE)
     }
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ObjectError> {
         let image: StateImage = unframe(b"MONS", bytes, MAX_IMAGE)?;
         let image_version = image.version;
-        if !matches!(image.version, 1 | 2 | 3 | 4)
+        if !matches!(image.version, 1 | 2 | 3 | 4 | 5)
             || image
                 .stages
                 .len()
                 .saturating_add(image.retired_stages.len())
                 > MAX_NATIVE_STAGES
-            || (image.version == 4) != image.names.is_some()
+            || (image.version < 5 && (image.version == 4) != image.names.is_some())
+            || (image.version == 5) == image.partial_publication_receipts.is_empty()
+            || image.partial_publication_receipts.len() > MAX_PARTIAL_PUBLICATION_RECEIPTS
             || image.pins.len() > MAX_NATIVE_READ_PINS
             || image.retained.len() > MAX_NATIVE_READ_PINS
             || (image.last_position == 0) != (image.revision == 0)
@@ -1977,6 +2033,24 @@ impl NativeObjectState {
                 state.ready_published_retirements.insert(allocation);
             }
             state.published_retirements.insert(allocation, Arc::new(record));
+        }
+        let mut previous_publication = 0;
+        for receipt in image.partial_publication_receipts {
+            if receipt.stage_id == 0
+                || receipt.stage_revision <= receipt.stage_id
+                || receipt.position <= receipt.stage_revision
+                || receipt.position <= previous_publication
+                || receipt.position > state.last_position
+                || receipt.generation == 0
+                || receipt.request_nonce.len() != 32
+                || receipt.request_nonce.iter().all(|&part| part == 0)
+                || identities.contains(&receipt.stage_id)
+            {
+                return Err(corrupt("invalid partial publication receipt"));
+            }
+            previous_publication = receipt.position;
+            identities.insert(receipt.stage_id);
+            state.partial_publication_receipts.insert(receipt.position, receipt);
         }
         let has_partial = state.requires_partial_replacement();
         if (image_version < 4 && (image_version == 3) != has_partial)

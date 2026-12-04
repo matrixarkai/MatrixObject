@@ -11,6 +11,11 @@ impl MetaSnapshot {
             {
                 return Err(ObjectError::Corruption("native object names reader floor is not activated".into()));
             }
+            if self.native_objects.requires_partial_publication_receipts()
+                && !self.cluster_features.has(crate::cluster_features::FEATURE_NATIVE_PARTIAL_PUBLICATION_RECEIPTS)
+            {
+                return Err(ObjectError::Corruption("partial publication receipt reader floor is not activated".into()));
+            }
             if self.native_objects.requires_partial_replacement()
                 && !self.cluster_features.has(crate::cluster_features::FEATURE_NATIVE_PARTIAL_REPLACEMENT)
             {
