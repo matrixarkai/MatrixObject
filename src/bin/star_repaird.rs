@@ -457,51 +457,96 @@ mod worker {
         }
     }
 
+    fn retirement_poll(mut step: impl FnMut() -> bool) {
+        const STEPS_PER_POLL: usize = 8;
+        for _ in 0..STEPS_PER_POLL {
+            if !step() {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn retirement_poll_bounds_backlog_and_stops_when_idle() {
+        let backlog = std::cell::Cell::new(11);
+        let calls = std::cell::Cell::new(0);
+        let step = || {
+            calls.set(calls.get() + 1);
+            if backlog.get() == 0 {
+                return false;
+            }
+            backlog.set(backlog.get() - 1);
+            true
+        };
+        retirement_poll(step);
+        assert_eq!(backlog.get(), 3);
+        assert_eq!(calls.get(), 8);
+        retirement_poll(step);
+        assert_eq!(backlog.get(), 0);
+        assert_eq!(calls.get(), 12);
+    }
+
+    #[test]
+    fn retirement_poll_stops_after_the_first_blocked_step() {
+        let mut calls = 0;
+        retirement_poll(|| {
+            calls += 1;
+            false
+        });
+        assert_eq!(calls, 1);
+    }
+
     fn run_retirement(config: Config, identity: MetaGroupIdentity) {
         let mut cursor = NativeRetirementCursor::default();
         let mut active = None;
         let mut client = None;
         loop {
-            let step = (|| -> Result<(), matrixobjectstore_rs::ObjectError> {
-                if client.is_none() {
-                    client = Some(RemoteMetaClient::connect_verified_raft_catalog(
-                        &config.metadata_endpoints, &identity, &config.metadata,
-                    )?);
-                }
-                let metadata = client.as_mut().unwrap();
-                let entry = metadata.next_native_retirement(cursor)?;
-                let next_stage = entry.as_ref().and_then(|entry| entry.cursor).map(|next| next.stage_id);
-                if let Some((stage_id, position)) = active {
-                    if next_stage != Some(stage_id) {
-                        if metadata.advance_native_retirement(stage_id, position)? {
+            retirement_poll(|| {
+                let step = (|| -> Result<bool, matrixobjectstore_rs::ObjectError> {
+                    if client.is_none() {
+                        client = Some(RemoteMetaClient::connect_verified_raft_catalog(
+                            &config.metadata_endpoints, &identity, &config.metadata,
+                        )?);
+                    }
+                    let metadata = client.as_mut().unwrap();
+                    let entry = metadata.next_native_retirement(cursor)?;
+                    let next_stage = entry.as_ref().and_then(|entry| entry.cursor).map(|next| next.stage_id);
+                    if let Some((stage_id, position)) = active {
+                        if next_stage != Some(stage_id) {
+                            if metadata.advance_native_retirement(stage_id, position)? {
+                                active = None;
+                            }
+                            return Ok(true);
+                        }
+                    }
+                    let Some(entry) = entry else {
+                        cursor = NativeRetirementCursor::default();
+                        return Ok(false);
+                    };
+                    let next = entry.cursor.expect("metadata client validates retirement cursors");
+                    if entry.chunk.is_some() {
+                        active = Some((next.stage_id, entry.retirement_position));
+                        metadata.apply_native_retirement_members(&entry, &config.replica)?;
+                        if metadata.advance_native_retirement(next.stage_id, entry.retirement_position)? {
                             active = None;
                         }
-                        return Ok(());
+                    }
+                    cursor = next;
+                    Ok(true)
+                })();
+                match step {
+                    Ok(more) => more,
+                    Err(error) => {
+                        eprintln!("native retirement will retry: {error}");
+                        if let Some((stage_id, _)) = active.take() {
+                            // Give independent stages a turn before revisiting the blocked stage.
+                            cursor = NativeRetirementCursor { stage_id, allocation_id: u64::MAX };
+                        }
+                        client = None;
+                        false
                     }
                 }
-                let Some(entry) = entry else {
-                    cursor = NativeRetirementCursor::default();
-                    return Ok(());
-                };
-                let next = entry.cursor.expect("metadata client validates retirement cursors");
-                if entry.chunk.is_some() {
-                    active = Some((next.stage_id, entry.retirement_position));
-                    metadata.apply_native_retirement_members(&entry, &config.replica)?;
-                    if metadata.advance_native_retirement(next.stage_id, entry.retirement_position)? {
-                        active = None;
-                    }
-                }
-                cursor = next;
-                Ok(())
-            })();
-            if let Err(error) = step {
-                eprintln!("native retirement will retry: {error}");
-                if let Some((stage_id, _)) = active.take() {
-                    // Give independent stages a turn before revisiting the blocked stage.
-                    cursor = NativeRetirementCursor { stage_id, allocation_id: u64::MAX };
-                }
-                client = None;
-            }
+            });
             std::thread::sleep(config.interval);
         }
     }
