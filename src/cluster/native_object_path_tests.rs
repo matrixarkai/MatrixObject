@@ -531,12 +531,31 @@ impl Cluster {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn ownership_groups(&self) -> std::collections::BTreeMap<usize, usize> {
+    pub(super) fn ownership_group_offsets(&self) -> Vec<u64> {
+        self.data
+            .iter()
+            .map(|node| std::fs::metadata(node.root.join("process.stderr")).unwrap().len())
+            .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn ownership_groups_since(
+        &self,
+        offsets: &[u64],
+    ) -> std::collections::BTreeMap<usize, usize> {
+        use std::io::{BufRead, BufReader, Seek, SeekFrom};
+
+        assert_eq!(self.data.len(), offsets.len());
         let mut groups = std::collections::BTreeMap::new();
-        for node in &self.data {
-            let log = std::fs::read_to_string(node.root.join("process.stderr")).unwrap();
-            for group in log.lines().filter_map(|line| line.strip_prefix("NATIVE_OWNERSHIP_GROUP ")) {
-                *groups.entry(group.parse::<usize>().unwrap()).or_insert(0) += 1;
+        for (node, &offset) in self.data.iter().zip(offsets) {
+            let mut log = std::fs::File::open(node.root.join("process.stderr")).unwrap();
+            assert!(log.metadata().unwrap().len() >= offset, "replica log was truncated");
+            log.seek(SeekFrom::Start(offset)).unwrap();
+            for line in BufReader::new(log).lines() {
+                let line = line.unwrap();
+                if let Some(group) = line.strip_prefix("NATIVE_OWNERSHIP_GROUP ") {
+                    *groups.entry(group.parse::<usize>().unwrap()).or_insert(0) += 1;
+                }
             }
         }
         groups
