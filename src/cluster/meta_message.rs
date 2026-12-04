@@ -1568,6 +1568,35 @@ fn reusable_native_request_frame_matches_fresh_payload_encoding() {
     assert_eq!(encode_meta_request(&MetaRequest::NativeObject(request)), expected);
 }
 
+/// Encode a single route lookup without cloning its placement ID.
+pub(super) fn encode_chunk_route_request_frame(placement_id: &String, frame: &mut Vec<u8>) {
+    use prost::encoding::{string, uint32};
+
+    let version = 1u32;
+    let has_placement_id = !placement_id.is_empty();
+    let payload_len = uint32::encoded_len(1, &version)
+        + if has_placement_id { string::encoded_len(2, placement_id) } else { 0 };
+    frame.clear();
+    frame.reserve(crate::cluster::wire::HEADER_BYTES + payload_len);
+    crate::cluster::wire::put_header(frame, MetaRequestCode::ReadChunkRoute as u8, payload_len);
+    uint32::encode(1, &version, frame);
+    if has_placement_id {
+        string::encode(2, placement_id, frame);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn reusable_chunk_route_request_frame_matches_fresh_payload_encoding() {
+    let mut reused = vec![0xaa; 4096];
+    let capacity = reused.capacity();
+    for placement_id in ["native-group".into(), "λ".repeat(70), String::new()] {
+        encode_chunk_route_request_frame(&placement_id, &mut reused);
+        assert_eq!(reused.capacity(), capacity);
+        assert_eq!(reused, encode_meta_request(&MetaRequest::ReadChunkRoute { placement_id }));
+    }
+}
+
 /// Lay out a complete success frame.
 pub fn encode_meta_reply(reply: &MetaReply) -> Vec<u8> {
     if let MetaReply::NativeObject(native) = reply {
