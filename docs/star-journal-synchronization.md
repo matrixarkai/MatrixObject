@@ -140,18 +140,29 @@ with workload and run order. With four metadata clients, each client completed
 64 position reads and 64 pin open/close cycles during the publication phase in
 both modes and orders.
 
-The same release fixture ran a single zero-then-750 µs comparison on an ext4
-loop device backed by a Windows disk. Both cases started at 16,384 objects with
-four concurrent metadata clients.
+The same release fixture ran both orders on an ext4 loop device backed by a
+Windows disk. Each configuration started at 16,384 objects with four
+concurrent metadata clients. One publisher issued 64 timed publications and
+eight publishers issued 512.
 
-| Publishers | Publications per mode | Block amplification at 0 µs | Block amplification at 750 µs | Publication p95 at 0 µs | Publication p95 at 750 µs |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 64 | 187.047× | 187.766× | 157.241 ms | 216.027 ms |
-| 8 | 512 | 127.043× | 123.658× | 573.797 ms | 498.147 ms |
+| Publishers | Run order (µs) | Block amplification at 0 µs | Block amplification at 750 µs | Publication p95 at 0 µs | Publication p95 at 750 µs |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | 0, 750 | 187.047× | 187.766× | 157.241 ms | 216.027 ms |
+| 1 | 750, 0 | 718.891× | 189.062× | 435.251 ms | 223.522 ms |
+| 8 | 0, 750 | 127.043× | 123.658× | 573.797 ms | 498.147 ms |
+| 8 | 750, 0 | 128.084× | 125.805× | 764.747 ms | 475.137 ms |
 
-With eight publishers, block writes fell by 2.66% and publication p99 moved from
-632.580 ms to 544.293 ms. With one publisher, the delay increased publication
-p95 in this run. The disk-backed comparison used one run order. Validate the
+With eight publishers, 750 µs dwell reduced block writes by 2.66% in the
+forward order and 1.78% in reverse. Process write amplification fell by 1.14%
+and 0.32%, respectively. Publication p99 moved from 632.580 ms to 544.293 ms
+in the forward order and from 1,858.888 ms to 586.779 ms in reverse. Host-wide
+full I/O stalls occupied approximately 20.5% of the sampled reverse zero-dwell
+window, so the size of the tail-latency change remains sensitive to host load.
+
+Single-publisher block amplification and p95 moved in opposite directions
+across the two orders. The unusually high reverse zero-dwell block count came
+with process write amplification of 40.391×, compared with 41.172× at 750 µs.
+These measurements do not establish a single-publisher benefit. Validate the
 setting with the production storage and workload before enabling it.
 
 To run the benchmark with four metadata clients, set
