@@ -215,9 +215,17 @@ impl NativeReadPin {
         Ok(())
     }
 }
+pub(crate) fn decode_stage_tenant(value: &[u8]) -> Result<[u8; 32], ObjectError> {
+    let tenant: [u8; 32] = value.try_into().map_err(|_| corrupt("invalid native stage tenant"))?;
+    if tenant == [0; 32] {
+        return Err(corrupt("empty native stage tenant"));
+    }
+    Ok(tenant)
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Stage {
     start: NativeStageStart,
+    tenant: Option<[u8; 32]>,
     base: Option<Arc<ChunkManifest>>,
     replacement: Option<std::ops::Range<usize>>,
     chunks: Vector<Arc<NativeOwnedChunk>>,
@@ -235,6 +243,8 @@ struct StageImage {
     chunks: Vec<NativeOwnedChunk>,
     #[prost(uint64, tag = "4")]
     revision: u64,
+    #[prost(bytes = "vec", tag = "5")]
+    tenant: Vec<u8>,
 }
 
 #[cfg(all(feature = "meta-server", feature = "replica-server"))]
@@ -253,6 +263,7 @@ pub(crate) fn verify_partial_publication(
         base: Some(base.clone()),
         chunks: chunks.to_vec(),
         revision,
+        tenant: Vec::new(),
     })?.check_publication(published)
 }
 
@@ -325,6 +336,7 @@ impl Stage {
         let next_offset = start.base_length;
         Ok(Self {
             start,
+            tenant: None,
             base,
             replacement,
             chunks: Vector::new(),
@@ -348,7 +360,7 @@ impl Stage {
         if self.replacement.is_some() { self.start.replace_end } else { self.start.target_length }
     }
     fn cost(&self) -> usize {
-        bytes_cost(&self.start)
+        bytes_cost(&self.start) + self.tenant.map_or(0, |_| 32)
             + self.base.as_ref().map_or(0, |m| bytes_cost(m.as_ref()))
             + self
                 .chunks
@@ -429,6 +441,7 @@ impl Stage {
             base: self.base.as_ref().map(|m| (**m).clone()),
             chunks: self.chunks.iter().map(|c| (**c).clone()).collect(),
             revision: self.revision,
+            tenant: self.tenant.map_or_else(Vec::new, |tenant| tenant.to_vec()),
         }
     }
     fn restore(image: StageImage) -> Result<Self, ObjectError> {
@@ -440,6 +453,9 @@ impl Stage {
             }
         }
         let mut stage = Self::from_validated(start, image.base.map(Arc::new))?;
+        if !image.tenant.is_empty() {
+            stage.tenant = Some(decode_stage_tenant(&image.tenant)?);
+        }
         for chunk in image.chunks {
             stage.extend(chunk)?;
         }
@@ -816,6 +832,11 @@ impl NativePublishedRetirement {
 }
 
 impl NativeObjectState {
+    pub(crate) fn has_tenant_stages(&self) -> bool {
+        self.stages.values().any(|stage| stage.tenant.is_some())
+            || self.retired_stages.values().any(|stage| stage.stage.tenant.is_some())
+    }
+
     pub(crate) fn requires_object_names(&self) -> bool {
         !self.names.is_empty()
     }
@@ -1225,9 +1246,20 @@ impl NativeObjectState {
         catalog: &ChunkCatalog,
         now: u64,
     ) -> Result<bool, ObjectError> {
+        self.begin_with_quota(start, catalog, now, None)
+    }
+
+    pub(crate) fn begin_with_quota(
+        &mut self,
+        start: NativeStageStart,
+        catalog: &ChunkCatalog,
+        now: u64,
+        quota: Option<&crate::native_object_outcome::NativeStageQuota>,
+    ) -> Result<bool, ObjectError> {
+        let tenant = quota.map(|quota| quota.tenant()).transpose()?;
         start.validate()?;
         if let Some(stage) = self.stages.get(&start.stage_id) {
-            return if stage.start == start {
+            return if stage.start == start && stage.tenant == tenant {
                 Ok(false)
             } else {
                 Err(refused("native stage identity is already owned"))
@@ -1266,7 +1298,15 @@ impl NativeObjectState {
         } else {
             None
         };
-        let stage = Stage::from_validated(start, base)?;
+        if let (Some(tenant), Some(quota)) = (tenant, quota) {
+            let usage = self.stages.values().filter(|stage| stage.tenant == Some(tenant)).count()
+                + self.retired_stages.values().filter(|stage| stage.stage.tenant == Some(tenant)).count();
+            if usage >= quota.max_stages as usize {
+                return Err(refused("native tenant durable staging limit reached"));
+            }
+        }
+        let mut stage = Stage::from_validated(start, base)?;
+        stage.tenant = tenant;
         let position = stage.start.stage_id;
         let revision = self.next_revision(position)?;
         let size = self.budget(0, stage.cost())?;
@@ -1844,7 +1884,9 @@ impl NativeObjectState {
     }
     pub fn to_bytes(&self) -> Result<Vec<u8>, ObjectError> {
         let image = StateImage {
-            version: if self.requires_partial_publication_receipts() {
+            version: if self.has_tenant_stages() {
+                6
+            } else if self.requires_partial_publication_receipts() {
                 5
             } else if self.requires_object_names() {
                 4
@@ -1879,14 +1921,14 @@ impl NativeObjectState {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ObjectError> {
         let image: StateImage = unframe(b"MONS", bytes, MAX_IMAGE)?;
         let image_version = image.version;
-        if !matches!(image.version, 1 | 2 | 3 | 4 | 5)
+        if !matches!(image.version, 1 | 2 | 3 | 4 | 5 | 6)
             || image
                 .stages
                 .len()
                 .saturating_add(image.retired_stages.len())
                 > MAX_NATIVE_STAGES
             || (image.version < 5 && (image.version == 4) != image.names.is_some())
-            || (image.version == 5) == image.partial_publication_receipts.is_empty()
+            || (image.version < 6 && (image.version == 5) == image.partial_publication_receipts.is_empty())
             || image.partial_publication_receipts.len() > MAX_PARTIAL_PUBLICATION_RECEIPTS
             || image.pins.len() > MAX_NATIVE_READ_PINS
             || image.retained.len() > MAX_NATIVE_READ_PINS
@@ -2053,7 +2095,7 @@ impl NativeObjectState {
             state.partial_publication_receipts.insert(receipt.position, receipt);
         }
         let has_partial = state.requires_partial_replacement();
-        if (image_version < 4 && (image_version == 3) != has_partial)
+        if (image_version == 6) != state.has_tenant_stages()
             || (image_version < 3 && (image_version == 2) != state.has_physical_bindings())
         {
             return Err(corrupt("native state version does not bind physical identities"));

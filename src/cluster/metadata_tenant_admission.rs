@@ -19,8 +19,15 @@ const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 /// Multiple fingerprints can share one tenant, including during credential rotation.
 #[derive(Clone, Debug)]
 pub struct NativeTenantAdmission {
-    tenants: Arc<HashMap<[u8; 32], Arc<AtomicUsize>>>,
+    tenants: Arc<HashMap<[u8; 32], Arc<Tenant>>>,
     limit: NonZeroUsize,
+    stage_limit: Option<u32>,
+}
+
+#[derive(Debug)]
+struct Tenant {
+    id: [u8; 32],
+    outstanding: AtomicUsize,
 }
 
 impl NativeTenantAdmission {
@@ -34,6 +41,15 @@ impl NativeTenantAdmission {
             return Err(invalid("native tenant configuration exceeds 64 KiB"));
         }
         Self::parse(&text, limit)
+    }
+
+    /// Also limit each tenant's durable live and retired native stages.
+    pub fn with_stage_limit(mut self, limit: NonZeroUsize) -> io::Result<Self> {
+        if limit.get() >= crate::native_object_state::MAX_NATIVE_STAGES {
+            return Err(invalid("tenant stage limit must leave room in the global stage table"));
+        }
+        self.stage_limit = Some(limit.get() as u32);
+        Ok(self)
     }
 
     pub(super) fn parse(text: &str, limit: NonZeroUsize) -> io::Result<Self> {
@@ -51,7 +67,10 @@ impl NativeTenantAdmission {
                 *byte = u8::from_str_radix(&fingerprint[index * 2..index * 2 + 2], 16)
                     .map_err(|_| invalid("invalid native tenant fingerprint"))?;
             }
-            let used = names.entry(name).or_insert_with(|| Arc::new(AtomicUsize::new(0)));
+            let used = names.entry(name).or_insert_with(|| Arc::new(Tenant {
+                id: crate::chunk_integrity::sha256(name.as_bytes()),
+                outstanding: AtomicUsize::new(0),
+            }));
             if tenants.insert(digest, Arc::clone(used)).is_some() {
                 return Err(invalid("repeated native tenant fingerprint"));
             }
@@ -59,17 +78,17 @@ impl NativeTenantAdmission {
         if tenants.is_empty() {
             return Err(invalid("native tenant configuration is empty"));
         }
-        Ok(Self { tenants: Arc::new(tenants), limit })
+        Ok(Self { tenants: Arc::new(tenants), limit, stage_limit: None })
     }
 
     pub(super) fn reserve(&self, fingerprint: Option<[u8; 32]>) -> Result<Permit, ObjectError> {
         let used = fingerprint
             .and_then(|peer| self.tenants.get(&peer))
             .ok_or_else(|| refused("native publication requires a configured tenant"))?;
-        let mut current = used.load(Ordering::Relaxed);
+        let mut current = used.outstanding.load(Ordering::Relaxed);
         while current < self.limit.get() {
-            match used.compare_exchange_weak(current, current + 1, Ordering::Relaxed, Ordering::Relaxed) {
-                Ok(_) => return Ok(Permit(Arc::clone(used))),
+            match used.outstanding.compare_exchange_weak(current, current + 1, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return Ok(Permit { tenant: Arc::clone(used), stage_limit: self.stage_limit }),
                 Err(updated) => current = updated,
             }
         }
@@ -86,11 +105,23 @@ fn refused(message: &str) -> ObjectError {
 }
 
 /// Dropped only once the admitted request leaves execution or the consensus worker.
-pub(super) struct Permit(Arc<AtomicUsize>);
+pub(super) struct Permit {
+    tenant: Arc<Tenant>,
+    stage_limit: Option<u32>,
+}
+
+impl Permit {
+    pub(super) fn stage_quota(&self) -> Option<crate::native_object_outcome::NativeStageQuota> {
+        self.stage_limit.map(|max_stages| crate::native_object_outcome::NativeStageQuota {
+            tenant_id: self.tenant.id.to_vec(),
+            max_stages,
+        })
+    }
+}
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.tenant.outstanding.fetch_sub(1, Ordering::Relaxed);
     }
 }
 

@@ -96,6 +96,7 @@ fn measure_native_outcome_catalog_allocations() {
     let mut publication = publication.clone();
     publication.manifest = Some(manifest.clone());
     let change = NativeObjectChange {
+        stage_quota: None,
         version: 2,
         now_ms: now,
         operation: Some(Operation::Publish(publication)),
@@ -250,6 +251,7 @@ fn rejected_stage_commands_leave_full_metadata_snapshot_unchanged() {
             }
         }
         let change = NativeObjectChange {
+            stage_quota: None,
             version: 2,
             now_ms: 1001,
             operation: Some(Operation::Extend(command)),
@@ -587,4 +589,54 @@ fn open_tail_publication_refuses_invalid_lease_holders_atomically() {
         );
         assert_eq!(bytes(&service), before);
     }
+}
+
+#[test]
+fn tenant_stage_quota_survives_retirement_and_snapshot_restore() {
+    use crate::cluster_features::FEATURE_NATIVE_TENANT_STAGES;
+
+    let begin = |service: &MatrixMetaService, key: &str, tenant: u8, now: u64| {
+        let mut stage = start(service.placement_commit_index + 1, None, 4);
+        stage.created_ms = now;
+        stage.expires_at_ms = now + 9_000;
+        stage.header.as_mut().unwrap().key = key.into();
+        let incarnation = stage.replacement_incarnation().unwrap();
+        stage.header.as_mut().unwrap().initialized_log.as_mut().unwrap().object_incarnation = incarnation.to_vec();
+        NativeObjectChange::decide_with_quota(
+            service,
+            Operation::Begin(NativeBegin { start: Some(stage), ..Default::default() }),
+            now,
+            Some(NativeStageQuota { tenant_id: vec![tenant; 32], max_stages: 1 }),
+        )
+    };
+
+    let mut live = service();
+    assert!(begin(&live, "a", 1, 1000).is_err());
+    live.cluster_features.raised |= FEATURE_NATIVE_TENANT_STAGES;
+    assert!(bytes(&live).windows(11).any(|magic| magic == b"MOSRSMETA28"));
+    let mut first = begin(&live, "a", 1, 1000).unwrap();
+    assert_eq!(first.version, 20);
+    first.version = 19;
+    assert!(first.to_payload().is_err());
+    first.version = 20;
+    let payload = first.to_payload().unwrap();
+    PlacementOutcome::from_payload(&payload).unwrap().apply(&mut live).unwrap();
+    assert!(begin(&live, "another-a", 1, 1000).is_err());
+    begin(&live, "b", 2, 1000).unwrap().apply(&mut live).unwrap();
+    commit(&mut live, Operation::ExpireStage(NativeStageExpiry {
+        stage_id: 2, expected_revision: 2, expected_expiry: 10_000,
+    }), 10_000);
+    assert!(begin(&live, "another-a", 1, 10_000).is_err());
+
+    let snapshot = crate::MetaSnapshot::from_bytes(&bytes(&live)).unwrap();
+    let mut restored = MatrixMetaService::new();
+    restored.install_placement_roster(&snapshot).unwrap();
+    restored.install_snapshot(snapshot).unwrap();
+    assert!(begin(&restored, "another-a", 1, 10_000).is_err());
+    let expected_retirement = restored.placement_commit_index;
+    commit(&mut restored, Operation::ForgetEmptyStage(NativeEmptyStageRetirement {
+        stage_id: 2, expected_retirement,
+    }), 10_000);
+    assert!(begin(&restored, "another-a", 1, 10_000).is_ok());
+    assert!(begin(&restored, "another-b", 2, 10_000).is_err());
 }

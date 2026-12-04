@@ -1097,7 +1097,10 @@ fn apply_with_admission(
             if guard.storage.is_none() {
                 return Err(ObjectError::PreconditionFailed("native object mutation requires durable metadata storage".into()));
             }
-            Some(super::native_object_commands::prepare(&guard.service, &guard.groups, command, max_payload_bytes, super::staged_lease_sweeper::now_ms()?)?)
+            Some(super::native_object_commands::prepare_with_admission(
+                &guard.service, &guard.groups, command, max_payload_bytes,
+                super::staged_lease_sweeper::now_ms()?, _admission.as_ref(),
+            )?)
         }
         MetaRequest::LogChunk(command) if !command.is_read() => {
             match super::log_chunk_commands::prepare(&guard.service, &guard.groups, command, super::staged_lease_sweeper::now_ms()?)? {

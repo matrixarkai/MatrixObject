@@ -75,7 +75,9 @@ impl MetaSnapshot {
             let has_features = !self.cluster_features.is_default() || has_leases;
             let has_group_bytes = has_group_bytes || has_features;
             // Fence out readers that cannot replay extension outcomes, even before the first use.
-            let version = if self.cluster_features.has_native_extensions() {
+            let version = if self.cluster_features.has(crate::cluster_features::FEATURE_NATIVE_TENANT_STAGES) {
+                "MOSRSMETA28"
+            } else if self.cluster_features.has_native_extensions() {
                 "MOSRSMETA27"
             } else if native_objects {
                 "MOSRSMETA26"

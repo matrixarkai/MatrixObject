@@ -831,6 +831,7 @@ fn every_durable_format_constant_is_accounted_for() {
         "MOSRSMETA25",
         "MOSRSMETA26",
         "MOSRSMETA27",
+        "MOSRSMETA28",
         "MOSRSOWNER1",
         "MOSRSANCHOR1",
         "MOSRSCHUNKS1",
@@ -974,7 +975,7 @@ fn every_durable_format_constant_is_accounted_for() {
     );
     assert_eq!(
         found.len(),
-        123,
+        124,
         "the count is pinned as well, so a rename that happens to swap two names cannot pass"
     );
 }

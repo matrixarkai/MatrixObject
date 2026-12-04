@@ -486,6 +486,17 @@ pub(super) fn prepare(
     limit: usize,
     now: u64,
 ) -> Result<(crate::placement_outcome::PlacementOutcome, super::MetaReply), ObjectError> {
+    prepare_with_admission(service, groups, request, limit, now, None)
+}
+
+pub(super) fn prepare_with_admission(
+    service: &MatrixMetaService,
+    groups: &super::ChunkGroupCatalog,
+    request: &NativeObjectRequest,
+    limit: usize,
+    now: u64,
+    admission: Option<&super::metadata_tenant_admission::Permit>,
+) -> Result<(crate::placement_outcome::PlacementOutcome, super::MetaReply), ObjectError> {
     request.validate()?;
     enabled(service)?;
     let after = service
@@ -753,7 +764,12 @@ pub(super) fn prepare(
             return Err(invalid("stage retirement verification requires storage admission"));
         }
     }
-    let outcome = NativeObjectChange::decide(service, operation, now)?;
+    let quota = if matches!(&operation, Operation::Begin(_)) {
+        admission.and_then(super::metadata_tenant_admission::Permit::stage_quota)
+    } else {
+        None
+    };
+    let outcome = NativeObjectChange::decide_with_quota(service, operation, now, quota)?;
     // Admission must reject an oversized answer before the mutation enters a journal or Raft.
     super::message::check_reply_size(result.encoded_len(), limit)?;
     Ok((outcome, super::MetaReply::NativeObject(result)))
