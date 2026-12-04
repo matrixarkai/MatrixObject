@@ -413,6 +413,10 @@ impl Cluster {
     }
 
     pub(crate) fn client(&self) -> NativeObjectClient {
+        self.client_with_replica_read_timeout(Duration::from_secs(2))
+    }
+
+    fn client_with_replica_read_timeout(&self, read_timeout: Duration) -> NativeObjectClient {
         let options = MetaClientOptions {
             read_timeout: Duration::from_secs(10),
             connect_timeout: Duration::from_secs(2),
@@ -427,7 +431,7 @@ impl Cluster {
                         meta,
                         ReplicaClientOptions {
                             max_payload_bytes: 64 * 1024,
-                            read_timeout: Duration::from_secs(2),
+                            read_timeout,
                             connect_timeout: Duration::from_millis(300),
                             ..Default::default()
                         },
@@ -761,7 +765,8 @@ fn measure_native_publication_at_interleaved_catalogs() {
         } else if separate {
             client.write_chunk(&stage, &owned, &body, attempt).unwrap();
         } else {
-            client.write_sealed_chunk(&stage, &owned, &body, attempt).unwrap();
+            client.write_sealed_chunk(&stage, &owned, &body, attempt)
+                .unwrap_or_else(|error| panic!("sealed write failed for object {index}: {error:?}"));
         }
         let written = Instant::now();
         let write_alloc = alloc_snapshot();
@@ -777,8 +782,20 @@ fn measure_native_publication_at_interleaved_catalogs() {
         (timings, [begin_alloc, allocate_alloc, write_alloc], write_timings)
     };
 
+    let prefill_timeout = std::env::var("MATRIXOBJECT_NATIVE_PREFILL_REPLICA_TIMEOUT_MS")
+        .ok()
+        .map(|value| {
+            let millis: u64 = value.parse().expect("invalid benchmark prefill replica timeout");
+            assert!(millis > 0, "benchmark prefill replica timeout must be positive");
+            eprintln!("NATIVE_INTERLEAVED_PREFILL_TIMEOUT ms={millis}");
+            Duration::from_millis(millis)
+        });
+    let prefill_client = |cluster: &Cluster| match prefill_timeout {
+        Some(timeout) => cluster.client_with_replica_read_timeout(timeout),
+        None => cluster.client(),
+    };
     let large = Cluster::new();
-    let mut large_client = large.client();
+    let mut large_client = prefill_client(&large);
     if compare_placement {
         large.report_placement_ready();
     }
@@ -789,12 +806,17 @@ fn measure_native_publication_at_interleaved_catalogs() {
         }
     }
     let small = Cluster::new();
-    let mut small_client = small.client();
+    let mut small_client = prefill_client(&small);
     if compare_placement {
         small.report_placement_ready();
     }
     for index in 0..sizes[0] {
         publish(&mut small_client, index, false, false, false);
+    }
+    if prefill_timeout.is_some() {
+        // Measure with the usual replica deadline even if the untimed prefill needed more time.
+        small_client = small.client();
+        large_client = large.client();
     }
     if force_overlap {
         for node in small.meta.iter().chain(&large.meta) {
