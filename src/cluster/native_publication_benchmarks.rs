@@ -474,8 +474,13 @@ fn measure_concurrent_native_publication() {
     let starting_objects = std::env::var("MATRIXOBJECT_NATIVE_CONCURRENT_PREFILL_OBJECTS")
         .map(|value| value.parse::<usize>().expect("invalid concurrent publication prefill count"))
         .unwrap_or(0);
-    let measure_control = std::env::var_os("MATRIXOBJECT_NATIVE_MEASURE_CONTROL_LATENCY").is_some();
-    let trace_control = measure_control
+    let control_clients = std::env::var("MATRIXOBJECT_NATIVE_CONTROL_CLIENTS")
+        .map(|value| value.parse::<usize>().expect("invalid metadata client count"))
+        .unwrap_or_else(|_| usize::from(
+            std::env::var_os("MATRIXOBJECT_NATIVE_MEASURE_CONTROL_LATENCY").is_some(),
+        ));
+    assert!(control_clients <= 8, "at most eight metadata clients are supported");
+    let trace_control = control_clients != 0
         && std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_METADATA_READS").is_some();
     let clock = crate::cluster::consensus_checkpoint::checkpoint_clock_ns;
     for width in [1, 8] {
@@ -499,66 +504,69 @@ fn measure_concurrent_native_publication() {
             }
         }
         let clients = (0..width).map(|_| cluster.client()).collect::<Vec<_>>();
-        let mut control = measure_control.then(|| cluster.client());
-        let measure = |client: &mut crate::cluster::native_object_client::NativeObjectClient, mode| {
+        let mut controls: Vec<_> = (0..control_clients).map(|index| {
+            (cluster.client(), format!("control-object-{index}"))
+        }).collect();
+        let measure = |client: &mut crate::cluster::native_object_client::NativeObjectClient, key: &str, control: usize, mode| {
             let wall_start = trace_control.then(clock);
             let start = Instant::now();
             let position = client.metadata_position().unwrap();
             let read_elapsed = start.elapsed();
             if let Some(start) = wall_start {
                 eprintln!(
-                    "NATIVE_METADATA_CLIENT_READ clients={width} mode={mode} start_ns={start} end_ns={}",
+                    "NATIVE_METADATA_CLIENT_READ clients={width} control={control} mode={mode} start_ns={start} end_ns={}",
                     clock(),
                 );
             }
             let start = Instant::now();
-            let pin = client.pin("bucket", "control-object", 120_000).unwrap();
+            let pin = client.pin("bucket", key, 120_000).unwrap();
             client.close_pin(&pin).unwrap();
             (position, [read_elapsed, start.elapsed()])
         };
-        let report_control = |mode: &str, mut samples: [Vec<std::time::Duration>; 2]| {
+        let report_control = |control: usize, mode: &str, mut samples: [Vec<std::time::Duration>; 2]| {
             for (phase, times) in ["metadata_position", "pin_open_close"].into_iter().zip(&mut samples) {
-                assert!(times.len() >= 16, "insufficient {mode} control samples at width {width}");
+                assert!(times.len() >= 16, "insufficient {mode} samples for metadata client {control} at width {width}");
                 times.sort_unstable();
                 let n = times.len();
                 let percentile = |p: usize| times[(n * p).div_ceil(100) - 1].as_nanos();
                 eprintln!(
-                    "NATIVE_METADATA_CONTROL clients={width} mode={mode} phase={phase} samples={n} p50_ns={} p95_ns={} p99_ns={}",
+                    "NATIVE_METADATA_CONTROL clients={width} control={control} mode={mode} phase={phase} samples={n} p50_ns={} p95_ns={} p99_ns={}",
                     percentile(50), percentile(95), percentile(99),
                 );
             }
         };
-        if let Some(client) = control.as_mut() {
+        for (control, (client, key)) in controls.iter_mut().enumerate() {
+            let marker = control as u8 + 1;
             let mut stage = client.begin(
-                "bucket", "control-object", "control", [1; 32], PAYLOAD.len() as u64, None, 120_000,
+                "bucket", key, "control", [marker; 32], PAYLOAD.len() as u64, None, 120_000,
             ).unwrap();
             let chunk = client.allocate(&mut stage, "native-group", PAYLOAD.len() as u64).unwrap();
-            client.write_sealed_chunk(&stage, &chunk, &PAYLOAD, [1; 16]).unwrap();
+            client.write_sealed_chunk(&stage, &chunk, &PAYLOAD, [marker; 16]).unwrap();
             client.publish(&stage, false).unwrap();
             let mut samples = std::array::from_fn(|_| Vec::with_capacity(PER_CLIENT));
             let idle_start = trace_control.then(clock);
             for _ in 0..PER_CLIENT {
-                let (_, times) = measure(client, "idle");
+                let (_, times) = measure(client, key, control, "idle");
                 for (values, time) in samples.iter_mut().zip(times) {
                     values.push(time);
                 }
             }
             if let Some(start) = idle_start {
                 eprintln!(
-                    "NATIVE_METADATA_WINDOW clients={width} mode=idle start_ns={start} end_ns={}",
+                    "NATIVE_METADATA_WINDOW clients={width} control={control} mode=idle start_ns={start} end_ns={}",
                     clock(),
                 );
             }
-            report_control("idle", samples);
+            report_control(control, "idle", samples);
         }
-        let start_gate = std::sync::Barrier::new(width + usize::from(measure_control));
+        let start_gate = std::sync::Barrier::new(width + control_clients);
         let writers_left = std::sync::atomic::AtomicUsize::new(width);
         let block_sample = cluster.sample_block_writes();
         let before = cluster_write_bytes(&cluster);
         let started = Instant::now();
         let concurrent_start = trace_control.then(clock);
         let (mut samples, control_samples) = std::thread::scope(|scope| {
-            let controller = control.map(|mut client| {
+            let controllers: Vec<_> = controls.into_iter().enumerate().map(|(control, (mut client, key))| {
                 let start_gate = &start_gate;
                 let writers_left = &writers_left;
                 scope.spawn(move || {
@@ -566,7 +574,7 @@ fn measure_concurrent_native_publication() {
                     let mut last_position = 0;
                     start_gate.wait();
                     for _ in 0..PER_CLIENT {
-                        let (position, times) = measure(&mut client, "concurrent");
+                        let (position, times) = measure(&mut client, &key, control, "concurrent");
                         assert!(position >= last_position);
                         last_position = position;
                         if writers_left.load(std::sync::atomic::Ordering::Acquire) == 0 {
@@ -578,7 +586,7 @@ fn measure_concurrent_native_publication() {
                     }
                     samples
                 })
-            });
+            }).collect();
             let requests = clients.into_iter().enumerate().map(|(writer, mut client)| {
                 let start_gate = &start_gate;
                 let writers_left = &writers_left;
@@ -607,7 +615,8 @@ fn measure_concurrent_native_publication() {
                 })
             }).collect::<Vec<_>>();
             let samples = requests.into_iter().flat_map(|task| task.join().unwrap()).collect::<Vec<_>>();
-            (samples, controller.map(|task| task.join().unwrap()))
+            let controls = controllers.into_iter().map(|task| task.join().unwrap()).collect::<Vec<_>>();
+            (samples, controls)
         });
         let elapsed = started.elapsed();
         let after = cluster_write_bytes(&cluster);
@@ -627,8 +636,8 @@ fn measure_concurrent_native_publication() {
             );
             cluster.report_metadata_worker_trace(&format!("clients={width}"));
         }
-        if let Some(samples) = control_samples {
-            report_control("concurrent", samples);
+        for (control, samples) in control_samples.into_iter().enumerate() {
+            report_control(control, "concurrent", samples);
         }
         let baseline = std::env::var_os("MATRIXOBJECT_NATIVE_DATA_TEST_BIN").is_some();
         let groups = cluster.ownership_groups();
