@@ -355,7 +355,7 @@ fn shared_sync_groups_bound_request_count_and_payload_bytes() {
             replies.push(reply);
         }
         drop(send);
-        run(receive, Arc::clone(&fixture.node), limit);
+        run(receive, Arc::clone(&fixture.node), limit, Arc::default(), std::time::Duration::ZERO);
         for reply in replies {
             assert!(reply.recv_timeout(Duration::from_secs(5)).unwrap().is_ok());
         }
@@ -416,7 +416,7 @@ fn shared_sync_counts_mutations_inside_each_request_batch() {
         replies.push(reply);
     }
     drop(send);
-    run(receive, Arc::clone(&fixture.node), MAX_PAYLOAD_BYTES);
+    run(receive, Arc::clone(&fixture.node), MAX_PAYLOAD_BYTES, Arc::default(), std::time::Duration::ZERO);
     for reply in replies {
         assert!(reply.recv_timeout(Duration::from_secs(5)).unwrap().is_ok());
     }
@@ -590,7 +590,7 @@ fn shared_sync_includes_requests_offered_while_waiting_for_replica_lock() {
     let worker = std::thread::spawn(move || {
         let tid = std::fs::read_link("/proc/thread-self").unwrap();
         started.send(tid.file_name().unwrap().to_owned()).unwrap();
-        run(receive, node, MAX_PAYLOAD_BYTES);
+        run(receive, node, MAX_PAYLOAD_BYTES, Arc::default(), std::time::Duration::ZERO);
     });
     let tid = thread_id.recv_timeout(Duration::from_secs(5)).unwrap();
     let wait_path = std::path::Path::new("/proc/self/task")
