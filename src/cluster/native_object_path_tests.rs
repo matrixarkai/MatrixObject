@@ -756,9 +756,10 @@ fn measure_native_publication_at_interleaved_catalogs() {
         );
     }
     let trace_samples = trace_worker || trace_checkpoints;
-    const PHASES: [&str; 8] = [
+    const PHASES: [&str; 12] = [
         "total", "begin", "allocate", "write", "publish",
         "publish_route", "publish_verify", "publish_commit",
+        "allocate_route", "allocate_connect", "allocate_probe", "allocate_commit",
     ];
     let alloc_snapshot = || {
         #[cfg(target_os = "linux")]
@@ -780,11 +781,21 @@ fn measure_native_publication_at_interleaved_catalogs() {
         let mut stage = client.begin("bucket", &key, "writer", nonce, body.len() as u64, None, 120_000).unwrap();
         let begun = Instant::now();
         let begin_alloc = alloc_snapshot();
-        let owned = if automatic {
-            client.allocate_placed(&mut stage, BODY_BYTES as u64).unwrap()
-        } else {
-            client.allocate(&mut stage, "native-group", BODY_BYTES as u64).unwrap()
-        };
+        let (owned, [allocate_route, allocate_connect, allocate_probe, allocate_commit]) =
+            if trace_write {
+                client.measure_allocate(
+                    &mut stage,
+                    (!automatic).then_some("native-group"),
+                    BODY_BYTES as u64,
+                ).unwrap()
+            } else {
+                let owned = if automatic {
+                    client.allocate_placed(&mut stage, BODY_BYTES as u64).unwrap()
+                } else {
+                    client.allocate(&mut stage, "native-group", BODY_BYTES as u64).unwrap()
+                };
+                (owned, [Duration::ZERO; 4])
+            };
         let writing = Instant::now();
         let allocate_alloc = alloc_snapshot();
         let mut write_timings = [Duration::ZERO; 4];
@@ -807,7 +818,8 @@ fn measure_native_publication_at_interleaved_catalogs() {
         assert_eq!(published.manifest.length, body.len() as u64);
         assert_eq!(published.manifest.extents.len(), 1);
         let timings = [finished - start, begun - start, writing - begun, written - writing,
-            finished - written, route, verify, commit]
+            finished - written, route, verify, commit,
+            allocate_route, allocate_connect, allocate_probe, allocate_commit]
             .map(|duration| duration.as_nanos() as i128);
         (timings, [begin_alloc, allocate_alloc, write_alloc], write_timings)
     };
@@ -957,9 +969,13 @@ fn measure_native_publication_at_interleaved_catalogs() {
         let mut slowest: [usize; PAIRS] = std::array::from_fn(|index| index);
         slowest.sort_unstable_by_key(|&pair| std::cmp::Reverse(by_phase[0][pair]));
         for &pair in &slowest[..5] {
-            let [total, begin, allocate, write, publish, route, verify, commit] =
+            let [total, begin, allocate, write, publish, route, verify, commit,
+                allocate_route, allocate_connect, allocate_probe, allocate_commit] =
                 by_phase.map(|times| times[pair]);
             eprintln!("NATIVE_INTERLEAVED_TAIL corpus={corpus} pair={pair} total_ns={total} begin_ns={begin} allocate_ns={allocate} write_ns={write} publish_ns={publish} publish_route_ns={route} publish_verify_ns={verify} publish_commit_ns={commit}");
+            if trace_samples {
+                eprintln!("NATIVE_INTERLEAVED_ALLOCATE_TAIL corpus={corpus} pair={pair} route_ns={allocate_route} connect_ns={allocate_connect} probe_ns={allocate_probe} commit_ns={allocate_commit}");
+            }
             if trace_samples {
                 let (start, end) = wall_spans[cohort][pair];
                 eprintln!("NATIVE_INTERLEAVED_TAIL_SPAN corpus={corpus} pair={pair} start_ns={start} end_ns={end}");
@@ -972,6 +988,9 @@ fn measure_native_publication_at_interleaved_catalogs() {
     let labels = [sizes[0].to_string(), sizes[1].to_string(), format!("{}_minus_{}", sizes[1], sizes[0])];
     for (cohort, by_phase) in labels.into_iter().zip(samples) {
         for (phase, mut times) in PHASES.into_iter().zip(by_phase) {
+            if !trace_samples && phase.starts_with("allocate_") {
+                continue;
+            }
             times.sort_unstable();
             let percentile = |p: usize| times[(PAIRS * p).div_ceil(100) - 1];
             eprintln!("NATIVE_INTERLEAVED cohort={cohort} phase={phase} samples={PAIRS} p50_ns={} p95_ns={} p99_ns={} max_ns={}",
