@@ -138,7 +138,20 @@ on the same fixture. Block-device accounting excludes the catalog prefill.
 The delay reduced measured block writes in both orders. The p95 effect varied
 with workload and run order. With four metadata clients, each client completed
 64 position reads and 64 pin open/close cycles during the publication phase in
-both modes and orders. These measurements use a RAM-backed device. Validate the
+both modes and orders.
+
+The same release fixture ran a single zero-then-750 µs comparison on an ext4
+loop device backed by a Windows disk. Both cases started at 16,384 objects with
+four concurrent metadata clients.
+
+| Publishers | Publications per mode | Block amplification at 0 µs | Block amplification at 750 µs | Publication p95 at 0 µs | Publication p95 at 750 µs |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 64 | 187.047× | 187.766× | 157.241 ms | 216.027 ms |
+| 8 | 512 | 127.043× | 123.658× | 573.797 ms | 498.147 ms |
+
+With eight publishers, block writes fell by 2.66% and publication p99 moved from
+632.580 ms to 544.293 ms. With one publisher, the delay increased publication
+p95 in this run. The disk-backed comparison used one run order. Validate the
 setting with the production storage and workload before enabling it.
 
 To run the benchmark with four metadata clients, set
