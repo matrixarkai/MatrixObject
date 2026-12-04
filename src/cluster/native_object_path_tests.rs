@@ -702,40 +702,6 @@ fn measure_native_publication_at_growing_catalogs() {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn read_publication_block_sectors(filesystem: &std::fs::File, stat: &std::path::Path) -> u64 {
-    use std::os::fd::AsRawFd;
-
-    // Flush only the benchmark filesystem outside the measured latency window.
-    // SAFETY: filesystem owns the open directory descriptor for this call.
-    if unsafe { libc::syncfs(filesystem.as_raw_fd()) } != 0 {
-        panic!("benchmark filesystem flush failed: {}", std::io::Error::last_os_error());
-    }
-    // Linux block statistics report sectors written in field seven, in 512-byte units.
-    std::fs::read_to_string(stat).expect("cannot read benchmark block statistics")
-        .split_whitespace().nth(6).expect("block device omitted sectors written")
-        .parse().expect("invalid block device sector count")
-}
-
-#[cfg(target_os = "linux")]
-fn publication_block_sample(
-    small: &std::path::Path,
-    large: &std::path::Path,
-) -> (std::fs::File, std::path::PathBuf, u64) {
-    use std::os::unix::fs::MetadataExt;
-
-    let filesystem = std::fs::File::open(small).expect("cannot open benchmark directory");
-    let device = filesystem.metadata().unwrap().dev();
-    assert_eq!(device, std::fs::metadata(large).unwrap().dev(),
-        "publication cohorts must share the isolated benchmark block device");
-    let stat = std::path::PathBuf::from(format!(
-        "/sys/dev/block/{}:{}/stat", libc::major(device), libc::minor(device),
-    ));
-    assert!(stat.is_file(), "benchmark data must be on an isolated block filesystem");
-    let before = read_publication_block_sectors(&filesystem, &stat);
-    (filesystem, stat, before)
-}
-
 #[test]
 #[ignore = "release-mode publication benchmark with two independent six-process clusters"]
 fn measure_native_publication_at_interleaved_catalogs() {
@@ -862,8 +828,11 @@ fn measure_native_publication_at_interleaved_catalogs() {
     let mut wall_spans = [[(0, 0); PAIRS]; 2];
     let mut write_samples = [[[Duration::ZERO; 4]; PAIRS]; 2];
     #[cfg(target_os = "linux")]
-    let block_sample = std::env::var_os("MATRIXOBJECT_NATIVE_TEST_BLOCK_IO")
-        .map(|_| publication_block_sample(&small.root, &large.root));
+    let block_sample = crate::cluster::benchmark_block_io::BlockWriteSample::start(&small.root);
+    #[cfg(target_os = "linux")]
+    if let Some(sample) = &block_sample {
+        sample.assert_same_device(&large.root);
+    }
     let sample_start = trace_checkpoints.then(crate::cluster::consensus_checkpoint::checkpoint_clock_ns);
     #[cfg(target_os = "linux")]
     let writes_before = [&small, &large].map(cluster_write_bytes);
@@ -920,9 +889,8 @@ fn measure_native_publication_at_interleaved_catalogs() {
     }
     let sample_end = trace_checkpoints.then(crate::cluster::consensus_checkpoint::checkpoint_clock_ns);
     #[cfg(target_os = "linux")]
-    if let Some((filesystem, stat, before)) = block_sample {
-        let after = read_publication_block_sectors(&filesystem, &stat);
-        let sectors = after.checked_sub(before).expect("block device write counter went backward");
+    if let Some(sample) = block_sample {
+        let sectors = sample.written_sectors();
         let written = sectors.checked_mul(512).expect("block device write count overflow");
         eprintln!(
             "NATIVE_INTERLEAVED_BLOCK samples={} sectors_written={sectors} device_write_bytes={written} logical_bytes={}",

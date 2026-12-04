@@ -121,6 +121,9 @@ fn measure_queued_native_create_amplification() {
             guard.log_chunks = Some(store);
             root.unwrap()
         };
+        let block = crate::cluster::benchmark_block_io::BlockWriteSample::start(
+            fixture.path.parent().unwrap(),
+        );
         let before = physical_writes();
         let start = Instant::now();
         for first in (1..=CREATES).step_by(width) {
@@ -145,6 +148,14 @@ fn measure_queued_native_create_amplification() {
         }
         let elapsed = start.elapsed();
         let physical = physical_writes() - before;
+        if let Some(sample) = block {
+            let sectors = sample.written_sectors();
+            let written = sectors.checked_mul(512).expect("block device write count overflow");
+            println!(
+                "NATIVE_CREATE_BLOCK width={width} creates={CREATES} sectors_written={sectors} device_write_bytes={written} logical_bytes={}",
+                CREATES * BODY_LEN as u64,
+            );
+        }
         let commits = fixture.node.lock().unwrap().log_chunks.as_ref().unwrap().native_anchor_commits();
         assert_eq!(commits, 2 * CREATES as usize / width);
         println!(
