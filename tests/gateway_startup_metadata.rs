@@ -48,8 +48,23 @@ fn startup_case(scenario: Scenario) {
     let mut nodes = vec![start(0)];
     if matches!(scenario, Scenario::NoData) {
         nodes.push(start(1)); nodes.push(start(2));
-        let options = MetaClientOptions { deadline: Some(Instant::now()+Duration::from_secs(5)), ..Default::default() };
-        RemoteMetaClient::connect_raft_catalog(&apis, 1, &options).unwrap().list_placement_nodes().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let options = MetaClientOptions {
+                deadline: Some(deadline.min(Instant::now() + Duration::from_millis(500))),
+                ..Default::default()
+            };
+            match RemoteMetaClient::connect_raft_catalog(&apis, 1, &options)
+                .and_then(|mut metadata| metadata.list_placement_nodes())
+            {
+                Ok(_) => break,
+                Err(error) => assert!(
+                    Instant::now() < deadline,
+                    "metadata leader did not admit the readiness read: {error}"
+                ),
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
     }
     let listener = TcpListener::bind("127.0.0.1:0").unwrap(); let addr = listener.local_addr().unwrap(); drop(listener);
     let timeout_ms = if matches!(scenario, Scenario::DelayedQuorumAndData) { 10000 } else { 1500 };
