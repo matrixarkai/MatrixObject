@@ -1015,8 +1015,13 @@ fn native_checkpoint_recovers_pins_and_stages_across_leader_failover() {
 #[test]
 #[ignore = "requires native partial replacement capability in the process fixture"]
 fn native_partial_replacement_publishes_only_changed_chunks() {
+    use crate::cluster::meta_message::MetaRequest;
+    use crate::native_object_outcome::native_operation::Operation;
+    use std::io::Read;
+    use std::net::{TcpListener, TcpStream};
+
     assert!(std::env::var_os("MATRIXOBJECT_TEST_NATIVE_PARTIAL_REPLACEMENT").is_some());
-    let cluster = Cluster::new();
+    let mut cluster = Cluster::new();
     let mut client = cluster.client();
     let mut stage = client.begin("bucket", "partial-object", "writer", [1; 32], 12, None, 120_000).unwrap();
     for (index, part) in [b"left", b"prev", b"last"].into_iter().enumerate() {
@@ -1029,10 +1034,71 @@ fn native_partial_replacement_publishes_only_changed_chunks() {
     let chunk = client.allocate(&mut stage, "native-group", 4).unwrap();
     client.write_sealed_chunk(&stage, &chunk, b"next", [4; 16]).unwrap();
     let stage = client.recover_stage("bucket", "partial-object", "writer", [2; 32]).unwrap();
-    let after = client.publish_partial_replacement(&stage, &before.manifest).unwrap();
-    assert_eq!(before.manifest.extents[0], after.manifest.extents[0]);
-    assert_eq!(before.manifest.extents[2], after.manifest.extents[2]);
-    assert_ne!(before.manifest.extents[1], after.manifest.extents[1]);
+    assert!(matches!(
+        client.confirm_partial_replacement(&stage, &before.manifest),
+        Err(crate::cluster::native_object_client::NativeObjectError::Unknown(_))
+    ));
+    let endpoints: Vec<_> = cluster.meta.iter().map(|node| node.address.clone()).collect();
+    let mut leader = RemoteMetaClient::connect_raft_catalog(&endpoints, 71, &MetaClientOptions::default()).unwrap();
+    leader.native_object(crate::cluster::native_object_commands::NativeObjectRequest::query(
+        crate::cluster::native_object_commands::NativeObjectRead { kind: 4, ..Default::default() },
+    )).unwrap();
+    let target = leader.endpoint().to_owned();
+    let original = endpoints.iter().position(|endpoint| *endpoint == target).unwrap();
+    drop(leader);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_address = listener.local_addr().unwrap().to_string();
+    let proxy = std::thread::spawn(move || {
+        let (mut client, _) = listener.accept().unwrap();
+        let mut leader = TcpStream::connect(target).unwrap();
+        for socket in [&client, &leader] {
+            socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            socket.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+        }
+        let read = |stream: &mut TcpStream| {
+            let mut header = [0; crate::cluster::wire::HEADER_BYTES];
+            stream.read_exact(&mut header).unwrap();
+            let length = u32::from_be_bytes(header[2..].try_into().unwrap()) as usize;
+            assert!(length <= 1 << 20);
+            let mut frame = header.to_vec();
+            frame.resize(header.len() + length, 0);
+            stream.read_exact(&mut frame[header.len()..]).unwrap();
+            frame
+        };
+        loop {
+            let request = read(&mut client);
+            leader.write_all(&request).unwrap();
+            let response = read(&mut leader);
+            if request[1] == crate::cluster::MetaRequestCode::NativeObject as u8
+                && matches!(
+                    MetaRequest::decode(crate::cluster::MetaRequestCode::NativeObject,
+                        &request[crate::cluster::wire::HEADER_BYTES..]).unwrap(),
+                    MetaRequest::NativeObject(command) if matches!(command.operation, Some(Operation::Publish(_)))
+                )
+            {
+                assert_eq!(response[1], crate::cluster::StatusCode::Ok as u8);
+                break;
+            }
+            client.write_all(&response).unwrap();
+        }
+    });
+    let mut uncertain = NativeObjectClient::new(
+        RemoteMetaClient::connect(&proxy_address, &MetaClientOptions::default()).unwrap(),
+        ReplicaClientOptions::default(),
+    );
+    assert!(matches!(
+        uncertain.publish_partial_replacement(&stage, &before.manifest),
+        Err(NativeObjectError::Unknown(_))
+    ));
+    proxy.join().unwrap();
+    cluster.meta[original].halt();
+    let mut client = cluster.client();
+    let mut verifier = cluster.client();
+    let after = verifier.confirm_partial_replacement(&stage, &before.manifest).unwrap();
+    assert_eq!(before.manifest.extents[0], after.extents[0]);
+    assert_eq!(before.manifest.extents[2], after.extents[2]);
+    assert_ne!(before.manifest.extents[1], after.extents[1]);
     assert_eq!(client.read_range(&old, 0, 12).unwrap(), b"leftprevlast");
     let current = client.pin("bucket", "partial-object", 120_000).unwrap();
     assert_eq!(client.read_range(&current, 0, 12).unwrap(), b"leftnextlast");
@@ -1040,6 +1106,10 @@ fn native_partial_replacement_publishes_only_changed_chunks() {
     client.write_sealed_overwrite(&current, &mut overwrite, 3, b"1234", "native-group").unwrap();
     let overwrite = client.recover_stage("bucket", "partial-object", "writer", [3; 32]).unwrap();
     let changed = client.publish_partial_replacement(&overwrite, &current.manifest).unwrap();
+    assert!(matches!(
+        verifier.confirm_partial_replacement(&stage, &before.manifest),
+        Err(crate::cluster::native_object_client::NativeObjectError::Unknown(_))
+    ));
     assert_eq!(changed.manifest.extents[2], current.manifest.extents[2]);
     let latest = client.pin("bucket", "partial-object", 120_000).unwrap();
     assert_eq!(client.read_range(&latest, 0, 12).unwrap(), b"lef1234tlast");

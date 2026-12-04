@@ -1262,6 +1262,23 @@ impl NativeObjectClient {
             lease: reply.lease,
         })
     }
+    /// Confirm that the current generation is the exact publication from a partial stage.
+    /// Use after an uncertain publication reply. A superseding generation leaves the
+    /// original operation uncertain. Confirmation uses a catalog read.
+    pub fn confirm_partial_replacement(
+        &mut self,
+        stage: &NativeStageHandle,
+        base: &ChunkManifest,
+    ) -> Result<ChunkManifest, NativeObjectError> {
+        let header = stage.start.header()?;
+        let manifest = self.meta.read_chunk_manifest(&header.bucket, &header.key)
+            .map_err(NativeObjectError::Unknown)?;
+        crate::native_object_state::verify_partial_publication(
+            &stage.start, stage.revision, &stage.chunks, base, &manifest,
+        ).map_err(NativeObjectError::Unknown)?;
+        Ok(manifest)
+    }
+
     pub fn writer(
         &mut self,
         published: &NativePublishedObject,

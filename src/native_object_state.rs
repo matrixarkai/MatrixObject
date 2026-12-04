@@ -233,6 +233,26 @@ struct StageImage {
     #[prost(uint64, tag = "4")]
     revision: u64,
 }
+
+#[cfg(all(feature = "meta-server", feature = "replica-server"))]
+pub(crate) fn verify_partial_publication(
+    start: &NativeStageStart,
+    revision: u64,
+    chunks: &[NativeOwnedChunk],
+    base: &ChunkManifest,
+    published: &ChunkManifest,
+) -> Result<(), ObjectError> {
+    if start.kind != STAGE_REPLACE_RANGE {
+        return Err(refused("confirmation requires a partial replacement stage"));
+    }
+    Stage::restore(StageImage {
+        start: Some(start.clone()),
+        base: Some(base.clone()),
+        chunks: chunks.to_vec(),
+        revision,
+    })?.check_publication(published)
+}
+
 impl Stage {
     // The caller has validated the start and authenticated the base manifest digest.
     fn from_validated(
