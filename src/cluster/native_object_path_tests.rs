@@ -108,12 +108,13 @@ fn native_object_process_node() {
         .split(',')
         .map(str::to_owned)
         .collect();
-    let group = ChunkGroupConfig {
-        placement_id: "native-group".into(),
-        failure_domain: "local".into(),
+    assert!(!endpoints.is_empty() && endpoints.len() % 3 == 0);
+    let groups = endpoints.chunks_exact(3).enumerate().map(|(group, endpoints)| ChunkGroupConfig {
+        placement_id: if group == 0 { "native-group".into() } else { format!("native-group-{}", group + 1) },
+        failure_domain: if group == 0 { "local".into() } else { format!("local-{}", group + 1) },
         identity: Some(ChunkGroupIdentity {
             version: 3,
-            group_id: 11,
+            group_id: 11 + group as u64,
             node_id: 1,
             voters: vec![1, 2, 3],
             capacity_bytes: 1 << 30,
@@ -122,9 +123,9 @@ fn native_object_process_node() {
             bootstrap_id: 0,
             bootstrap_voters: Vec::new(),
         }),
-        api_endpoints: endpoints,
-        member_ids: vec!["native-1".into(), "native-2".into(), "native-3".into()],
-    };
+        api_endpoints: endpoints.to_vec(),
+        member_ids: (1..=3).map(|member| format!("native-{}", group * 3 + member)).collect(),
+    }).collect();
     let mut server = MetaNodeServer::bind(
         &address,
         MetaNodeOptions {
@@ -134,7 +135,7 @@ fn native_object_process_node() {
     )
     .unwrap();
     server
-        .seed_chunk_groups(ChunkGroupCatalog::new(vec![group]).unwrap())
+        .seed_chunk_groups(ChunkGroupCatalog::new(groups).unwrap())
         .unwrap();
     {
         let mut guard = server.meta.lock().unwrap();
@@ -292,6 +293,18 @@ impl Cluster {
     fn with_operation_gate(
         gate: Option<(u32, std::sync::Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>)>,
     ) -> Self {
+        Self::start_with_groups(1, gate)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn with_independent_placement_groups() -> Self {
+        Self::start_with_groups(2, None)
+    }
+
+    fn start_with_groups(
+        groups: usize,
+        gate: Option<(u32, std::sync::Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>)>,
+    ) -> Self {
         let root = std::env::temp_dir().join(format!(
             "native-object-processes-{}-{}",
             std::process::id(),
@@ -304,7 +317,7 @@ impl Cluster {
             meta: Vec::new(),
             proxies: Vec::new(),
         };
-        for i in 1..=3 {
+        for i in 1..=groups * 3 {
             result.data.push(ServerProcess::start(
                 &result.root.join(format!("data-{i}")),
                 "data",
@@ -367,8 +380,22 @@ impl Cluster {
             .chain(&result.meta)
             .map(|p| p.child.id())
             .collect();
-        assert_eq!(pids.len(), 6);
+        assert_eq!(pids.len(), groups * 3 + 3);
         result
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn pause_data_replica(&self, index: usize) -> impl Drop + '_ {
+        struct Resume<'a>(&'a ServerProcess);
+        impl Drop for Resume<'_> {
+            fn drop(&mut self) {
+                // The borrow keeps this specific fixture child alive until resume.
+                unsafe { libc::kill(self.0.child.id() as libc::pid_t, libc::SIGCONT) };
+            }
+        }
+        let replica = &self.data[index];
+        assert_eq!(unsafe { libc::kill(replica.child.id() as libc::pid_t, libc::SIGSTOP) }, 0);
+        Resume(replica)
     }
     fn report_placement_ready(&self) {
         let endpoints: Vec<_> = self.meta.iter().map(|node| node.address.clone()).collect();

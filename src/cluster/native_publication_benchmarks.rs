@@ -5,14 +5,29 @@ use std::time::Instant;
 
 #[test]
 fn publication_progresses_while_replica_repair_install_is_held() {
+    exercise_publication_during_blocked_repair(false);
+}
+
+#[test]
+fn independent_placement_publishes_while_a_repair_replica_is_paused() {
+    exercise_publication_during_blocked_repair(true);
+}
+
+fn exercise_publication_during_blocked_repair(independent_group: bool) {
     use crate::cluster::chunk_log_tests::FaultProxy;
     use crate::cluster::{PageRepairStatus, RemoteReplicaClient, RemoteReplicaSet, ReplicaClientOptions};
     use crate::{ChunkId, PageId};
     use std::sync::{atomic::{AtomicBool, Ordering}, mpsc, Mutex};
     use std::time::Duration;
 
-    let cluster = Cluster::new();
+    let cluster = if independent_group {
+        Cluster::with_independent_placement_groups()
+    } else {
+        Cluster::new()
+    };
+    let placement = if independent_group { "native-group-2" } else { "native-group" };
     let mut endpoints = cluster.data_endpoints();
+    endpoints.truncate(3);
     let options = ReplicaClientOptions {
         max_payload_bytes: 64 * 1024,
         read_timeout: Duration::from_secs(10),
@@ -45,17 +60,25 @@ fn publication_progresses_while_replica_repair_install_is_held() {
             let _ = release.try_send(());
             panic!("repair did not reach the destination: {error}; result: {:?}", worker.join().unwrap());
         }
+        let paused = independent_group.then(|| cluster.pause_data_replica(2));
+        if paused.is_some() {
+            release.send(()).expect("repair stopped waiting before the replica was paused");
+        }
 
         let mut client = cluster.client();
         for index in 0..8u8 {
             let key = format!("foreground-during-held-repair-{index}");
             let mut stage = client.begin("bucket", &key, "writer", [index + 1; 32], 4, None, 30_000).unwrap();
-            let owned = client.allocate(&mut stage, "native-group", 4).unwrap();
+            let owned = client.allocate(&mut stage, placement, 4).unwrap();
+            assert_eq!(owned.extent.as_ref().unwrap().group, placement);
             client.write_sealed_chunk(&stage, &owned, b"data", [index + 1; 16]).unwrap();
             assert_eq!(client.publish(&stage, false).unwrap().manifest.length, 4);
         }
         assert!(!worker.is_finished(), "repair returned while the install was held");
-        release.send(()).expect("repair stopped waiting before foreground publications finished");
+        drop(paused);
+        if !independent_group {
+            release.send(()).expect("repair stopped waiting before foreground publications finished");
+        }
         assert_eq!(worker.join().unwrap().unwrap().members[2], PageRepairStatus::Installed);
     });
 
