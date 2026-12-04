@@ -561,6 +561,7 @@ fn measure_concurrent_native_publication() {
         }
         let start_gate = std::sync::Barrier::new(width + control_clients);
         let writers_left = std::sync::atomic::AtomicUsize::new(width);
+        let ownership_offsets = cluster.ownership_group_offsets();
         let block_sample = cluster.sample_block_writes();
         let before = cluster_write_bytes(&cluster);
         let started = Instant::now();
@@ -640,7 +641,7 @@ fn measure_concurrent_native_publication() {
             report_control(control, "concurrent", samples);
         }
         let baseline = std::env::var_os("MATRIXOBJECT_NATIVE_DATA_TEST_BIN").is_some();
-        let groups = cluster.ownership_groups();
+        let groups = cluster.ownership_groups_since(&ownership_offsets);
         samples.sort_unstable();
         let percentile =
             |percent: usize| samples[(samples.len() * percent).div_ceil(100) - 1].as_nanos();
