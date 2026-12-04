@@ -700,6 +700,7 @@ impl NativeObjectChange {
                     catalog,
                     admission,
                     service.cluster_features.has(crate::cluster_features::FEATURE_NATIVE_PARTIAL_REPLACEMENT),
+                    service.cluster_features.has(crate::cluster_features::FEATURE_NATIVE_PARTIAL_PUBLICATION_RECEIPTS),
                 )?;
                 if manifest
                     .extents

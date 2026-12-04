@@ -50,13 +50,16 @@ pub const FEATURE_GATEWAY_RESERVED_MASK: u64 = 0xff << 8;
 pub const FEATURE_NATIVE_PARTIAL_REPLACEMENT: u64 = 1 << 16;
 /// Native public names that resolve to a shared stable object identity.
 pub const FEATURE_NATIVE_OBJECT_NAMES: u64 = 1 << 17;
-const NATIVE_EXTENSION_FEATURES: u64 = FEATURE_NATIVE_PARTIAL_REPLACEMENT | FEATURE_NATIVE_OBJECT_NAMES;
+/// Readers support retained confirmation records for native partial publications.
+pub const FEATURE_NATIVE_PARTIAL_PUBLICATION_RECEIPTS: u64 = 1 << 18;
+const NATIVE_EXTENSION_FEATURES: u64 = FEATURE_NATIVE_PARTIAL_REPLACEMENT
+    | FEATURE_NATIVE_OBJECT_NAMES | FEATURE_NATIVE_PARTIAL_PUBLICATION_RECEIPTS;
 /// Every bit this build knows how to read.
 pub const SUPPORTED_FEATURES: u64 =
     FEATURE_COMPACT_APPEND | FEATURE_RESERVE_NEXT | FEATURE_CHUNK_MANIFEST | FEATURE_READ_GRACE
         | FEATURE_LOG_CHUNK_LEASES | FEATURE_FORGET_PREFIX
         | FEATURE_GATEWAY_RESERVED_MASK | FEATURE_UNIFIED_LOG_WRITERS
-        | FEATURE_NATIVE_OBJECT_STATE | FEATURE_NATIVE_PARTIAL_REPLACEMENT | FEATURE_NATIVE_OBJECT_NAMES;
+        | FEATURE_NATIVE_OBJECT_STATE | NATIVE_EXTENSION_FEATURES;
 
 /// Most voters a declaration table holds.
 pub const MAX_DECLARED_VOTERS: usize = 1024;
@@ -89,6 +92,11 @@ impl ClusterFeatures {
         if self.has_native_extensions() && !self.has(FEATURE_NATIVE_OBJECT_STATE)
         {
             return Err(ObjectError::Corruption("native extensions require native object state readers".into()));
+        }
+        if self.has(FEATURE_NATIVE_PARTIAL_PUBLICATION_RECEIPTS)
+            && !self.has(FEATURE_NATIVE_PARTIAL_REPLACEMENT)
+        {
+            return Err(ObjectError::Corruption("publication receipts require partial replacement readers".into()));
         }
         if self.has(FEATURE_NATIVE_OBJECT_STATE) && !self.has(FEATURE_UNIFIED_LOG_WRITERS) {
             return Err(ObjectError::Corruption("native object state requires unified writer readers".into()));

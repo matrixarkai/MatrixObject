@@ -829,11 +829,17 @@ fn sealed_partial_replacement_preserves_prefix_suffix_and_pinned_view() {
     let mut changed_suffix = next.clone();
     changed_suffix.extents[3].chunk_id += 1;
     assert!(state.publish(15, 17, "writer", 1003, 18, changed_suffix, &mut catalog).is_err());
-    state.publish(15, 17, "writer", 1003, 18, next.clone(), &mut catalog).unwrap();
+    let publication = state.prepare_publish(15, 17, "writer", 1003, 18,
+        next.clone(), &catalog, None, false, true).unwrap().unwrap();
+    catalog.install_publication(publication);
     assert_eq!(catalog.get(&old.object_id()).unwrap().as_ref(), &next);
     assert_eq!(state.pinned_manifest(14, 1004).unwrap().as_ref(), &old);
     let mut state = NativeObjectState::from_bytes(&state.to_bytes().unwrap()).unwrap();
     state.validate_snapshot(&catalog, 18).unwrap();
+    assert_eq!(state.partial_publication_receipt(15, 17, &stage.request_nonce),
+        Some((next.generation, 18)));
+    assert_eq!(state.partial_publication_receipt(15, 16, &stage.request_nonce), None);
+    assert_eq!(state.partial_publication_receipt(15, 17, &[0; 32]), None);
     assert!(state.eligible_published_retirement(12, &catalog).is_none());
     assert!(state.next_published_retirement(0, false, &catalog).is_none());
     assert!(state.complete_published_retirement(12, 18, &catalog, 19).is_err());
@@ -847,8 +853,38 @@ fn sealed_partial_replacement_preserves_prefix_suffix_and_pinned_view() {
     assert!(state.next_published_retirement(12, false, &catalog).is_none());
     assert!(state.complete_published_retirement(12, 17, &catalog, 20).is_err());
     state.complete_published_retirement(12, 18, &catalog, 20).unwrap();
-    let restored = NativeObjectState::from_bytes(&state.to_bytes().unwrap()).unwrap();
+    let mut restored = NativeObjectState::from_bytes(&state.to_bytes().unwrap()).unwrap();
     assert!(restored.next_published_retirement(0, false, &catalog).is_none());
+    let mut current = next;
+    for index in 0..32 {
+        let id = 21 + 3 * index;
+        let mut replacement = start(id, Some(&current), current.length);
+        replacement.kind = STAGE_REPLACE_RANGE;
+        replacement.replace_end = 4;
+        replacement.header.as_mut().unwrap().initialized_log.as_mut().unwrap().object_incarnation =
+            current.initialized_log.as_ref().unwrap().object_incarnation.clone();
+        let mut allocation = chunk(&replacement, id + 1, 0, 4, 0);
+        for (member, replica) in allocation.initialization.as_mut().unwrap().replicas.iter_mut().enumerate() {
+            replica.initialization.fill(0);
+            replica.initialization[..8].copy_from_slice(&id.to_le_bytes());
+            replica.initialization[8] = member as u8;
+        }
+        restored.begin(replacement, &catalog, 1000).unwrap();
+        restored.extend(id, id, "writer", 1001, allocation.clone()).unwrap();
+        current.generation += 1;
+        current.extents[0] = allocation.extent.unwrap();
+        current.extents[0].flags = CHUNK_FLAG_SEALED;
+        current.initialized_log.as_mut().unwrap().chunks[0] = allocation.initialization.unwrap();
+        let publication = restored.prepare_publish(id, id + 1, "writer", 1002, id + 2,
+            current.clone(), &catalog, None, false, true).unwrap().unwrap();
+        catalog.install_publication(publication);
+        assert_eq!(restored.partial_publication_receipt(15, 17, &stage.request_nonce),
+            (index < 31).then_some((current.generation - index - 1, 18)));
+    }
+    let restored = NativeObjectState::from_bytes(&restored.to_bytes().unwrap()).unwrap();
+    assert_eq!(restored.partial_publication_receipt(15, 17, &stage.request_nonce), None);
+    assert_eq!(restored.partial_publication_receipt(114, 115, &stage.request_nonce),
+        Some((current.generation, 116)));
 }
 
 #[test]
@@ -873,7 +909,7 @@ fn full_native_replacement_retires_sealed_storage_after_the_pin_closes() {
     state.extend(13, 13, "writer", 1001, replacement.clone()).unwrap();
     let next = publication(&stage, &[replacement]);
     let outcome = state.prepare_publish(13, 14, "writer", 1002, 15, next,
-        &catalog, None, true).unwrap().unwrap();
+        &catalog, None, true, false).unwrap().unwrap();
     catalog.install_publication(outcome);
     assert_eq!(state.pinned_manifest(12, 1003).unwrap().as_ref(), &original);
     assert!(state.eligible_published_retirement(11, &catalog).is_none());

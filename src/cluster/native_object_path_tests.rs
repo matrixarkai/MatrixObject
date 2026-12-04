@@ -144,7 +144,8 @@ fn native_object_process_node() {
                 | crate::cluster_features::FEATURE_UNIFIED_LOG_WRITERS;
             if std::env::var_os("MATRIXOBJECT_TEST_NATIVE_PARTIAL_REPLACEMENT").is_some() {
                 guard.service.cluster_features.raised |=
-                    crate::cluster_features::FEATURE_NATIVE_PARTIAL_REPLACEMENT;
+                    crate::cluster_features::FEATURE_NATIVE_PARTIAL_REPLACEMENT
+                    | crate::cluster_features::FEATURE_NATIVE_PARTIAL_PUBLICATION_RECEIPTS;
             }
             if std::env::var_os("MATRIXOBJECT_TEST_NATIVE_NAMES").is_some() {
                 guard.service.cluster_features.raised |= crate::cluster_features::FEATURE_NATIVE_OBJECT_NAMES;
@@ -1091,6 +1092,10 @@ fn native_partial_replacement_publishes_only_changed_chunks() {
         client.confirm_partial_replacement(&stage, &before.manifest),
         Err(crate::cluster::native_object_client::NativeObjectError::Unknown(_))
     ));
+    assert!(matches!(
+        client.confirm_partial_publication_receipt(&stage),
+        Err(NativeObjectError::Unknown(_))
+    ));
     let endpoints: Vec<_> = cluster.meta.iter().map(|node| node.address.clone()).collect();
     let mut leader = RemoteMetaClient::connect_raft_catalog(&endpoints, 71, &MetaClientOptions::default()).unwrap();
     leader.native_object(crate::cluster::native_object_commands::NativeObjectRequest::query(
@@ -1163,6 +1168,12 @@ fn native_partial_replacement_publishes_only_changed_chunks() {
         verifier.confirm_partial_replacement(&stage, &before.manifest),
         Err(crate::cluster::native_object_client::NativeObjectError::Unknown(_))
     ));
+    let (generation, position) = verifier.confirm_partial_publication_receipt(&stage).unwrap();
+    assert_eq!(generation, after.generation);
+    assert!(position > 0);
+    let (new_generation, new_position) = verifier.confirm_partial_publication_receipt(&overwrite).unwrap();
+    assert_eq!(new_generation, changed.manifest.generation);
+    assert!(new_position > position);
     assert_eq!(changed.manifest.extents[2], current.manifest.extents[2]);
     let latest = client.pin("bucket", "partial-object", 120_000).unwrap();
     assert_eq!(client.read_range(&latest, 0, 12).unwrap(), b"lef1234tlast");
@@ -1170,6 +1181,15 @@ fn native_partial_replacement_publishes_only_changed_chunks() {
     client.close_pin(&latest).unwrap();
     client.close_pin(&old).unwrap();
     client.close_pin(&current).unwrap();
+
+    for node in &mut cluster.meta {
+        node.halt();
+    }
+    for node in &mut cluster.meta {
+        node.restart();
+    }
+    let mut restarted = cluster.client();
+    assert_eq!(restarted.confirm_partial_publication_receipt(&stage).unwrap(), (generation, position));
 }
 
 #[test]
