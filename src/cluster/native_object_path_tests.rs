@@ -212,7 +212,15 @@ impl ServerProcess {
             })
             .flatten()
             .map(PathBuf::from);
-        let mut child = Command::new(executable.unwrap_or_else(|| std::env::current_exe().unwrap()))
+        let executable = executable.unwrap_or_else(|| {
+            // A long fixture can start more helpers after Cargo has replaced
+            // the executable at its old pathname. Use this process's image.
+            #[cfg(target_os = "linux")]
+            { PathBuf::from("/proc/self/exe") }
+            #[cfg(not(target_os = "linux"))]
+            { std::env::current_exe().unwrap() }
+        });
+        let mut child = Command::new(executable)
             .args([
                 "--exact",
                 HELPER,
