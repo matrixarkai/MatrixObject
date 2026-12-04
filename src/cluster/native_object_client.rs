@@ -121,6 +121,7 @@ pub struct NativeObjectClient {
     chunk_bytes: u64,
     origin: std::sync::Arc<()>,
     admitted_write_route: Option<AdmittedWriteRoute>,
+    sealed_write_connections: Option<SealedWriteConnections>,
 }
 
 struct AdmittedWriteRoute {
@@ -129,6 +130,11 @@ struct AdmittedWriteRoute {
     group: String,
     endpoints: [ReconnectEndpoint; 3],
     clients: [RemoteReplicaClient; 3],
+}
+
+struct SealedWriteConnections {
+    allocation_id: u64,
+    clients: [Option<RemoteReplicaClient>; 3],
 }
 
 enum ReconnectEndpoint {
@@ -165,6 +171,7 @@ impl NativeObjectClient {
             chunk_bytes: 64 * 1024 * 1024,
             origin: std::sync::Arc::new(()),
             admitted_write_route: None,
+            sealed_write_connections: None,
         }
     }
     pub fn with_chunk_bytes(mut self, bytes: u64) -> Result<Self, ObjectError> {
@@ -836,6 +843,10 @@ impl NativeObjectClient {
                 extent.length, Some((super::log_op::FLAG_CREATE_SEALED, crate::log_chunk::crc32c(data))), None,
                 #[cfg(test)] replica_acks.zip(creating),
             )?;
+            self.sealed_write_connections = Some(SealedWriteConnections {
+                allocation_id: owned.allocation_id,
+                clients,
+            });
             #[cfg(test)]
             if let Some(timings) = timings.take() {
                 let [started, probing, creating] = [started, create_probe, creating].map(Option::unwrap);
@@ -1040,7 +1051,12 @@ impl NativeObjectClient {
         };
         #[cfg(test)]
         let verifying = routing.map(|_| Instant::now());
-        let connect_member = |i: usize, endpoint: Cow<'_, str>| -> Result<_, NativeObjectError> {
+        // Confirm the current route and each durable member even when using a
+        // socket left over from this allocation's sealed write.
+        let mut previous = self.sealed_write_connections.take()
+            .filter(|connections| connections.allocation_id == owned.allocation_id)
+            .map_or_else(|| std::array::from_fn(|_| None), |connections| connections.clients);
+        let mut connect_member = |i: usize, endpoint: Cow<'_, str>| -> Result<_, NativeObjectError> {
             let root = binding.replicas[i]
                 .storage_incarnation
                 .as_slice()
@@ -1051,9 +1067,11 @@ impl NativeObjectClient {
                 .as_slice()
                 .try_into()
                 .unwrap();
-            let client = RemoteReplicaClient::connect_for_native_control(
-                endpoint, &self.replica,
-            )?;
+            let client = match previous[i].take() {
+                Some(client) if client.endpoint() == endpoint.as_ref()
+                    && client.reusable_standalone_socket() => client,
+                _ => RemoteReplicaClient::connect_for_native_control(endpoint, &self.replica)?,
+            };
             Ok((client, root, init, None))
         };
         let [first, second, third] = endpoints;
