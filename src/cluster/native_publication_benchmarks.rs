@@ -69,6 +69,8 @@ fn measure_native_publication_during_repair() {
 
     let trace_checkpoints = std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_CHECKPOINTS").is_some();
     let trace_writes = std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_REPAIR_WRITE").is_some();
+    let trace_durability = std::env::var_os("MATRIXOBJECT_TEST_TRACE_REPLICA_DURABILITY").is_some();
+    assert!(!trace_durability || trace_writes, "durability correlation requires client write tracing");
     let clock = crate::cluster::consensus_checkpoint::checkpoint_clock_ns;
     let extended = std::env::var_os("MATRIXOBJECT_NATIVE_EXTENDED_REPAIR_CATALOG").is_some();
     let (large_corpus, pairs, pages_per_repair) = if extended {
@@ -114,10 +116,16 @@ fn measure_native_publication_during_repair() {
         assert_eq!(published.manifest.length, PAYLOAD.len() as u64);
         let [route, initialize, probe, send_wait] = write;
         let [ack0, ack1, ack2] = replica_acks;
-        [
+        let mut phases = [
             begun - started, allocated - begun, written - allocated, committed - written,
-            route, initialize, probe, send_wait, ack0, ack1, ack2,
-        ].map(|phase| phase.as_nanos())
+            route, initialize, probe, send_wait, ack0, ack1, ack2, Duration::ZERO, Duration::ZERO,
+        ].map(|phase| phase.as_nanos());
+        if trace_durability && trace_write {
+            let extent = owned.extent.as_ref().unwrap();
+            phases[11] = u128::from(extent.volume_id);
+            phases[12] = u128::from(extent.chunk_id);
+        }
+        phases
     };
     let options = ReplicaClientOptions {
         max_payload_bytes: 64 * 1024,
@@ -186,7 +194,7 @@ fn measure_native_publication_during_repair() {
     };
     for pair in 0..pairs {
         let order = [pair % 2, 1 - pair % 2];
-        let mut reports = [[(0, 0, 0, 0, [0; 11], [0; 2]); 3]; 2];
+        let mut reports = [[(0, 0, 0, 0, [0; 13], [0; 2]); 3]; 2];
         let mut overlaps = true;
         for cohort in order {
             let corpus = sizes[cohort];
@@ -274,6 +282,7 @@ fn measure_native_publication_during_repair() {
                 repair_only_elapsed[index].as_nanos(), rate.map_or(0, |rate| rate.get()),
             );
         }
+        let mut durability_tails = std::collections::BTreeSet::new();
         for (index, condition) in ["idle", "repair", "paced_repair"].into_iter().take(conditions).enumerate() {
             let samples = &mut latency[index];
             samples.sort_unstable();
@@ -286,7 +295,7 @@ fn measure_native_publication_during_repair() {
                 count * PAYLOAD.len(),
             );
             let p99_tail_count = count - (count * 99).div_ceil(100) + 1;
-            for &(total, pair, [begin, allocate, write, commit, route, initialize, probe, send_wait, ack0, ack1, ack2], _) in samples.iter().rev().take(p99_tail_count.max(5)) {
+            for &(total, pair, [begin, allocate, write, commit, route, initialize, probe, send_wait, ack0, ack1, ack2, volume, chunk], _) in samples.iter().rev().take(p99_tail_count.max(5)) {
                 eprintln!(
                     "NATIVE_PUBLICATION_REPAIR_TAIL corpus={corpus} condition={condition} pair={pair} total_ns={total} begin_ns={begin} allocate_ns={allocate} write_ns={write} commit_ns={commit}",
                 );
@@ -294,6 +303,10 @@ fn measure_native_publication_during_repair() {
                     eprintln!(
                         "NATIVE_PUBLICATION_REPAIR_WRITE_TAIL corpus={corpus} condition={condition} pair={pair} route_ns={route} initialize_ns={initialize} probe_ns={probe} send_wait_ns={send_wait} ack0_ns={ack0} ack1_ns={ack1} ack2_ns={ack2}",
                     );
+                }
+                if trace_durability {
+                    durability_tails.insert((volume, chunk));
+                    eprintln!("NATIVE_PUBLICATION_REPLICA_KEY corpus={corpus} condition={condition} pair={pair} volume={volume} chunk={chunk}");
                 }
             }
             if trace_checkpoints {
@@ -306,6 +319,9 @@ fn measure_native_publication_during_repair() {
         }
         if trace_checkpoints {
             cluster.report_metadata_worker_trace(&format!("repair_corpus={corpus}"));
+        }
+        if trace_durability {
+            cluster.report_replica_durability_trace(corpus, &durability_tails);
         }
     }
 }

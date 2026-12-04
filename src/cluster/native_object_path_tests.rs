@@ -440,6 +440,28 @@ impl Cluster {
     }
 
     #[cfg(target_os = "linux")]
+    pub(super) fn report_replica_durability_trace(
+        &self,
+        corpus: usize,
+        tails: &std::collections::BTreeSet<(u128, u128)>,
+    ) {
+        for node in &self.data {
+            let log = std::fs::read_to_string(node.root.join("process.stderr")).unwrap();
+            for line in log.lines() {
+                let Some(event) = line.strip_prefix("NATIVE_REPLICA_DURABILITY ") else {
+                    continue;
+                };
+                let mut fields = event.split_whitespace();
+                let volume = fields.next().unwrap().strip_prefix("volume=").unwrap().parse().unwrap();
+                let chunk = fields.next().unwrap().strip_prefix("chunk=").unwrap().parse().unwrap();
+                if tails.contains(&(volume, chunk)) {
+                    eprintln!("NATIVE_REPLICA_DURABILITY_TAIL corpus={corpus} node={} {event}", node.id);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     pub(super) fn ownership_groups(&self) -> std::collections::BTreeMap<usize, usize> {
         let mut groups = std::collections::BTreeMap::new();
         for node in &self.data {
