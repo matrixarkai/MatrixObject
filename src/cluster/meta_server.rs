@@ -784,9 +784,11 @@ fn accept_loop(
     responders: usize,
 ) {
     let handlers = (0..responders).map(|_| {
-        |code, payload: &[u8]| frame_response(code, payload, &meta, &counters, &options)
+        |code, payload: &[u8], peer_fingerprint| {
+            frame_response(code, payload, peer_fingerprint, &meta, &counters, &options)
+        }
     }).collect();
-    super::connections::accept_loop_with_responders(
+    super::connections::accept_loop_with_authenticated_responders(
         listener,
         &counters.requests,
         &counters.failures,
@@ -806,6 +808,7 @@ fn accept_loop(
 fn frame_response(
     code: u8,
     payload: &[u8],
+    peer_fingerprint: Option<[u8; 32]>,
     meta: &Arc<Mutex<NodeMeta>>,
     counters: &Arc<MetaCounters>,
     options: &MetaNodeOptions,
@@ -836,7 +839,7 @@ fn frame_response(
             Ok(request) => {
                 #[cfg(all(test, feature = "metadata-consensus"))]
                 let read_received = received.filter(|_| is_native_metadata_position(&request));
-                if options.tls.is_none()
+                if peer_fingerprint.is_none()
                     && matches!(&request, MetaRequest::NativeObject(command)
                         if command.read.as_ref().is_some_and(|read| read.kind == 6))
                 {
