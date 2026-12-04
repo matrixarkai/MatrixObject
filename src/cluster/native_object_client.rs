@@ -127,9 +127,36 @@ struct AdmittedWriteRoute {
     stage_id: u64,
     allocation_id: u64,
     group: String,
-    endpoints: [String; 3],
+    endpoints: [ReconnectEndpoint; 3],
     clients: [RemoteReplicaClient; 3],
 }
+
+enum ReconnectEndpoint {
+    Inline { bytes: [u8; 64], len: usize },
+    Owned(String),
+}
+
+impl ReconnectEndpoint {
+    fn capture(endpoint: &str) -> Self {
+        let mut bytes = [0; 64];
+        let len = endpoint.len();
+        if len > bytes.len() {
+            return Self::Owned(endpoint.to_owned());
+        }
+        bytes[..len].copy_from_slice(endpoint.as_bytes());
+        Self::Inline { bytes, len }
+    }
+}
+
+impl AsRef<str> for ReconnectEndpoint {
+    fn as_ref(&self) -> &str {
+        match self {
+            Self::Inline { bytes, len } => std::str::from_utf8(&bytes[..*len]).unwrap(),
+            Self::Owned(endpoint) => endpoint,
+        }
+    }
+}
+
 impl NativeObjectClient {
     pub fn new(meta: RemoteMetaClient, replica: ReplicaClientOptions) -> Self {
         Self {
@@ -546,9 +573,8 @@ impl NativeObjectClient {
             collect_member_replies(&mut pending, &mut replies, #[cfg(test)] None);
         }
         let mut replicas = Vec::with_capacity(3);
-        let mut endpoints = std::array::from_fn(|_| String::new());
-        for (index, ((client, result), member_id)) in
-            clients.iter().zip(replies).zip(group.member_ids).enumerate()
+        for ((client, result), member_id) in
+            clients.iter().zip(replies).zip(group.member_ids)
         {
             let probe = member_log_reply(result.unwrap(), client)?;
             let root = probe
@@ -562,7 +588,6 @@ impl NativeObjectClient {
                 storage_incarnation: root.to_vec(),
                 ..Default::default()
             });
-            endpoints[index] = client.endpoint().to_owned();
         }
         let offset = stage
             .chunks
@@ -614,7 +639,7 @@ impl NativeObjectClient {
             stage_id: stage.start.stage_id,
             allocation_id: owned.allocation_id,
             group: group.placement_id,
-            endpoints,
+            endpoints: clients.each_ref().map(|client| ReconnectEndpoint::capture(client.endpoint())),
             clients,
         });
         Ok(owned)
@@ -697,10 +722,10 @@ impl NativeObjectClient {
                     route.endpoints,
                     route.clients.map(|client| client.reusable_standalone_socket().then_some(client)),
                 ),
-            _ => (
-                self.group(&extent.group)?.api_endpoints.try_into().unwrap(),
-                std::array::from_fn(|_| None),
-            ),
+            _ => {
+                let endpoints: [String; 3] = self.group(&extent.group)?.api_endpoints.try_into().unwrap();
+                (endpoints.map(ReconnectEndpoint::Owned), std::array::from_fn(|_| None))
+            }
         };
         let mut requests: [Option<LogOpRequest>; 3] = std::array::from_fn(|_| None);
         let mut identities = [([0; 16], [0; 16]); 3];
@@ -720,7 +745,7 @@ impl NativeObjectClient {
                 .try_into()
                 .map_err(|_| invalid("invalid storage initialization"))?;
             if clients[i].is_none() {
-                clients[i] = Some(RemoteReplicaClient::connect_for_native_control(endpoint, &self.replica)?);
+                clients[i] = Some(RemoteReplicaClient::connect_for_native_control(endpoint.as_ref(), &self.replica)?);
             }
             identities[i] = (root, init);
             requests[i] = Some(
@@ -780,7 +805,7 @@ impl NativeObjectClient {
         }
         for (slot, endpoint) in clients.iter_mut().zip(&endpoints) {
             if slot.is_none() {
-                *slot = Some(RemoteReplicaClient::connect_for_native_control(endpoint, &self.replica)?);
+                *slot = Some(RemoteReplicaClient::connect_for_native_control(endpoint.as_ref(), &self.replica)?);
             }
         }
         let mut initializations = std::array::from_fn(|_| None);
@@ -1833,7 +1858,7 @@ impl From<&PhysicalMemberBinding> for AppendTarget {
 // same payload and owns only its member-specific metadata.
 fn append_to_members(
     binding: &AppendTarget,
-    endpoints: &[String],
+    endpoints: &[impl AsRef<str>],
     options: &ReplicaClientOptions,
     clients: &mut [Option<RemoteReplicaClient>],
     data: &[u8],
@@ -1847,7 +1872,7 @@ fn append_to_members(
     let mut errors: [Option<NativeObjectError>; 3] = std::array::from_fn(|_| None);
     for (member, client) in clients.iter_mut().enumerate() {
         if client.is_none() {
-            match RemoteReplicaClient::connect(&endpoints[member], options) {
+            match RemoteReplicaClient::connect(endpoints[member].as_ref(), options) {
                 Ok(connected) => *client = Some(connected),
                 Err(error) => errors[member] = Some(NativeObjectError::Unknown(error)),
             }
