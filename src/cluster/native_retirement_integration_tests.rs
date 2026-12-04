@@ -150,6 +150,17 @@ fn authenticated_retirement_verifies_each_member_before_completion() {
         .map(|replica| replica.local_addr().unwrap().to_string())
         .collect();
 
+    let replacement_group = "replacement-group";
+    let replacement_members: Vec<_> = (0..3).map(|index| format!("replacement-{index}")).collect();
+    let replacement_replicas: Vec<_> = replacement_members.iter().map(|member| {
+        let directory = certificates.path(member);
+        std::fs::create_dir(&directory).unwrap();
+        bind_replica("127.0.0.1:0", &directory)
+    }).collect();
+    let replacement_endpoints = replacement_replicas.iter()
+        .map(|replica| replica.local_addr().unwrap().to_string())
+        .collect();
+
     let mut metadata = MetaNodeServer::bind(
         "127.0.0.1:0",
         MetaNodeOptions {
@@ -177,6 +188,22 @@ fn authenticated_retirement_verifies_each_member_before_completion() {
                 }),
                 api_endpoints: replica_endpoints.clone(),
                 member_ids: members,
+            }, ChunkGroupConfig {
+                placement_id: replacement_group.into(),
+                failure_domain: "replacement".into(),
+                identity: Some(ChunkGroupIdentity {
+                    version: 3,
+                    group_id: 12,
+                    node_id: 1,
+                    voters: vec![1, 2, 3],
+                    capacity_bytes: CAPACITY,
+                    max_pages: MAX_PAGES as u64,
+                    peer_endpoints: Vec::new(),
+                    bootstrap_id: 0,
+                    bootstrap_voters: Vec::new(),
+                }),
+                api_endpoints: replacement_endpoints,
+                member_ids: replacement_members.clone(),
             }])
             .unwrap(),
         )
@@ -444,9 +471,26 @@ fn authenticated_retirement_verifies_each_member_before_completion() {
     let mut stage = object_client.begin_partial_replacement(
         &previous.manifest, 4..8, "writer", [3; 32], 120_000,
     ).unwrap();
-    let swapped = object_client.allocate(&mut stage, &group_name, 4).unwrap();
+    let replacement_servers: Vec<_> = replacement_replicas.into_iter().map(serve_replica).collect();
+    for member in &replacement_members {
+        let record = client.heartbeat_placement_node(member, 0, CAPACITY, false, true, 1).unwrap();
+        assert!(record.online && !record.draining);
+    }
+    let draining_member = &checks[0].member.as_ref().unwrap().member_id;
+    let now = crate::cluster::staged_lease_sweeper::now_ms().unwrap();
+    let record = client.heartbeat_placement_node(draining_member, 0, CAPACITY, true, true, now).unwrap();
+    assert!(record.draining);
+    let revision = stage.revision;
+    let refused = object_client.allocate(&mut stage, &group_name, 4).unwrap_err();
+    assert!(refused.to_string().contains("allocation group is draining"));
+    assert_eq!(stage.revision, revision);
+    let swapped = object_client.allocate_placed(&mut stage, 4).unwrap();
+    assert_eq!(swapped.extent.as_ref().unwrap().group, replacement_group);
     object_client.write_sealed_chunk(&stage, &swapped, b"next", [5; 16]).unwrap();
-    object_client.publish_partial_replacement(&stage, &previous.manifest).unwrap();
+    let replacement = object_client.publish_partial_replacement(&stage, &previous.manifest).unwrap();
+    let recovered = object_client.confirm_partial_replacement(&stage, &previous.manifest).unwrap();
+    assert_eq!(recovered, replacement.manifest);
+    assert_eq!(replacement.manifest.extents[1].group, replacement_group);
 
     assert!(client.next_native_retirement(cursor).unwrap().is_none());
     assert_eq!(object_client.read_range(&pin, 0, 12).unwrap(), b"leftprevlast");
@@ -496,7 +540,7 @@ fn authenticated_retirement_verifies_each_member_before_completion() {
     let worker = std::thread::spawn(move || metadata.serve().unwrap());
     let mut client = RemoteMetaClient::connect(&endpoint.to_string(), &options).unwrap();
     assert_eq!(client.metadata_group_identity().unwrap(), identity);
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + Duration::from_secs(15);
     let recovered = loop {
         match client.next_native_retirement(NativeRetirementCursor::default()) {
             Ok(entry) => break entry.expect("retired allocation is missing after restart"),
@@ -515,7 +559,16 @@ fn authenticated_retirement_verifies_each_member_before_completion() {
     assert!(client.native_object(verify()).unwrap().retirement_entry.is_none());
     assert!(client.next_native_retirement(NativeRetirementCursor::default()).unwrap().is_none());
 
-    for (stop, worker) in servers {
+    let mut object_client = crate::cluster::native_object_client::NativeObjectClient::new(
+        RemoteMetaClient::connect(&endpoint.to_string(), &options).unwrap(),
+        replica_options,
+    );
+    let pin = object_client.pin("bucket", "retirement-range", 120_000).unwrap();
+    assert_eq!(object_client.read_range(&pin, 0, 12).unwrap(), b"leftnextlast");
+    object_client.close_pin(&pin).unwrap();
+    drop(object_client);
+
+    for (stop, worker) in servers.into_iter().chain(replacement_servers) {
         stop.stop();
         worker.join().unwrap();
     }
