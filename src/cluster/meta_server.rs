@@ -668,7 +668,7 @@ impl MetaNodeServer {
         let responders = if node.consensus.is_some() {
             // Waiting on one quorum round should not block every connection on the I/O loop.
             // Preserve the connection and frame-memory budgets while bounding extra responders.
-            (8 / worker_threads).clamp(1, 4)
+            (8 / worker_threads).clamp(1, 2)
         } else {
             1
         };
