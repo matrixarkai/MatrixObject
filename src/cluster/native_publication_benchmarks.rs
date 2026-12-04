@@ -230,7 +230,8 @@ fn measure_native_publication_during_repair() {
                 allocation_calls[index], storage_writes[index], metadata_writes[index],
                 count * PAYLOAD.len(),
             );
-            for &(total, pair, [begin, allocate, write, commit, route, initialize, probe, send_wait], _) in samples.iter().rev().take(5) {
+            let p99_tail_count = count - (count * 99).div_ceil(100) + 1;
+            for &(total, pair, [begin, allocate, write, commit, route, initialize, probe, send_wait], _) in samples.iter().rev().take(p99_tail_count.max(5)) {
                 eprintln!(
                     "NATIVE_PUBLICATION_REPAIR_TAIL corpus={corpus} condition={condition} pair={pair} total_ns={total} begin_ns={begin} allocate_ns={allocate} write_ns={write} commit_ns={commit}",
                 );
