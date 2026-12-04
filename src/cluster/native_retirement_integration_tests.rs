@@ -268,6 +268,90 @@ fn authenticated_retirement_verifies_each_member_before_completion() {
         tls: Some(tls.clone()),
         ..Default::default()
     };
+    if let Some(binary) = std::env::var_os("MATRIXOBJECT_TEST_RETIREMENT_DAEMON") {
+        use crate::cluster::native_object_client::NativeObjectClient;
+        use prost::Message;
+        use std::process::{Child, Command};
+
+        struct Daemon(Child);
+        impl Drop for Daemon {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        const BACKLOG: u8 = 16;
+        let mut foreground = NativeObjectClient::new(
+            RemoteMetaClient::connect(&endpoint.to_string(), &options).unwrap(),
+            replica_options.clone(),
+        );
+        for index in 0..BACKLOG {
+            let key = format!("retirement-backlog-{index}");
+            let mut stage = foreground.begin("bucket", &key, "writer", [index + 16; 32], 4, None, 5_000).unwrap();
+            let owned = foreground.allocate(&mut stage, &group_name, 4).unwrap();
+            foreground.write_sealed_chunk(&stage, &owned, b"data", [index + 16; 16]).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let mut cursor = NativeRetirementCursor::default();
+            let mut ready = 0;
+            while let Some(entry) = client.next_native_retirement(cursor).unwrap() {
+                cursor = entry.cursor.unwrap();
+                ready += 1;
+            }
+            if ready == usize::from(BACKLOG) + 1 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "only {ready} retirements became ready");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        let identity_path = certificates.path("retirement-identity.pb");
+        std::fs::write(&identity_path, identity.encode_to_vec()).unwrap();
+        let started = Instant::now();
+        let mut daemon = Daemon(Command::new(binary)
+            .env("MATRIXOBJECT_REPAIR_METADATA_ENDPOINTS", endpoint.to_string())
+            .env("MATRIXOBJECT_REPAIR_ALL_GROUPS", "1")
+            .env_remove("MATRIXOBJECT_REPAIR_GROUP")
+            .env("MATRIXOBJECT_REPAIR_INTERVAL_MS", "500")
+            .env("MATRIXOBJECT_REPAIR_RETIREMENT_IDENTITY_FILE", identity_path)
+            .env("MATRIXOBJECT_CLIENT_TLS_CA_CERT", certificates.path("ca.pem"))
+            .env("MATRIXOBJECT_CLIENT_TLS_CERT", certificates.path("peer.pem"))
+            .env("MATRIXOBJECT_CLIENT_TLS_KEY", certificates.path("peer.key"))
+            .spawn().unwrap());
+        let mut latency = Vec::new();
+        while client.next_native_retirement(NativeRetirementCursor::default()).unwrap().is_some() {
+            assert!(started.elapsed() < Duration::from_secs(60), "retirement backlog did not drain");
+            assert!(daemon.0.try_wait().unwrap().is_none(), "retirement daemon exited early");
+            let key = format!("retirement-foreground-{}", latency.len());
+            let mut nonce = [0; 32];
+            nonce[..8].copy_from_slice(&(latency.len() as u64).to_le_bytes());
+            nonce[8] = 1;
+            let start = Instant::now();
+            let mut stage = foreground.begin("bucket", &key, "writer", nonce, 4, None, 120_000).unwrap();
+            let owned = foreground.allocate(&mut stage, &group_name, 4).unwrap();
+            foreground.write_sealed_chunk(&stage, &owned, b"data", nonce[..16].try_into().unwrap()).unwrap();
+            assert_eq!(foreground.publish(&stage, false).unwrap().manifest.length, 4);
+            latency.push(start.elapsed().as_nanos());
+        }
+        assert!(!latency.is_empty());
+        latency.sort_unstable();
+        eprintln!(
+            "NATIVE_RETIREMENT_DAEMON retired={} elapsed_ns={} foreground_samples={} foreground_p95_ns={}",
+            usize::from(BACKLOG) + 1, started.elapsed().as_nanos(), latency.len(),
+            latency[(latency.len() * 95).div_ceil(100) - 1],
+        );
+        drop(daemon);
+        assert!(paths.iter().all(|path| !path.exists()));
+        for (stop, thread) in servers {
+            stop.stop();
+            thread.join().unwrap();
+        }
+        stop.stop();
+        worker.join().unwrap();
+        return;
+    }
     let verify = || NativeObjectRequest::mutation(
         Operation::VerifyStageRetirement(NativeEmptyStageRetirement {
             stage_id: 2,
