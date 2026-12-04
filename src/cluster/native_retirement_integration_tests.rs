@@ -316,23 +316,62 @@ fn authenticated_retirement_verifies_each_member_before_completion() {
             std::thread::sleep(Duration::from_millis(50));
         }
 
+        let obstructed_path = &paths[2];
+        let saved_path = obstructed_path.with_extension("saved-chunk");
+        let obstruct_first_stage = std::env::var_os("MATRIXOBJECT_TEST_RETIREMENT_BLOCKED_STAGE").is_some();
+        if obstruct_first_stage {
+            let first = client.next_native_retirement(NativeRetirementCursor::default()).unwrap().unwrap();
+            assert_eq!(first.cursor.unwrap().stage_id, 2);
+            std::fs::rename(obstructed_path, &saved_path).unwrap();
+            std::fs::create_dir(obstructed_path).unwrap();
+        }
+
         let identity_path = certificates.path("retirement-identity.pb");
         std::fs::write(&identity_path, identity.encode_to_vec()).unwrap();
+        let start_daemon = || {
+            Daemon(Command::new(&binary)
+                .env("MATRIXOBJECT_REPAIR_METADATA_ENDPOINTS", endpoint.to_string())
+                .env("MATRIXOBJECT_REPAIR_ALL_GROUPS", "1")
+                .env_remove("MATRIXOBJECT_REPAIR_GROUP")
+                .env("MATRIXOBJECT_REPAIR_INTERVAL_MS", "500")
+                .env("MATRIXOBJECT_REPAIR_RETIREMENT_IDENTITY_FILE", &identity_path)
+                .env("MATRIXOBJECT_CLIENT_TLS_CA_CERT", certificates.path("ca.pem"))
+                .env("MATRIXOBJECT_CLIENT_TLS_CERT", certificates.path("peer.pem"))
+                .env("MATRIXOBJECT_CLIENT_TLS_KEY", certificates.path("peer.key"))
+                .spawn().unwrap())
+        };
+        if obstruct_first_stage {
+            let mut daemon = start_daemon();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let after_blocked = NativeRetirementCursor { stage_id: 2, allocation_id: u64::MAX };
+            while client.next_native_retirement(after_blocked).unwrap().is_some() {
+                assert!(Instant::now() < deadline, "independent retirement backlog did not drain");
+                assert!(daemon.0.try_wait().unwrap().is_none(), "retirement daemon exited early");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(backlog_paths.iter().all(|path| !path.exists()));
+            let first = client.next_native_retirement(NativeRetirementCursor::default()).unwrap().unwrap();
+            assert_eq!(first.cursor.unwrap().stage_id, 2);
+            assert!(obstructed_path.is_dir());
+            drop(daemon);
+            std::fs::remove_dir(obstructed_path).unwrap();
+            std::fs::rename(saved_path, obstructed_path).unwrap();
+            eprintln!("NATIVE_RETIREMENT_INDEPENDENT_BACKLOG retired={BACKLOG} blocked_stage=2");
+        }
         let started = Instant::now();
-        let mut daemon = Daemon(Command::new(binary)
-            .env("MATRIXOBJECT_REPAIR_METADATA_ENDPOINTS", endpoint.to_string())
-            .env("MATRIXOBJECT_REPAIR_ALL_GROUPS", "1")
-            .env_remove("MATRIXOBJECT_REPAIR_GROUP")
-            .env("MATRIXOBJECT_REPAIR_INTERVAL_MS", "500")
-            .env("MATRIXOBJECT_REPAIR_RETIREMENT_IDENTITY_FILE", identity_path)
-            .env("MATRIXOBJECT_CLIENT_TLS_CA_CERT", certificates.path("ca.pem"))
-            .env("MATRIXOBJECT_CLIENT_TLS_CERT", certificates.path("peer.pem"))
-            .env("MATRIXOBJECT_CLIENT_TLS_KEY", certificates.path("peer.key"))
-            .spawn().unwrap());
+        let mut daemon = start_daemon();
+        const FOREGROUND_WINDOW: Duration = Duration::from_secs(30);
+        let mut drained_at = None;
         let mut latency = Vec::new();
-        while client.next_native_retirement(NativeRetirementCursor::default()).unwrap().is_some() {
-            assert!(started.elapsed() < Duration::from_secs(60), "retirement backlog did not drain");
+        while started.elapsed() < FOREGROUND_WINDOW {
             assert!(daemon.0.try_wait().unwrap().is_none(), "retirement daemon exited early");
+            let pending = client.next_native_retirement(NativeRetirementCursor::default()).unwrap();
+            if drained_at.is_none() && pending.is_none() {
+                drained_at = Some(started.elapsed());
+            }
+            if started.elapsed() >= FOREGROUND_WINDOW {
+                break;
+            }
             let key = format!("retirement-foreground-{}", latency.len());
             let mut nonce = [0; 32];
             nonce[..8].copy_from_slice(&(latency.len() as u64).to_le_bytes());
@@ -344,14 +383,17 @@ fn authenticated_retirement_verifies_each_member_before_completion() {
             assert_eq!(foreground.publish(&stage, false).unwrap().manifest.length, 4);
             latency.push(start.elapsed().as_nanos());
         }
+        let drained_at = drained_at.expect("retirement backlog did not drain within the foreground window");
         assert!(!latency.is_empty());
         assert!(backlog_paths.iter().all(|path| !path.exists()));
         assert!(paths.iter().all(|path| !path.exists()));
         latency.sort_unstable();
         eprintln!(
-            "NATIVE_RETIREMENT_DAEMON retired={} elapsed_ns={} foreground_samples={} foreground_p95_ns={}",
-            usize::from(BACKLOG) + 1, started.elapsed().as_nanos(), latency.len(),
+            "NATIVE_RETIREMENT_DAEMON retired={} elapsed_ns={} foreground_samples={} foreground_p95_ns={} foreground_window_ns={}",
+            if obstruct_first_stage { 1 } else { usize::from(BACKLOG) + 1 },
+            drained_at.as_nanos(), latency.len(),
             latency[(latency.len() * 95).div_ceil(100) - 1],
+            FOREGROUND_WINDOW.as_nanos(),
         );
         drop(daemon);
         for (stop, thread) in servers {
