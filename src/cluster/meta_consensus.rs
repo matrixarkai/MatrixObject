@@ -672,9 +672,7 @@ fn run(
                     let catalog = groups.capture_checkpoint().map_err(storage)?;
                     Ok(move || {
                         let catalog = catalog.encode().map_err(storage)?;
-                        let mut snapshot = capture.into_snapshot();
-                        snapshot.checksum = snapshot.checksum_material_hash();
-                        super::meta_checkpoint::capture(snapshot, catalog, id).map(|stream| {
+                        super::meta_checkpoint::capture_local(capture.into_snapshot(), catalog, id).map(|stream| {
                             stream.map(|s| {
                                 let length = s.length;
                                 (s, length)

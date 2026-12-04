@@ -2,6 +2,27 @@
 // Copyright 2026 MatrixArkAI
 impl MetaSnapshot {
     pub fn validate(&self) -> Result<(), ObjectError> {
+        self.validate_with_checksum(|snapshot| {
+            if snapshot.checksum != snapshot.checksum_material_hash() {
+                return Err(ObjectError::Corruption(
+                    "metadata snapshot checksum mismatch".to_string(),
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    #[cfg(feature = "metadata-consensus")]
+    pub(crate) fn seal_for_checkpoint(mut self) -> Result<Self, ObjectError> {
+        self.validate_with_checksum(|_| Ok(()))?;
+        self.checksum = self.checksum_material_hash();
+        Ok(self)
+    }
+
+    fn validate_with_checksum(
+        &self,
+        validate_checksum: impl FnOnce(&Self) -> Result<(), ObjectError>,
+    ) -> Result<(), ObjectError> {
         self.cluster_features.validate()?;
         self.writer_leases.validate()?;
         let native = self.cluster_features.has(crate::cluster_features::FEATURE_NATIVE_OBJECT_STATE);
@@ -70,11 +91,7 @@ impl MetaSnapshot {
             self.placement_commit_index,
             Some(&self.object_manifests),
         )?;
-        if self.checksum != self.checksum_material_hash() {
-            return Err(ObjectError::Corruption(
-                "metadata snapshot checksum mismatch".to_string(),
-            ));
-        }
+        validate_checksum(self)?;
         for (key, record) in &self.records {
             validate_meta_key(key)?;
             if record.key != *key || record.version() == 0 {
