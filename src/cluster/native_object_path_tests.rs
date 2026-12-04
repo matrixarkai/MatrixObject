@@ -451,6 +451,11 @@ impl Cluster {
     }
 
     #[cfg(target_os = "linux")]
+    pub(super) fn sample_block_writes(&self) -> Option<crate::cluster::benchmark_block_io::BlockWriteSample> {
+        crate::cluster::benchmark_block_io::BlockWriteSample::start(&self.root)
+    }
+
+    #[cfg(target_os = "linux")]
     pub(super) fn data_endpoints(&self) -> Vec<String> {
         self.data.iter().map(|node| node.address.clone()).collect()
     }

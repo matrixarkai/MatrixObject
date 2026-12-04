@@ -525,6 +525,7 @@ fn measure_concurrent_native_publication() {
         }
         let start_gate = std::sync::Barrier::new(width + usize::from(measure_control));
         let writers_left = std::sync::atomic::AtomicUsize::new(width);
+        let block_sample = cluster.sample_block_writes();
         let before = cluster_write_bytes(&cluster);
         let started = Instant::now();
         let concurrent_start = trace_control.then(clock);
@@ -582,6 +583,15 @@ fn measure_concurrent_native_publication() {
         });
         let elapsed = started.elapsed();
         let after = cluster_write_bytes(&cluster);
+        if let Some(sample) = block_sample {
+            let sectors = sample.written_sectors();
+            let written = sectors.checked_mul(512).expect("block device write count overflow");
+            let batching = std::env::var_os("MATRIXOBJECT_TEST_DISABLE_OWNERSHIP_BATCHING").is_none();
+            eprintln!(
+                "NATIVE_CONCURRENT_BLOCK clients={width} ownership_batching={batching} objects={} sectors_written={sectors} device_write_bytes={written} logical_bytes={}",
+                samples.len(), samples.len() * PAYLOAD.len(),
+            );
+        }
         if let Some(start) = concurrent_start {
             eprintln!(
                 "NATIVE_METADATA_WINDOW clients={width} mode=concurrent start_ns={start} end_ns={}",
