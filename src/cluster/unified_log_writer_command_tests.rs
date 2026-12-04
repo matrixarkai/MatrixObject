@@ -359,9 +359,8 @@ mod unified_log_writer_command_tests {
             .map(|command| {
                 let (reply, _receiver) = std::sync::mpsc::sync_channel(1);
                 Request {
-                    _admission: None,
                     request: MetaRequest::LogChunk(command),
-                    reply,
+                    reply: RequestReply { sender: reply, admission: None },
                     progress: RequestProgress::new(false),
                     deadline: Instant::now() + Duration::from_secs(60),
                 }

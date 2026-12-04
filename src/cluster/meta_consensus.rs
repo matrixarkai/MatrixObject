@@ -95,10 +95,22 @@ struct Entry {
 }
 struct Request {
     request: MetaRequest,
-    _admission: Option<super::metadata_tenant_admission::Permit>,
-    reply: SyncSender<Result<MetaReply, ObjectError>>,
+    reply: RequestReply,
     deadline: Instant,
     progress: RequestProgress,
+}
+
+struct RequestReply {
+    sender: SyncSender<Result<MetaReply, ObjectError>>,
+    admission: Option<super::metadata_tenant_admission::Permit>,
+}
+
+impl RequestReply {
+    fn finish(self, result: Result<MetaReply, ObjectError>) {
+        // A caller can submit its next operation as soon as it sees this reply.
+        drop(self.admission);
+        let _ = self.sender.try_send(result);
+    }
 }
 struct Pending {
     id: LogId,
@@ -431,8 +443,7 @@ impl MetaConsensus {
         self.requests
             .try_send(Request {
                 request,
-                _admission: admission,
-                reply,
+                reply: RequestReply { sender: reply, admission },
                 deadline,
                 progress: progress.clone(),
             })
@@ -563,7 +574,7 @@ fn run(
                 {
                     // A removed local leader cannot obtain a new read confirmation.
                     // Its reply still reports the locally committed removal.
-                    let _ = request.reply.try_send(Ok(MetaReply::Membership(
+                    request.reply.finish(Ok(MetaReply::Membership(
                         super::MembershipStatus::from_peer(peer),
                     )));
                 } else {
@@ -576,15 +587,15 @@ fn run(
                             admitted = true;
                         }
                         Err(error) => {
-                            let _ = request
+                            request
                                 .reply
-                                .try_send(confirmation_failure(&request.request, &error));
+                                .finish(confirmation_failure(&request.request, &error));
                         }
                     }
                 }
             } else if !peer.is_leader() || peer.term() != id.term {
                 let (_, request) = pending_membership.take().unwrap();
-                let _ = request.reply.try_send(Err(refused(
+                request.reply.finish(Err(refused(
                     "metadata leadership changed; membership outcome may be committed",
                 )));
             }
@@ -600,7 +611,7 @@ fn run(
             .is_some_and(|p| !peer.is_leader() || p.id.term != peer.term())
         {
             for p in pending.drain(..) {
-                let _ = p.request.reply.try_send(Err(refused(format!(
+                p.request.reply.finish(Err(refused(format!(
                     "metadata leadership changed; write outcome may be committed{}",
                     progress.describe()
                 ))));
@@ -631,13 +642,13 @@ fn run(
                                         &request.request,
                                     ) =>
                                 {
-                                    let _ = request
+                                    request
                                         .reply
-                                        .try_send(Ok(MetaReply::Expired { offline_count: 0 }));
+                                        .finish(Ok(MetaReply::Expired { offline_count: 0 }));
                                 }
                                 Ok(true) => queued.push_front(request),
                                 Err(error) => {
-                                    let _ = request.reply.try_send(read_failure(error));
+                                    request.reply.finish(read_failure(error));
                                 }
                                 Ok(false) => unreachable!(),
                             }
@@ -653,7 +664,7 @@ fn run(
                             Err(error) => confirmation_failure(&request.request, error),
                             Ok(false) => unreachable!(),
                         };
-                        let _ = request.reply.try_send(reply);
+                        request.reply.finish(reply);
                     }
                 }
             }
@@ -720,8 +731,7 @@ fn run(
                 let (reply, _) = mpsc::sync_channel(1);
                 queued.push_back(Request {
                     request: command,
-                    _admission: None,
-                    reply,
+                    reply: RequestReply { sender: reply, admission: None },
                     deadline: Instant::now() + Duration::from_secs(30),
                     progress: RequestProgress::new(false),
                 });
@@ -729,13 +739,13 @@ fn run(
             admitted = !queued.is_empty();
             if !peer.is_leader() || applied_term.get() != peer.term() {
                 for request in queued.drain(..) {
-                    let _ = request.reply.try_send(Ok(MetaReply::NotLeader));
+                    request.reply.finish(Ok(MetaReply::NotLeader));
                 }
             } else {
                 if queued.front().is_some_and(|r| matches!(&r.request, MetaRequest::Membership(command) if !command.is_read())) {
                     let request = queued.pop_front().unwrap();
                     if request.deadline <= Instant::now() {
-                        let _ = request.reply.try_send(Err(refused("membership request expired before proposal")));
+                        request.reply.finish(Err(refused("membership request expired before proposal")));
                     } else {
                         let MetaRequest::Membership(command) = &request.request else { unreachable!() };
                         request.progress.mark(RequestPhase::ProposalCompletion);
@@ -743,7 +753,7 @@ fn run(
                             .and_then(|_| command.change())
                             .and_then(|change| peer.propose_membership(change).map_err(refused)) {
                             Ok(id) => pending_membership = Some((id, request)),
-                            Err(error) => { let _ = request.reply.try_send(Err(error)); }
+                            Err(error) => { request.reply.finish(Err(error)); }
                         }
                     }
                 } else if queued.front().is_some_and(|r| matches!(r.request, MetaRequest::ChunkCatalog(_))) {
@@ -755,7 +765,7 @@ fn run(
                     // quorum without appending an empty application entry.
                     let request = queued.pop_front().unwrap();
                     if request.deadline <= Instant::now() {
-                        let _ = request.reply.try_send(Err(refused(
+                        request.reply.finish(Err(refused(
                             "metadata expiry request expired before read confirmation",
                         )));
                     } else {
@@ -763,7 +773,7 @@ fn run(
                         match peer.begin_read() {
                             Ok(token) => pending_read = Some((token, vec![request])),
                             Err(error) => {
-                                let _ = request.reply.try_send(read_failure(&error));
+                                request.reply.finish(read_failure(&error));
                             }
                         }
                     }
@@ -772,7 +782,7 @@ fn run(
                     while queued.front().is_some_and(|r| read_only(&r.request)) {
                         let request = queued.pop_front().unwrap();
                         if request.deadline <= Instant::now() {
-                            let _ = request.reply.try_send(Err(refused(
+                            request.reply.finish(Err(refused(
                                 "metadata request expired before read confirmation",
                             )));
                         } else {
@@ -787,7 +797,7 @@ fn run(
                             Ok(token) => pending_read = Some((token, reads)),
                             Err(error) => {
                                 for request in reads {
-                                    let _ = request.reply.try_send(read_failure(&error));
+                                    request.reply.finish(read_failure(&error));
                                 }
                             }
                         }
@@ -950,7 +960,7 @@ fn apply_committed(
             Some(reply) => reply,
             None => apply_with_groups(service, p.request.request, limit, groups),
         };
-        let _ = p.request.reply.try_send(reply);
+        p.request.reply.finish(reply);
     }
     Ok(())
 }
@@ -1006,9 +1016,9 @@ fn propose_catalog_batch(
         }
         let request = queued.pop_front().unwrap();
         if request.deadline <= Instant::now() {
-            let _ = request
+            request
                 .reply
-                .try_send(Err(refused("catalog request expired before proposal")));
+                .finish(Err(refused("catalog request expired before proposal")));
             continue;
         }
         request.progress.mark(RequestPhase::Preparing);
@@ -1036,15 +1046,15 @@ fn propose_catalog_batch(
             break;
         }
         if payload.len() > PACKET_LIMIT / 2 {
-            let _ = request
+            request
                 .reply
-                .try_send(Err(refused("catalog proposal exceeds byte limit")));
+                .finish(Err(refused("catalog proposal exceeds byte limit")));
             continue;
         }
         if request.deadline <= Instant::now() {
-            let _ = request
+            request
                 .reply
-                .try_send(Err(refused("catalog request expired during preparation")));
+                .finish(Err(refused("catalog request expired during preparation")));
             continue;
         }
         if let Some(outcome) = outcome {
@@ -1069,7 +1079,7 @@ fn propose_catalog_batch(
             }
             Err(error) => {
                 for (request, _) in prepared {
-                    let _ = request.reply.try_send(Err(refused(&error)));
+                    request.reply.finish(Err(refused(&error)));
                 }
             }
         }
@@ -1109,9 +1119,9 @@ fn propose_chunk_manifest_batch(
         }
         let request = queued.pop_front().unwrap();
         if request.deadline <= Instant::now() {
-            let _ = request
+            request
                 .reply
-                .try_send(Err(refused("chunk manifest request expired before proposal")));
+                .finish(Err(refused("chunk manifest request expired before proposal")));
             continue;
         }
         request.progress.mark(RequestPhase::Preparing);
@@ -1144,9 +1154,9 @@ fn propose_chunk_manifest_batch(
             break;
         }
         if payload.len() > PACKET_LIMIT / 2 {
-            let _ = request
+            request
                 .reply
-                .try_send(Err(refused("chunk manifest proposal exceeds byte limit")));
+                .finish(Err(refused("chunk manifest proposal exceeds byte limit")));
             continue;
         }
         if let Some(outcome) = outcome {
@@ -1163,7 +1173,7 @@ fn propose_chunk_manifest_batch(
                 // The same rule as for the placement outcomes: this request alone is refused, with
                 // an error that says nothing was published, and nothing more is prepared against
                 // the draft.
-                let _ = request.reply.try_send(Err(ObjectError::PreconditionFailed(format!(
+                request.reply.finish(Err(ObjectError::PreconditionFailed(format!(
                     "the chunk manifest outcome could not be applied after preparation; nothing was published: {error}"
                 ))));
                 break;
@@ -1184,7 +1194,7 @@ fn propose_chunk_manifest_batch(
             }
             Err(error) => {
                 for (request, _) in prepared {
-                    let _ = request.reply.try_send(Err(refused(&error)));
+                    request.reply.finish(Err(refused(&error)));
                 }
             }
         }
@@ -1357,7 +1367,7 @@ fn drop_unchanged_reports_live(
             live_active,
         ) {
             Some(reply) => {
-                let _ = request.reply.try_send(Ok(reply));
+                request.reply.finish(Ok(reply));
             }
             None => kept.push_back(request),
         }
@@ -1461,7 +1471,7 @@ fn propose_batch_with(
             }
             Err(error) => {
                 for (request, _) in prepared {
-                    let _ = request.reply.try_send(Err(refused(&error)));
+                    request.reply.finish(Err(refused(&error)));
                 }
             }
         }
@@ -1685,9 +1695,9 @@ fn prepare_batch(
             break;
         };
         if request.deadline <= Instant::now() {
-            let _ = request
+            request
                 .reply
-                .try_send(Err(refused("metadata request expired before proposal")));
+                .finish(Err(refused("metadata request expired before proposal")));
             continue;
         }
         let admission = if let MetaRequest::Features(command) = &request.request {
@@ -1713,9 +1723,9 @@ fn prepare_batch(
             break;
         }
         if length > PACKET_LIMIT / 2 {
-            let _ = request
+            request
                 .reply
-                .try_send(Err(refused("metadata proposal exceeds batch byte limit")));
+                .finish(Err(refused("metadata proposal exceeds batch byte limit")));
             break;
         }
         request.progress.mark(RequestPhase::ProposalCompletion);
@@ -1730,7 +1740,7 @@ fn prepare_batch(
                 // service exactly as it was before the batch, the outcomes already prepared are proposed, and
                 // the requests still queued are prepared against the clean state in the next round. Before this
                 // the error aborted the whole worker, and with it every request queued behind this one.
-                let _ = request.reply.try_send(Err(ObjectError::PreconditionFailed(format!(
+                request.reply.finish(Err(ObjectError::PreconditionFailed(format!(
                     "the metadata outcome could not be applied after preparation; nothing was published: {error}"
                 ))));
                 break;
@@ -2206,7 +2216,8 @@ mod tests {
         let mutation = MetaRequest::NativeObject(super::super::native_object_commands::tests::begin_request("admission"));
         assert!(consensus.request(mutation, Some(permit)).is_err());
         assert!(tenant.reserve(Some([1; 32])).is_err());
-        drop(receiver.try_recv().unwrap());
+        let queued = receiver.try_recv().unwrap();
+        queued.reply.finish(Err(refused("test completion after timeout")));
         assert!(tenant.reserve(Some([1; 32])).is_ok());
         assert!(matches!(
             consensus.request(MetaRequest::GroupIdentity, None),
@@ -3111,11 +3122,10 @@ mod tests {
         let (reply, rx) = mpsc::sync_channel(1);
         (
             Request {
-                _admission: None,
                 progress: RequestProgress::new(read_only(&request)),
                 request,
                 deadline,
-                reply,
+                reply: RequestReply { sender: reply, admission: None },
             },
             rx,
         )
@@ -4491,7 +4501,7 @@ mod native_object_batch_tests {
     #[test]
     fn native_stage_batches_restore_every_live_table_before_committed_replay() {
         let mut leader=crate::native_object_outcome_tests::service();let before=leader.export_snapshot().to_bytes().unwrap();let mut followers=[leader.clone(),leader.clone(),leader.clone()];
-        let mut queued:VecDeque<_>=["a","b"].into_iter().map(|key|{let (reply,_receiver)=mpsc::sync_channel(1);Request{_admission:None,request:MetaRequest::NativeObject(super::super::native_object_commands::tests::begin_request(key)),reply,deadline:Instant::now()+Duration::from_secs(30),progress:RequestProgress::new(false)}}).collect();
+        let mut queued:VecDeque<_>=["a","b"].into_iter().map(|key|{let (reply,_receiver)=mpsc::sync_channel(1);Request{request:MetaRequest::NativeObject(super::super::native_object_commands::tests::begin_request(key)),reply:RequestReply{sender:reply,admission:None},deadline:Instant::now()+Duration::from_secs(30),progress:RequestProgress::new(false)}}).collect();
         let membership=matrixraft::peer_runtime::MembershipState{voters:vec![1],outgoing_voters:vec![],learners:vec![],next_learners:vec![],auto_leave:false,automatic_learners:vec![],witnesses:vec![],witness_voting:false,nonvoting_witnesses:vec![]};let (payloads,prepared)=prepare_batch(&mut leader,&super::super::ChunkGroupCatalog::default(),1<<20,&mut queued,None,&membership).unwrap();assert_eq!(payloads.len(),2);assert!(prepared.iter().all(|(_,reply)|matches!(reply,Some(Ok(MetaReply::NativeObject(_))))));assert_eq!(leader.export_snapshot().to_bytes().unwrap(),before);
         for follower in &mut followers {for payload in &payloads {let entry=Entry::decode(payload.as_slice()).unwrap();PlacementOutcome::from_payload(&entry.outcome).unwrap().apply(follower).unwrap();}assert_eq!(follower.native_objects.stage_count(),2);assert_eq!(follower.placement_commit_index,3);}
         assert_eq!(followers[0].export_snapshot().to_bytes().unwrap(),followers[1].export_snapshot().to_bytes().unwrap());assert_eq!(followers[1].export_snapshot().to_bytes().unwrap(),followers[2].export_snapshot().to_bytes().unwrap());
