@@ -543,7 +543,7 @@ impl NativeObjectClient {
                     Err(error) => replies[i] = Some(Err(error)),
                 }
             }
-            collect_member_replies(&mut pending, &mut replies);
+            collect_member_replies(&mut pending, &mut replies, #[cfg(test)] None);
         }
         let mut replicas = Vec::with_capacity(3);
         let mut endpoints = std::array::from_fn(|_| String::new());
@@ -626,7 +626,7 @@ impl NativeObjectClient {
         data: &[u8],
         attempt: [u8; 16],
     ) -> Result<(), NativeObjectError> {
-        self.write_chunk_inner(stage, owned, data, attempt, false, #[cfg(test)] None)
+        self.write_chunk_inner(stage, owned, data, attempt, false, #[cfg(test)] None, #[cfg(test)] None)
     }
 
     /// Write a staged chunk that will be published sealed, including a stage's final chunk.
@@ -637,7 +637,7 @@ impl NativeObjectClient {
         data: &[u8],
         attempt: [u8; 16],
     ) -> Result<(), NativeObjectError> {
-        self.write_chunk_inner(stage, owned, data, attempt, true, #[cfg(test)] None)
+        self.write_chunk_inner(stage, owned, data, attempt, true, #[cfg(test)] None, #[cfg(test)] None)
     }
 
     #[cfg(all(test, feature = "metadata-consensus"))]
@@ -648,9 +648,10 @@ impl NativeObjectClient {
         data: &[u8],
         attempt: [u8; 16],
         one_flush: bool,
+        replica_acks: Option<&mut [Duration; 3]>,
     ) -> Result<[Duration; 4], NativeObjectError> {
         let mut timings = [Duration::ZERO; 4];
-        self.write_chunk_inner(stage, owned, data, attempt, one_flush, Some(&mut timings))?;
+        self.write_chunk_inner(stage, owned, data, attempt, one_flush, Some(&mut timings), replica_acks)?;
         Ok(timings)
     }
 
@@ -662,6 +663,7 @@ impl NativeObjectClient {
         attempt: [u8; 16],
         seal: bool,
         #[cfg(test)] mut timings: Option<&mut [Duration; 4]>,
+        #[cfg(test)] replica_acks: Option<&mut [Duration; 3]>,
     ) -> Result<(), NativeObjectError> {
         #[cfg(test)]
         let started = timings.as_ref().map(|_| Instant::now());
@@ -766,7 +768,9 @@ impl NativeObjectClient {
             let tag = identity.record_tag(extent.volume_id, extent.chunk_id, binding.chunk_generation,
                 0, extent.object_offset, data.len() as u32)?;
             append_to_members(&append_target, &endpoints, &self.replica, &mut clients, data, 0, tag,
-                extent.length, Some((super::log_op::FLAG_CREATE_SEALED, crate::log_chunk::crc32c(data))), None)?;
+                extent.length, Some((super::log_op::FLAG_CREATE_SEALED, crate::log_chunk::crc32c(data))), None,
+                #[cfg(test)] replica_acks.zip(creating),
+            )?;
             #[cfg(test)]
             if let Some(timings) = timings.take() {
                 let [started, probing, creating] = [started, create_probe, creating].map(Option::unwrap);
@@ -790,7 +794,7 @@ impl NativeObjectClient {
                     Err(error) => initializations[i] = Some(Err(error)),
                 }
             }
-            collect_member_replies(&mut pending, &mut initializations);
+            collect_member_replies(&mut pending, &mut initializations, #[cfg(test)] None);
         }
         for (i, result) in initializations.into_iter().enumerate() {
             let (root, init) = identities[i];
@@ -846,6 +850,7 @@ impl NativeObjectClient {
                     end,
                     (combined && end == extent.length).then(|| (super::log_op::FLAG_APPEND_SEAL, crate::log_chunk::crc32c(data))),
                     None,
+                    #[cfg(test)] None,
                 )?;
                 continue;
             }
@@ -1007,7 +1012,7 @@ impl NativeObjectClient {
                     Err(error) => probes[index] = Some(Err(error)),
                 }
             }
-            collect_member_replies(&mut pending, &mut probes);
+            collect_member_replies(&mut pending, &mut probes, #[cfg(test)] None);
         }
         for ((client, root, init, slot), result) in members.iter_mut().zip(probes) {
             let probe = member_log_reply(result.unwrap(), client)?;
@@ -1037,7 +1042,7 @@ impl NativeObjectClient {
                     Err(error) => seals[index] = Some(Err(error)),
                 }
             }
-            collect_member_replies(&mut pending, &mut seals);
+            collect_member_replies(&mut pending, &mut seals, #[cfg(test)] None);
         }
         let mut footer = None;
         for (index, (client, root, init, probe)) in members.into_iter().enumerate() {
@@ -1783,6 +1788,7 @@ impl NativeTailWriter {
                 published,
                 None,
                 Some(self.deadline),
+                #[cfg(test)] None,
             ) {
                 pending.fragment.get_or_insert_with(|| bytes.to_vec());
                 return Err(error);
@@ -1836,6 +1842,7 @@ fn append_to_members(
     published: u64,
     seal: Option<(u32, u32)>,
     deadline: Option<Instant>,
+    #[cfg(test)] replica_acks: Option<(&mut [Duration; 3], Instant)>,
 ) -> Result<(), NativeObjectError> {
     let mut errors: [Option<NativeObjectError>; 3] = std::array::from_fn(|_| None);
     for (member, client) in clients.iter_mut().enumerate() {
@@ -1886,7 +1893,7 @@ fn append_to_members(
                 Err(error) => results[member] = Some(Err(error)),
             }
         }
-        collect_member_replies(&mut pending, &mut results);
+        collect_member_replies(&mut pending, &mut results, #[cfg(test)] replica_acks);
     }
     let mut first = None;
     for member in 0..3 {
@@ -1955,7 +1962,7 @@ fn supports_combined_seal(
                 Err(error) => results[i] = Some(Err(error)),
             }
         }
-        collect_member_replies(&mut pending, &mut results);
+        collect_member_replies(&mut pending, &mut results, #[cfg(test)] None);
     }
     let mut supported = true;
     for (i, (client, result)) in clients.iter_mut().zip(results).enumerate() {
@@ -1985,6 +1992,7 @@ fn member_log_reply(
 fn collect_member_replies(
     pending: &mut [Option<super::client::PendingReplicaReply<'_>>; 3],
     results: &mut [Option<Result<super::message::ReplicaReply, ObjectError>>; 3],
+    #[cfg(test)] mut replica_acks: Option<(&mut [Duration; 3], Instant)>,
 ) {
     while pending.iter().any(Option::is_some) {
         let mut progress = false;
@@ -1996,6 +2004,10 @@ fn collect_member_replies(
                 result
             });
             if let Some(result) = result {
+                #[cfg(test)]
+                if let Some((elapsed, start)) = replica_acks.as_mut() {
+                    elapsed[member] = start.elapsed();
+                }
                 results[member] = Some(result);
                 *slot = None;
             }
@@ -2253,7 +2265,7 @@ mod shared_write_tests {
                 for samples in [&mut append_samples, &mut retry_samples] {
                     let start = Instant::now();
                     append_to_members(&AppendTarget::from(&binding), &group.api_endpoints, &options, &mut clients, &data,
-                        offset, tag, offset + BYTES as u64, None, None).unwrap();
+                        offset, tag, offset + BYTES as u64, None, None, None).unwrap();
                     samples.push(start.elapsed().as_nanos());
                 }
             }
@@ -2286,7 +2298,7 @@ mod shared_write_tests {
                 let tag = (SAMPLES as u128 + index as u128 + 1).to_le_bytes();
                 let start = Instant::now();
                 append_to_members(&AppendTarget::from(&binding), &group.api_endpoints, &options, &mut clients, &large_data,
-                    offset, tag, offset + LARGE_BYTES as u64, None, None).unwrap();
+                    offset, tag, offset + LARGE_BYTES as u64, None, None, None).unwrap();
                 large_samples.push(start.elapsed().as_nanos());
             }
             #[cfg(target_os = "linux")]

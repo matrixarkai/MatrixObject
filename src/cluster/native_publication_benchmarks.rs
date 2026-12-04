@@ -48,8 +48,9 @@ fn measure_native_publication_during_repair() {
         let begun = Instant::now();
         let owned = client.allocate(&mut stage, "native-group", PAYLOAD.len() as u64).unwrap();
         let allocated = Instant::now();
+        let mut replica_acks = [Duration::ZERO; 3];
         let write = if trace_write {
-            client.measure_sealed_chunk_write(&stage, &owned, &PAYLOAD, attempt, true).unwrap()
+            client.measure_sealed_chunk_write(&stage, &owned, &PAYLOAD, attempt, true, Some(&mut replica_acks)).unwrap()
         } else {
             client.write_sealed_chunk(&stage, &owned, &PAYLOAD, attempt).unwrap();
             [Duration::ZERO; 4]
@@ -59,9 +60,10 @@ fn measure_native_publication_during_repair() {
         let committed = Instant::now();
         assert_eq!(published.manifest.length, PAYLOAD.len() as u64);
         let [route, initialize, probe, send_wait] = write;
+        let [ack0, ack1, ack2] = replica_acks;
         [
             begun - started, allocated - begun, written - allocated, committed - written,
-            route, initialize, probe, send_wait,
+            route, initialize, probe, send_wait, ack0, ack1, ack2,
         ].map(|phase| phase.as_nanos())
     };
     let options = ReplicaClientOptions {
@@ -131,7 +133,7 @@ fn measure_native_publication_during_repair() {
     };
     for pair in 0..pairs {
         let order = [pair % 2, 1 - pair % 2];
-        let mut reports = [[(0, 0, 0, 0, [0; 8], [0; 2]); 3]; 2];
+        let mut reports = [[(0, 0, 0, 0, [0; 11], [0; 2]); 3]; 2];
         let mut overlaps = true;
         for cohort in order {
             let corpus = sizes[cohort];
@@ -231,13 +233,13 @@ fn measure_native_publication_during_repair() {
                 count * PAYLOAD.len(),
             );
             let p99_tail_count = count - (count * 99).div_ceil(100) + 1;
-            for &(total, pair, [begin, allocate, write, commit, route, initialize, probe, send_wait], _) in samples.iter().rev().take(p99_tail_count.max(5)) {
+            for &(total, pair, [begin, allocate, write, commit, route, initialize, probe, send_wait, ack0, ack1, ack2], _) in samples.iter().rev().take(p99_tail_count.max(5)) {
                 eprintln!(
                     "NATIVE_PUBLICATION_REPAIR_TAIL corpus={corpus} condition={condition} pair={pair} total_ns={total} begin_ns={begin} allocate_ns={allocate} write_ns={write} commit_ns={commit}",
                 );
                 if trace_writes {
                     eprintln!(
-                        "NATIVE_PUBLICATION_REPAIR_WRITE_TAIL corpus={corpus} condition={condition} pair={pair} route_ns={route} initialize_ns={initialize} probe_ns={probe} send_wait_ns={send_wait}",
+                        "NATIVE_PUBLICATION_REPAIR_WRITE_TAIL corpus={corpus} condition={condition} pair={pair} route_ns={route} initialize_ns={initialize} probe_ns={probe} send_wait_ns={send_wait} ack0_ns={ack0} ack1_ns={ack1} ack2_ns={ack2}",
                     );
                 }
             }
