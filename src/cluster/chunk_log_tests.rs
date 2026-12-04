@@ -677,6 +677,7 @@ impl FaultProxy {
         Self::with_frame_hook(target, operation, drop_reply, probe_gate, gate_operation, None)
     }
 
+    #[cfg(all(target_os = "linux", feature = "metadata-consensus"))]
     pub(super) fn with_state_install_hook(
         target: String,
         hook: impl Fn() -> std::io::Result<()> + Send + Sync + 'static,
