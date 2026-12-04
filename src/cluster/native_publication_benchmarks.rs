@@ -15,6 +15,7 @@ fn measure_native_publication_during_repair() {
     use std::time::Duration;
 
     let trace_checkpoints = std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_CHECKPOINTS").is_some();
+    let trace_writes = std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_REPAIR_WRITE").is_some();
     let clock = crate::cluster::consensus_checkpoint::checkpoint_clock_ns;
     let extended = std::env::var_os("MATRIXOBJECT_NATIVE_EXTENDED_REPAIR_CATALOG").is_some();
     let (large_corpus, pairs, pages_per_repair) = if extended {
@@ -37,7 +38,7 @@ fn measure_native_publication_during_repair() {
     let seed_writes = if interleave || extended { 8 } else { 1 };
     let minimum_pairs = if extended { pairs * 25 / 32 } else { 1 };
     eprintln!("NATIVE_REPAIR_CONFIGURATION planned_pairs={pairs} minimum_pairs={minimum_pairs}");
-    let publish = |client: &mut crate::cluster::native_object_client::NativeObjectClient, index: usize| {
+    let publish = |client: &mut crate::cluster::native_object_client::NativeObjectClient, index: usize, trace_write: bool| {
         let key = format!("repair-publish-{index:08}");
         let attempt = (index as u128 + 1).to_le_bytes();
         let mut nonce = [0; 32];
@@ -47,13 +48,21 @@ fn measure_native_publication_during_repair() {
         let begun = Instant::now();
         let owned = client.allocate(&mut stage, "native-group", PAYLOAD.len() as u64).unwrap();
         let allocated = Instant::now();
-        client.write_sealed_chunk(&stage, &owned, &PAYLOAD, attempt).unwrap();
+        let write = if trace_write {
+            client.measure_sealed_chunk_write(&stage, &owned, &PAYLOAD, attempt, true).unwrap()
+        } else {
+            client.write_sealed_chunk(&stage, &owned, &PAYLOAD, attempt).unwrap();
+            [Duration::ZERO; 4]
+        };
         let written = Instant::now();
         let published = client.publish(&stage, false).unwrap();
         let committed = Instant::now();
         assert_eq!(published.manifest.length, PAYLOAD.len() as u64);
-        [begun - started, allocated - begun, written - allocated, committed - written]
-            .map(|phase| phase.as_nanos())
+        let [route, initialize, probe, send_wait] = write;
+        [
+            begun - started, allocated - begun, written - allocated, committed - written,
+            route, initialize, probe, send_wait,
+        ].map(|phase| phase.as_nanos())
     };
     let options = ReplicaClientOptions {
         max_payload_bytes: 64 * 1024,
@@ -72,7 +81,7 @@ fn measure_native_publication_during_repair() {
         let cluster = &clusters[cohort];
         let mut client = cluster.client();
         for index in 0..corpus {
-            publish(&mut client, index);
+            publish(&mut client, index, false);
             if extended && (index + 1) % 1024 == 0 {
                 eprintln!("NATIVE_REPAIR_PREFILL corpus={corpus} objects={}", index + 1);
             }
@@ -122,7 +131,7 @@ fn measure_native_publication_during_repair() {
     };
     for pair in 0..pairs {
         let order = [pair % 2, 1 - pair % 2];
-        let mut reports = [[(0, 0, 0, 0, [0; 4], [0; 2]); 3]; 2];
+        let mut reports = [[(0, 0, 0, 0, [0; 8], [0; 2]); 3]; 2];
         let mut overlaps = true;
         for cohort in order {
             let corpus = sizes[cohort];
@@ -136,7 +145,7 @@ fn measure_native_publication_during_repair() {
                     let wall_start = if trace_checkpoints { clock() } else { 0 };
                     allocation_measurement::start();
                     let start = Instant::now();
-                    let phases = publish(client, index);
+                    let phases = publish(client, index, trace_writes);
                     let end = Instant::now();
                     let calls = allocation_measurement::finish().0;
                     let wall_end = if trace_checkpoints { clock() } else { 0 };
@@ -221,13 +230,18 @@ fn measure_native_publication_during_repair() {
                 allocation_calls[index], storage_writes[index], metadata_writes[index],
                 count * PAYLOAD.len(),
             );
-            for &(total, pair, [begin, allocate, write, commit], _) in samples.iter().rev().take(5) {
+            for &(total, pair, [begin, allocate, write, commit, route, initialize, probe, send_wait], _) in samples.iter().rev().take(5) {
                 eprintln!(
                     "NATIVE_PUBLICATION_REPAIR_TAIL corpus={corpus} condition={condition} pair={pair} total_ns={total} begin_ns={begin} allocate_ns={allocate} write_ns={write} commit_ns={commit}",
                 );
+                if trace_writes {
+                    eprintln!(
+                        "NATIVE_PUBLICATION_REPAIR_WRITE_TAIL corpus={corpus} condition={condition} pair={pair} route_ns={route} initialize_ns={initialize} probe_ns={probe} send_wait_ns={send_wait}",
+                    );
+                }
             }
             if trace_checkpoints {
-                for &(total, pair, [begin, allocate, write, commit], [start, end]) in samples.iter() {
+                for &(total, pair, [begin, allocate, write, commit, ..], [start, end]) in samples.iter() {
                     eprintln!(
                         "NATIVE_PUBLICATION_REPAIR_SAMPLE corpus={corpus} condition={condition} pair={pair} total_ns={total} begin_ns={begin} allocate_ns={allocate} write_ns={write} commit_ns={commit} start_ns={start} end_ns={end}",
                     );
