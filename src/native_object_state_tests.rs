@@ -853,8 +853,33 @@ fn sealed_partial_replacement_preserves_prefix_suffix_and_pinned_view() {
     assert!(state.next_published_retirement(12, false, &catalog).is_none());
     assert!(state.complete_published_retirement(12, 17, &catalog, 20).is_err());
     state.complete_published_retirement(12, 18, &catalog, 20).unwrap();
-    let restored = NativeObjectState::from_bytes(&state.to_bytes().unwrap()).unwrap();
+    let mut restored = NativeObjectState::from_bytes(&state.to_bytes().unwrap()).unwrap();
     assert!(restored.next_published_retirement(0, false, &catalog).is_none());
+    let mut current = next;
+    for index in 0..32 {
+        let id = 21 + 3 * index;
+        let mut replacement = start(id, Some(&current), current.length);
+        replacement.kind = STAGE_REPLACE_RANGE;
+        replacement.replace_end = 4;
+        replacement.header.as_mut().unwrap().initialized_log.as_mut().unwrap().object_incarnation =
+            current.initialized_log.as_ref().unwrap().object_incarnation.clone();
+        let allocation = chunk(&replacement, id + 1, 0, 4, 0);
+        restored.begin(replacement, &catalog, 1000).unwrap();
+        restored.extend(id, id, "writer", 1001, allocation.clone()).unwrap();
+        current.generation += 1;
+        current.extents[0] = allocation.extent.unwrap();
+        current.extents[0].flags = CHUNK_FLAG_SEALED;
+        current.initialized_log.as_mut().unwrap().chunks[0] = allocation.initialization.unwrap();
+        let publication = restored.prepare_publish(id, id + 1, "writer", 1002, id + 2,
+            current.clone(), &catalog, None, false, true).unwrap().unwrap();
+        catalog.install_publication(publication);
+        assert_eq!(restored.partial_publication_receipt(15, 17, &stage.request_nonce),
+            (index < 31).then_some((current.generation - index - 1, 18)));
+    }
+    let restored = NativeObjectState::from_bytes(&restored.to_bytes().unwrap()).unwrap();
+    assert_eq!(restored.partial_publication_receipt(15, 17, &stage.request_nonce), None);
+    assert_eq!(restored.partial_publication_receipt(114, 115, &stage.request_nonce),
+        Some((current.generation, 116)));
 }
 
 #[test]
