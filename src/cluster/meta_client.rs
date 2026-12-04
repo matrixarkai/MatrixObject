@@ -339,6 +339,19 @@ impl RemoteMetaClient {
             other => Err(unexpected_reply("a cluster feature set", &other)),
         }
     }
+    #[cfg(feature = "replica-server")]
+    pub(super) fn native_manifest_digest(
+        &mut self,
+        manifest: &crate::chunk_manifest::ChunkManifest,
+    ) -> Result<[u8; 32], ObjectError> {
+        if manifest.encoded_len() > MAX_RETAINED_NATIVE_REQUEST_PAYLOAD - 12 {
+            return Ok(crate::chunk_integrity::sha256(&manifest.to_bytes()?));
+        }
+        // A native exchange always rewrites this buffer before sending it.
+        manifest.encode_framed(&mut self.native_request_frame)?;
+        Ok(crate::chunk_integrity::sha256(&self.native_request_frame))
+    }
+
     /// One recoverable stage or read-pin operation. Mutations are never replayed after
     /// an uncertain exchange; query the original stage or pinned view to resolve it.
     pub fn native_object(&mut self, request: super::native_object_commands::NativeObjectRequest) -> Result<super::native_object_commands::NativeObjectReply, ObjectError> {

@@ -213,10 +213,7 @@ impl NativeObjectClient {
             target_length: length,
             expected_generation: generation - 1,
             expected_manifest_digest: expected
-                .map(|m| {
-                    m.to_bytes()
-                        .map(|b| crate::chunk_integrity::sha256(&b).to_vec())
-                })
+                .map(|m| self.meta.native_manifest_digest(m).map(|digest| digest.to_vec()))
                 .transpose()?
                 .unwrap_or_default(),
             ..Default::default()
@@ -247,7 +244,7 @@ impl NativeObjectClient {
             ..Default::default()
         };
         crate::chunk_manifest::ChunkAttributes::of(base).put_on(&mut header);
-        let manifest_digest = crate::chunk_integrity::sha256(&base.to_bytes()?).to_vec();
+        let manifest_digest = self.meta.native_manifest_digest(base)?.to_vec();
         header.initialized_log.as_mut().unwrap().object_incarnation =
             base.initialized_log.as_ref().unwrap().object_incarnation.clone();
         let start = NativeStageStart {
@@ -1125,7 +1122,7 @@ impl NativeObjectClient {
             (STAGE_REPLACE_RANGE, Some(base)) if !open_tail => {
                 if base.generation != stage.start.expected_generation
                     || base.bucket != manifest.bucket || base.key != manifest.key
-                    || crate::chunk_integrity::sha256(&base.to_bytes()?).as_slice()
+                    || self.meta.native_manifest_digest(base)?.as_slice()
                         != stage.start.expected_manifest_digest
                 {
                     return Err(invalid("native partial publication base changed").into());
