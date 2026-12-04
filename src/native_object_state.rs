@@ -736,11 +736,90 @@ struct PartialPublicationReceipt {
     request_nonce: Vec<u8>,
 }
 
+type TenantStageCount = ([u8; 32], usize);
+
+// Keep the common small index inline. Both representations remain ordered by tenant.
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TenantStageCounts {
+    Inline([Option<TenantStageCount>; 2]),
+    Indexed(OrdMap<[u8; 32], usize>),
+}
+
+impl Default for TenantStageCounts {
+    fn default() -> Self {
+        Self::Inline([None; 2])
+    }
+}
+
+impl TenantStageCounts {
+    fn get(&self, tenant: &[u8; 32]) -> usize {
+        match self {
+            Self::Inline(entries) => entries
+                .iter()
+                .flatten()
+                .find_map(|(owner, count)| (owner == tenant).then_some(*count))
+                .unwrap_or_default(),
+            Self::Indexed(entries) => entries.get(tenant).copied().unwrap_or_default(),
+        }
+    }
+
+    fn increment(&mut self, tenant: [u8; 32]) {
+        match self {
+            Self::Inline(entries) => {
+                if let Some((_, count)) = entries.iter_mut().flatten().find(|(owner, _)| *owner == tenant) {
+                    *count += 1;
+                } else if let Some(slot) = entries.iter_mut().find(|entry| entry.is_none()) {
+                    *slot = Some((tenant, 1));
+                    entries.sort_unstable();
+                } else {
+                    let mut indexed: OrdMap<[u8; 32], usize> = entries.iter().flatten().copied().collect();
+                    indexed.insert(tenant, 1);
+                    *self = Self::Indexed(indexed);
+                }
+            }
+            Self::Indexed(entries) => *entries.entry(tenant).or_default() += 1,
+        }
+    }
+
+    fn decrement(&mut self, tenant: &[u8; 32]) {
+        match self {
+            Self::Inline(entries) => {
+                let slot = entries
+                    .iter_mut()
+                    .find(|entry| entry.as_ref().is_some_and(|(owner, _)| owner == tenant))
+                    .expect("stage tenant is indexed");
+                let (_, count) = slot.as_mut().unwrap();
+                *count -= 1;
+                if *count == 0 {
+                    *slot = None;
+                    entries.sort_unstable();
+                }
+            }
+            Self::Indexed(entries) => {
+                let count = entries.get(tenant).copied().expect("stage tenant is indexed");
+                if count > 1 {
+                    *entries.get_mut(tenant).unwrap() -= 1;
+                } else {
+                    entries.remove(tenant);
+                    if entries.len() == 2 {
+                        let mut inline = [None; 2];
+                        for (slot, (&owner, &count)) in inline.iter_mut().zip(entries.iter()) {
+                            *slot = Some((owner, count));
+                        }
+                        *self = Self::Inline(inline);
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NativeObjectState {
     stages: OrdMap<u64, Arc<Stage>>,
     retired_stages: OrdMap<u64, RetiredStage>,
-    tenant_stage_counts: OrdMap<[u8; 32], usize>,
+    tenant_stage_counts: TenantStageCounts,
     published_retirements: OrdMap<u64, Arc<NativePublishedRetirement>>,
     ready_published_retirements: OrdSet<u64>,
     partial_publication_receipts: OrdMap<u64, PartialPublicationReceipt>,
@@ -1300,7 +1379,7 @@ impl NativeObjectState {
             None
         };
         if let (Some(tenant), Some(quota)) = (tenant, quota) {
-            if self.tenant_stage_counts.get(&tenant).copied().unwrap_or_default() >= quota.max_stages as usize {
+            if self.tenant_stage_counts.get(&tenant) >= quota.max_stages as usize {
                 return Err(refused("native tenant durable staging limit reached"));
             }
         }
@@ -1320,17 +1399,13 @@ impl NativeObjectState {
     // Counts both live and retired stages. Moving a stage to retirement preserves its count.
     fn add_tenant_stage(&mut self, tenant: Option<[u8; 32]>) {
         if let Some(tenant) = tenant {
-            *self.tenant_stage_counts.entry(tenant).or_default() += 1;
+            self.tenant_stage_counts.increment(tenant);
         }
     }
 
     fn remove_tenant_stage(&mut self, tenant: Option<[u8; 32]>) {
         if let Some(tenant) = tenant {
-            let count = self.tenant_stage_counts.get_mut(&tenant).expect("stage tenant is indexed");
-            *count -= 1;
-            if *count == 0 {
-                self.tenant_stage_counts.remove(&tenant);
-            }
+            self.tenant_stage_counts.decrement(&tenant);
         }
     }
     fn live_stage(
