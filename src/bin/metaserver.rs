@@ -21,6 +21,7 @@
 //! | variable | default | meaning |
 //! |---|---|---|
 //! | `MATRIXOBJECT_METASERVER_RAFT_CHECKPOINT_BYTES` | `67108864` | WAL checkpoint interval; 1024..134217728 bytes; any other value, `0` included, is refused. A WAL without checkpoints is never truncated and a voter refuses appends at 512 MiB |
+//! | `MATRIXOBJECT_NATIVE_TRACE_CHECKPOINTS` | unset | when set, emit checkpoint capture, preparation, and installation intervals to stderr for latency diagnosis |
 //! | `MATRIXOBJECT_METASERVER_MAX_OBJECTS` | `100000` | most objects the catalog may name before creating another is refused with `catalog full` (HTTP 507 at the gateway); 1..=100000, the ceiling the format allows. A tombstone counts: deleting an object keeps its slot. Enforced where the leader decides a publication, never at apply or restore |
 //! | `MATRIXOBJECT_METASERVER_FORGET_PREFIXES` | *(unset)* | comma-separated `bucket/key-prefix` list of keys that are NEVER REUSED (nobody creates a key twice; no create arrives after its delete): a delete under one may drop its tombstone, so the catalog does not fill with tombstones. Only effective once the cluster has raised the forget-prefix feature bit (never raised by default). ORDINARY OBJECTS MUST NOT be listed: dropping the tombstone repeats generation 1 for a recreated key |
 //! | `MATRIXOBJECT_METASERVER_ADDR` | `127.0.0.1:17200` | address to bind; port `0` lets the kernel choose |

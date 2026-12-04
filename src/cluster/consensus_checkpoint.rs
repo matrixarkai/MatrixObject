@@ -172,23 +172,32 @@ fn heap_releases() -> u64 {
 
 type PreparedCapture = (matrixraft::peer_runtime::PreparedCheckpoint, u64);
 type CaptureWorker = std::thread::JoinHandle<Result<Option<PreparedCapture>, RaftError>>;
-#[cfg(test)]
+fn trace_checkpoints_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_CHECKPOINTS").is_some())
+}
+
+fn write_checkpoint_trace(message: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    let line = format!("{message}\n");
+    let _ = std::io::stderr().lock().write_all(line.as_bytes());
+}
+
 fn trace_checkpoint<T>(kind: u32, index: u64, phase: &str, action: impl FnOnce() -> T) -> T {
-    if std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_CHECKPOINTS").is_none() {
+    if !trace_checkpoints_enabled() {
         return action();
     }
     let start = checkpoint_clock_ns();
     let result = action();
     let end = checkpoint_clock_ns();
-    eprintln!("NATIVE_CHECKPOINT {kind} {index} {phase} {start} {end}");
+    write_checkpoint_trace(format_args!("NATIVE_CHECKPOINT {kind} {index} {phase} {start} {end}"));
     result
 }
 
-#[cfg(test)]
 pub(super) fn checkpoint_clock_ns() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
+        .unwrap_or_default()
         .as_nanos()
 }
 
@@ -292,18 +301,14 @@ impl Policy {
         }
         if let Some((prepared, length)) = &self.prepared {
             let index = prepared.position().index;
-            #[cfg(test)]
             let result = trace_checkpoint(self.kind, index, "install", || {
                 peer.install_checkpoint(prepared)
             });
-            #[cfg(not(test))]
-            let result = peer.install_checkpoint(prepared);
             match result {
                 Ok(installed) => {
                     if installed {
-                        #[cfg(test)]
-                        if std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_CHECKPOINTS").is_some() {
-                            eprintln!("NATIVE_CHECKPOINT_INSTALLED {} {index}", self.kind);
+                        if trace_checkpoints_enabled() {
+                            write_checkpoint_trace(format_args!("NATIVE_CHECKPOINT_INSTALLED {} {index}", self.kind));
                         }
                         self.checkpoint = index;
                         // Amortize the next capture over at least twice the current state size.
@@ -346,13 +351,9 @@ impl Policy {
         }
         // Export an immutable snapshot on the application thread. Encoding,
         // validation, checksum scans and payload sync run on one worker.
-        #[cfg(test)]
         let capture = trace_checkpoint(self.kind, index, "snapshot", || {
             snapshot(ticket.position())
         })?;
-        #[cfg(not(test))]
-        let capture = snapshot(ticket.position())?;
-        #[cfg(test)]
         let kind = self.kind;
         let worker = std::thread::Builder::new()
             .name("node-checkpoint".into())
@@ -364,22 +365,15 @@ impl Policy {
                     let captured = ticket
                         .capture(&mut reader, length)
                         .map(|prepared| Some((prepared, length)));
-                    #[cfg(test)]
-                    if captured.is_ok()
-                        && std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_CHECKPOINTS").is_some()
-                    {
+                    if captured.is_ok() && trace_checkpoints_enabled() {
                         let completed = checkpoint_clock_ns();
-                        eprintln!("NATIVE_CHECKPOINT_PAYLOAD {kind} {length} {completed}");
+                        write_checkpoint_trace(format_args!("NATIVE_CHECKPOINT_PAYLOAD {kind} {length} {completed}"));
                     }
                     drop(reader);
                     release_freed_heap();
                     captured
                 };
-                #[cfg(test)]
-                let prepared = trace_checkpoint(kind, index, "prepare", prepare);
-                #[cfg(not(test))]
-                let prepared = prepare();
-                prepared
+                trace_checkpoint(kind, index, "prepare", prepare)
             })
             .map_err(storage)?;
         self.worker = Some((worker, size));
