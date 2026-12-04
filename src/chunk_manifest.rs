@@ -414,6 +414,11 @@ impl ChunkManifest {
         frame_into(MAGIC, self, MAX_CHUNK_MANIFEST, bytes)
     }
 
+    /// The catalog checks manifest structure before installing a version.
+    pub(crate) fn validated_digest(&self) -> Result<[u8; 32], ObjectError> {
+        crate::object_manifest::framed_sha256(MAGIC, self, MAX_CHUNK_MANIFEST)
+    }
+
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ObjectError> {
         let value: Self = unframe(MAGIC, bytes, MAX_CHUNK_MANIFEST)?;
         value.validate()?;

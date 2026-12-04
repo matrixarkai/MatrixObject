@@ -1453,6 +1453,29 @@ pub(crate) fn frame_into<T: Message>(
     bytes.extend_from_slice(&digest(bytes).to_le_bytes());
     Ok(())
 }
+/// Hash the same canonical frame as `frame`, using stack storage for small values.
+pub(crate) fn framed_sha256(
+    magic: &[u8; 4],
+    value: &impl Message,
+    limit: usize,
+) -> Result<[u8; 32], ObjectError> {
+    let mut inline = [0; 1024];
+    let len = value.encoded_len();
+    if len > limit {
+        return Err(invalid("manifest encoding exceeds size bound"));
+    }
+    if len > inline.len() - 12 {
+        return Ok(crate::chunk_integrity::sha256(&frame(magic, value, limit)?));
+    }
+    let end = 4 + len;
+    inline[..4].copy_from_slice(magic);
+    value.encode(&mut &mut inline[4..end])
+        .map_err(|_| invalid("manifest encode failed"))?;
+    let checksum = digest(&inline[..end]).to_le_bytes();
+    inline[end..end + 8].copy_from_slice(&checksum);
+    Ok(crate::chunk_integrity::sha256(&inline[..end + 8]))
+}
+
 pub(crate) fn unframe<T: Message + Default>(
     magic: &[u8; 4],
     bytes: &[u8],
@@ -1477,6 +1500,26 @@ pub(crate) fn unframe<T: Message + Default>(
 mod tests {
     use super::*;
     include!("manifest_catalog_sharing_tests.rs");
+    #[test]
+    fn framed_sha256_matches_serialized_envelope_at_stack_boundary() {
+        #[derive(Clone, PartialEq, Message)]
+        struct Payload {
+            #[prost(bytes = "vec", tag = "1")]
+            body: Vec<u8>,
+        }
+        let magic = b"MOCM";
+        for size in [0, 1008, 1009, 1010, 1011, 4096] {
+            let value = Payload { body: vec![7; size] };
+            let limit = value.encoded_len();
+            let encoded = frame(magic, &value, limit).unwrap();
+            assert_eq!(framed_sha256(magic, &value, limit).unwrap(),
+                crate::chunk_integrity::sha256(&encoded));
+            if limit != 0 {
+                assert!(framed_sha256(magic, &value, limit - 1).is_err());
+            }
+        }
+    }
+
     fn sized_manifest(count: usize) -> ObjectManifest {
         ObjectManifest {
             format_version: 2,
