@@ -166,9 +166,16 @@ impl Committer {
         // request is offered, new requests join that backlog rather than barging
         // ahead with repeated individual synchronizations.
         if self.offered_requests.load(Ordering::Acquire) == 0 {
+            #[cfg(test)]
+            let lock_started = trace_durability_start();
             match self.replica.try_lock() {
                 Ok(mut guard) => {
                     if self.offered_requests.load(Ordering::Acquire) == 0 {
+                        #[cfg(test)]
+                        let timing = lock_started.and_then(|start| {
+                            let op = fresh_create(&request)?;
+                            Some(((op.volume, op.chunk), start.elapsed(), std::time::Instant::now()))
+                        });
                         let before = guard
                             .journal
                             .as_ref()
@@ -191,7 +198,17 @@ impl Committer {
                         }
                         drop(guard);
                         let handles = if pending.is_empty() { first.as_slice() } else { &pending };
-                        finish_log_syncs(&self.replica, handles)?;
+                        #[cfg(test)]
+                        let sync_started = timing.as_ref().map(|_| std::time::Instant::now());
+                        let synced = finish_log_syncs(&self.replica, handles);
+                        #[cfg(test)]
+                        if let Some(((chunk, lock, apply), sync)) = timing.zip(sync_started) {
+                            trace_replica_durability(
+                                chunk, 1, lock, sync.duration_since(apply), sync.elapsed(),
+                                synced.is_ok() && result.is_ok(),
+                            );
+                        }
+                        synced?;
                         return result;
                     }
                 }
@@ -361,6 +378,28 @@ fn fresh_create(request: &ReplicaRequest) -> Option<&super::super::log_op::LogOp
     }
 }
 
+#[cfg(test)]
+fn trace_durability_start() -> Option<std::time::Instant> {
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    TRACE.get_or_init(|| std::env::var_os("MATRIXOBJECT_TEST_TRACE_REPLICA_DURABILITY").is_some())
+        .then(std::time::Instant::now)
+}
+
+#[cfg(test)]
+fn trace_replica_durability(
+    (volume, chunk): (u64, u64),
+    jobs: usize,
+    lock: std::time::Duration,
+    apply: std::time::Duration,
+    sync: std::time::Duration,
+    success: bool,
+) {
+    eprintln!(
+        "NATIVE_REPLICA_DURABILITY volume={volume} chunk={chunk} jobs={jobs} lock_ns={} locked_apply_ns={} deferred_sync_ns={} success={success}",
+        lock.as_nanos(), apply.as_nanos(), sync.as_nanos(),
+    );
+}
+
 fn apply_jobs(
     guard: &mut NodeReplica,
     mut jobs: &mut [Job],
@@ -416,11 +455,7 @@ fn commit_jobs_with_ready(
     sync: impl FnOnce(&mut NodeReplica) -> Result<(), ObjectError>,
 ) {
     #[cfg(test)]
-    let requested_at = {
-        static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        TRACE.get_or_init(|| std::env::var_os("MATRIXOBJECT_TEST_TRACE_REPLICA_DURABILITY").is_some())
-            .then(std::time::Instant::now)
-    };
+    let requested_at = trace_durability_start();
     #[cfg(test)]
     let mut timing = None;
     let mut failure = match replica.lock() {
@@ -479,11 +514,8 @@ fn commit_jobs_with_ready(
     }
     #[cfg(test)]
     if let Some((chunks, jobs, lock, apply, sync, success)) = trace {
-        for (volume, chunk) in chunks {
-            eprintln!(
-                "NATIVE_REPLICA_DURABILITY volume={volume} chunk={chunk} jobs={jobs} lock_ns={} locked_apply_ns={} deferred_sync_ns={} success={success}",
-                lock.as_nanos(), apply.as_nanos(), sync.as_nanos(),
-            );
+        for chunk in chunks {
+            trace_replica_durability(chunk, jobs, lock, apply, sync, success);
         }
     }
 }
