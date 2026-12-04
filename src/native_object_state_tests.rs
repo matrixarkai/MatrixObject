@@ -863,7 +863,12 @@ fn sealed_partial_replacement_preserves_prefix_suffix_and_pinned_view() {
         replacement.replace_end = 4;
         replacement.header.as_mut().unwrap().initialized_log.as_mut().unwrap().object_incarnation =
             current.initialized_log.as_ref().unwrap().object_incarnation.clone();
-        let allocation = chunk(&replacement, id + 1, 0, 4, 0);
+        let mut allocation = chunk(&replacement, id + 1, 0, 4, 0);
+        for (member, replica) in allocation.initialization.as_mut().unwrap().replicas.iter_mut().enumerate() {
+            replica.initialization.fill(0);
+            replica.initialization[..8].copy_from_slice(&id.to_le_bytes());
+            replica.initialization[8] = member as u8;
+        }
         restored.begin(replacement, &catalog, 1000).unwrap();
         restored.extend(id, id, "writer", 1001, allocation.clone()).unwrap();
         current.generation += 1;
