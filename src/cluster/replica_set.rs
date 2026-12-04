@@ -2312,6 +2312,8 @@ impl RemoteReplicaSet {
             let token = format!("{prefix}-{index}");
             let staged = (|| -> Result<(), ObjectError> {
                 let target = &mut self.replicas[index];
+                // The source read may have retired the destination's pending reply.
+                target.reconnect_standalone_if_failed(&self.options)?;
                 target.stage_chunk_state(StateInstall::begin(
                     token.clone(),
                     page_id,
@@ -2322,21 +2324,31 @@ impl RemoteReplicaSet {
                 target.append_staged_chunk_state(&token, &state.data, size)
             })();
             if let Err(error) = staged {
-                let _ = self.replicas[index].stage_chunk_state(StateInstall::command(4, token));
+                let target = &mut self.replicas[index];
+                let _ = target.reconnect_standalone_if_failed(&self.options)
+                    .and_then(|()| target.stage_chunk_state(StateInstall::command(4, token)));
                 report
                     .members
                     .push(PageRepairStatus::Deferred(error.to_string()));
                 continue;
             }
             if self.head_chunk_with_quorum(page_id, quorum).ok().as_ref() != Some(&source) {
-                let _ = self.replicas[index].stage_chunk_state(StateInstall::command(4, token));
+                let target = &mut self.replicas[index];
+                let _ = target.reconnect_standalone_if_failed(&self.options)
+                    .and_then(|()| target.stage_chunk_state(StateInstall::command(4, token)));
                 report.members.resize(
                     self.replicas.len(),
                     PageRepairStatus::Deferred("source quorum changed before commit".into()),
                 );
                 break;
             }
-            match self.replicas[index].stage_chunk_state(StateInstall::command(3, token)) {
+            // The install token is held by the destination node across connections.
+            let target = &mut self.replicas[index];
+            if let Err(error) = target.reconnect_standalone_if_failed(&self.options) {
+                report.members.push(PageRepairStatus::Deferred(error.to_string()));
+                continue;
+            }
+            match target.stage_chunk_state(StateInstall::command(3, token)) {
                 Ok(()) => report.members.push(PageRepairStatus::Installed),
                 Err(error) => report
                     .members
