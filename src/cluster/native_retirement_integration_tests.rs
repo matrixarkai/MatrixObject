@@ -329,10 +329,18 @@ fn authenticated_retirement_verifies_each_member_before_completion() {
             .env("MATRIXOBJECT_CLIENT_TLS_CERT", certificates.path("peer.pem"))
             .env("MATRIXOBJECT_CLIENT_TLS_KEY", certificates.path("peer.key"))
             .spawn().unwrap());
+        const FOREGROUND_WINDOW: Duration = Duration::from_secs(30);
+        let mut drained_at = None;
         let mut latency = Vec::new();
-        while client.next_native_retirement(NativeRetirementCursor::default()).unwrap().is_some() {
-            assert!(started.elapsed() < Duration::from_secs(60), "retirement backlog did not drain");
+        while started.elapsed() < FOREGROUND_WINDOW {
             assert!(daemon.0.try_wait().unwrap().is_none(), "retirement daemon exited early");
+            let pending = client.next_native_retirement(NativeRetirementCursor::default()).unwrap();
+            if drained_at.is_none() && pending.is_none() {
+                drained_at = Some(started.elapsed());
+            }
+            if started.elapsed() >= FOREGROUND_WINDOW {
+                break;
+            }
             let key = format!("retirement-foreground-{}", latency.len());
             let mut nonce = [0; 32];
             nonce[..8].copy_from_slice(&(latency.len() as u64).to_le_bytes());
@@ -344,14 +352,16 @@ fn authenticated_retirement_verifies_each_member_before_completion() {
             assert_eq!(foreground.publish(&stage, false).unwrap().manifest.length, 4);
             latency.push(start.elapsed().as_nanos());
         }
+        let drained_at = drained_at.expect("retirement backlog did not drain within the foreground window");
         assert!(!latency.is_empty());
         assert!(backlog_paths.iter().all(|path| !path.exists()));
         assert!(paths.iter().all(|path| !path.exists()));
         latency.sort_unstable();
         eprintln!(
-            "NATIVE_RETIREMENT_DAEMON retired={} elapsed_ns={} foreground_samples={} foreground_p95_ns={}",
-            usize::from(BACKLOG) + 1, started.elapsed().as_nanos(), latency.len(),
+            "NATIVE_RETIREMENT_DAEMON retired={} elapsed_ns={} foreground_samples={} foreground_p95_ns={} foreground_window_ns={}",
+            usize::from(BACKLOG) + 1, drained_at.as_nanos(), latency.len(),
             latency[(latency.len() * 95).div_ceil(100) - 1],
+            FOREGROUND_WINDOW.as_nanos(),
         );
         drop(daemon);
         for (stop, thread) in servers {
