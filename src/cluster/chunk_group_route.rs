@@ -91,7 +91,19 @@ impl ChunkGroupRoute {
         }
         let route = Self::decode(bytes).map_err(|_| invalid("invalid chunk route protobuf"))?;
         route.membership_fence()?;
-        if route.encode_to_vec() != bytes {
+        const INLINE_ROUTE_BYTES: usize = 1024;
+        if route.encoded_len() != bytes.len() {
+            return Err(invalid("noncanonical chunk route protobuf"));
+        }
+        let canonical = if bytes.len() <= INLINE_ROUTE_BYTES {
+            let mut storage = [0; INLINE_ROUTE_BYTES];
+            let encoded = &mut storage[..bytes.len()];
+            let mut output = &mut encoded[..];
+            route.encode(&mut output).is_ok() && output.is_empty() && encoded == bytes
+        } else {
+            route.encode_to_vec() == bytes
+        };
+        if !canonical {
             return Err(invalid("noncanonical chunk route protobuf"));
         }
         Ok(route)
