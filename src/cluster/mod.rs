@@ -333,6 +333,7 @@ mod meta_checkpoint;
 
 #[cfg(all(feature = "meta-server", feature = "replica-server"))]
 mod object_client;
+#[cfg(all(feature = "meta-server", feature = "replica-server"))]
 pub mod reclaim_loop;
 #[cfg(all(feature = "meta-server", feature = "replica-server"))]
 pub use object_client::{ChunkWriteFailure, ObjectWriteFailure, ObjectWriteOptions, ReclaimPlan, ReclaimReport};
@@ -369,6 +370,7 @@ pub use wal_zero_fill::{
 
 pub mod native_object_commands;
 
+#[cfg(all(feature = "meta-server", feature = "replica-server"))]
 pub mod native_object_client;
 
 mod shared_log_append_request;
