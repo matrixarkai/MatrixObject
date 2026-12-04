@@ -789,6 +789,9 @@ fn frame_response(
     counters: &Arc<MetaCounters>,
     options: &MetaNodeOptions,
 ) -> Vec<u8> {
+    #[cfg(all(test, feature = "metadata-consensus"))]
+    let received = (code == MetaRequestCode::NativeObject as u8 && trace_native_metadata_dispatch())
+        .then(super::consensus_checkpoint::checkpoint_clock_ns);
     let encode_failure = |status, message: &str| {
         crate::cluster::message::encode_bounded_failure(status, message, options.max_payload_bytes)
     };
@@ -810,6 +813,8 @@ fn frame_response(
                 encode_failure(StatusCode::for_error(&err), &err.to_string())
             }
             Ok(request) => {
+                #[cfg(all(test, feature = "metadata-consensus"))]
+                let read_received = received.filter(|_| is_native_metadata_position(&request));
                 if options.tls.is_none()
                     && matches!(&request, MetaRequest::NativeObject(command)
                         if command.read.as_ref().is_some_and(|read| read.kind == 6))
@@ -820,13 +825,18 @@ fn frame_response(
                         "retirement discovery requires authenticated metadata transport",
                     );
                 }
-                match dispatch_with_retirement_verification(meta, request, options).and_then(|reply| {
+                let response = dispatch_with_retirement_verification(meta, request, options).and_then(|reply| {
                     crate::cluster::message::check_reply_size(
                         reply.payload_len(),
                         options.max_payload_bytes,
                     )?;
                     Ok(reply)
-                }) {
+                });
+                #[cfg(all(test, feature = "metadata-consensus"))]
+                if let Some(received) = read_received {
+                    eprintln!("NATIVE_METADATA_SERVER_FRAME {received} {}", super::consensus_checkpoint::checkpoint_clock_ns());
+                }
+                match response {
                     Ok(reply) => encode_meta_reply(&reply),
                     Err(err) => {
                         counters.failures.fetch_add(1, Ordering::Relaxed);
@@ -836,6 +846,18 @@ fn frame_response(
             }
         },
     }
+}
+
+#[cfg(all(test, feature = "metadata-consensus"))]
+fn trace_native_metadata_dispatch() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_METADATA_READS").is_some())
+}
+
+#[cfg(all(test, feature = "metadata-consensus"))]
+fn is_native_metadata_position(request: &MetaRequest) -> bool {
+    matches!(request, MetaRequest::NativeObject(command)
+        if command.read.as_ref().is_some_and(|read| read.kind == 4))
 }
 
 fn dispatch_with_retirement_verification(
@@ -951,6 +973,9 @@ fn apply(
     request: MetaRequest,
     max_payload_bytes: usize,
 ) -> Result<MetaReply, ObjectError> {
+    #[cfg(all(test, feature = "metadata-consensus"))]
+    let lock_requested = (trace_native_metadata_dispatch() && is_native_metadata_position(&request))
+        .then(super::consensus_checkpoint::checkpoint_clock_ns);
     let mut guard = meta.lock().map_err(|_| {
         // A poisoned lock means a previous request panicked while holding the control plane,
         // so its state may be half-applied. Refusing is the only honest answer: a roster
@@ -962,11 +987,18 @@ fn apply(
                 .to_string(),
         )
     })?;
+    #[cfg(all(test, feature = "metadata-consensus"))]
+    let lock_acquired = lock_requested.map(|_| super::consensus_checkpoint::checkpoint_clock_ns());
     guard.ensure_healthy()?;
     #[cfg(feature = "metadata-consensus")]
     if let Some(consensus) = guard.consensus.clone() {
         drop(guard);
-        return consensus.request(request);
+        let result = consensus.request(request);
+        #[cfg(test)]
+        if let Some((requested, acquired)) = lock_requested.zip(lock_acquired) {
+            eprintln!("NATIVE_METADATA_SERVER_LOCK {requested} {acquired}");
+        }
+        return result;
     }
     if let MetaRequest::PublishChunkManifest(_) = &request {
         return Err(ObjectError::PreconditionFailed(
