@@ -1503,6 +1503,7 @@ impl NativeObjectClient {
                 .try_into()
                 .unwrap(),
             pending: None,
+            seal_state: TailSealState::Open,
             bucket: original.bucket.clone(),
             key: original.key.clone(),
             lease: lease.clone(),
@@ -1788,6 +1789,32 @@ struct PendingAppend {
     progress: usize,
     fragment: Option<Vec<u8>>,
 }
+/// Physical completion of one issued writer's original member-bound tail.
+/// It does not publish a manifest, transfer ownership, or retain the namespace for readers.
+pub struct NativeSealedTail {
+    binding: PhysicalMemberBinding,
+    bucket: String,
+    key: String,
+    incarnation: [u8; 16],
+    object_offset: u64,
+    footer: SealedFooter,
+}
+
+impl NativeSealedTail {
+    pub fn length(&self) -> u64 { self.object_offset + self.footer.length }
+    pub fn object_identity(&self) -> (&str, &str, [u8; 16]) {
+        (&self.bucket, &self.key, self.incarnation)
+    }
+    pub fn physical_binding(&self) -> &PhysicalMemberBinding { &self.binding }
+    pub fn footer(&self) -> &SealedFooter { &self.footer }
+}
+
+enum TailSealState {
+    Open,
+    Sealing,
+    Sealed(Box<NativeSealedTail>),
+}
+
 /// One existing initialized tail. A pending whole append owns at most one record buffer;
 /// only its final record advances the complete-prefix marker.
 pub struct NativeTailWriter {
@@ -1802,6 +1829,7 @@ pub struct NativeTailWriter {
     object_offset: u64,
     incarnation: [u8; 16],
     pending: Option<PendingAppend>,
+    seal_state: TailSealState,
     bucket: String,
     key: String,
     lease: WriterLease,
@@ -1819,6 +1847,105 @@ impl NativeTailWriter {
     }
     pub fn pending_identity(&self) -> Option<AppendIdentity> {
         self.pending.as_ref().map(|p| p.identity)
+    }
+
+    /// Freeze this issued writer's settled prefix on its original three members.
+    /// The receipt is physical evidence only, not a metadata publication or a new grant.
+    /// A partial attempt stops further appends and can retry only this same seal.
+    pub fn seal(&mut self) -> Result<&NativeSealedTail, NativeObjectError> {
+        if !matches!(self.seal_state, TailSealState::Sealed(_)) {
+            self.seal_inner()?;
+        }
+        match &self.seal_state {
+            TailSealState::Sealed(receipt) => Ok(receipt),
+            _ => unreachable!("a successful seal installs its exact physical receipt"),
+        }
+    }
+
+    fn seal_inner(&mut self) -> Result<(), NativeObjectError> {
+        if self.pending.is_some() {
+            return Err(NativeObjectError::Unknown(invalid("settle the original append before sealing")));
+        }
+        if Instant::now() >= self.deadline {
+            return Err(NativeObjectError::Unknown(invalid("native seal requires the original live grant")));
+        }
+        self.seal_state = TailSealState::Sealing;
+        for (slot, endpoint) in self.clients.iter_mut().zip(&self.group.api_endpoints) {
+            if slot.is_none() {
+                *slot = Some(RemoteReplicaClient::connect_for_native_control(endpoint.as_str(), &self.options)?);
+            }
+        }
+        let mut probes = std::array::from_fn(|_| None);
+        {
+            let mut pending = std::array::from_fn(|_| None);
+            for (i, slot) in self.clients.iter_mut().enumerate() {
+                let request = LogOpRequest::publication_probe(self.binding.volume_id,
+                    self.binding.chunk_id, self.binding.generation)
+                    .for_storage(self.binding.storage_incarnations[i], self.binding.initializations[i]);
+                match slot.as_mut().unwrap().begin_log_control(&request) {
+                    Ok(reply) => pending[i] = Some(reply),
+                    Err(error) => probes[i] = Some(Err(error)),
+                }
+            }
+            collect_member_replies(&mut pending, &mut probes, #[cfg(test)] None);
+        }
+        let mut observed: [Option<LogOpReply>; 3] = std::array::from_fn(|_| None);
+        for (i, result) in probes.into_iter().enumerate() {
+            let reply = member_log_reply(result.unwrap(), self.clients[i].as_ref().unwrap())?;
+            check_member(&reply, self.binding.storage_incarnations[i], self.binding.initializations[i],
+                self.binding.writer_epoch)?;
+            if reply.length != self.length || reply.durable_length != self.length
+                || reply.published_length != self.length {
+                return Err(invalid("native seal lacks the same complete prefix on every member").into());
+            }
+            observed[i] = Some(reply);
+        }
+        if Instant::now() >= self.deadline {
+            return Err(NativeObjectError::Unknown(invalid("native seal grant expired before dispatch")));
+        }
+        let mut seals = std::array::from_fn(|_| None);
+        {
+            let mut pending = std::array::from_fn(|_| None);
+            for (i, slot) in self.clients.iter_mut().enumerate() {
+                if observed[i].as_ref().unwrap().sealed { continue; }
+                let request = LogOpRequest::seal_publication(self.binding.volume_id,
+                    self.binding.chunk_id, self.binding.generation, self.binding.writer_epoch,
+                    self.binding.initializations[i], false)
+                    .for_storage(self.binding.storage_incarnations[i], self.binding.initializations[i]);
+                match slot.as_mut().unwrap().begin_log_control(&request) {
+                    Ok(reply) => pending[i] = Some(reply),
+                    Err(error) => seals[i] = Some(Err(error)),
+                }
+            }
+            collect_member_replies(&mut pending, &mut seals, #[cfg(test)] None);
+        }
+        let mut footer = None;
+        for (i, result) in seals.into_iter().enumerate() {
+            let reply = match result {
+                Some(result) => member_log_reply(result, self.clients[i].as_ref().unwrap())?,
+                None => observed[i].take().unwrap(),
+            };
+            check_member(&reply, self.binding.storage_incarnations[i], self.binding.initializations[i],
+                self.binding.writer_epoch)?;
+            if !reply.sealed || reply.length != self.length || reply.durable_length != self.length
+                || reply.published_length != self.length {
+                return Err(invalid("native seal did not durably freeze its exact prefix").into());
+            }
+            let current = SealedFooter { length: reply.length, crc: reply.crc, sha256: reply.sha256 };
+            if footer.as_ref().is_some_and(|previous| previous != &current) {
+                return Err(invalid("native seal member footers differ").into());
+            }
+            footer = Some(current);
+        }
+        if Instant::now() >= self.deadline {
+            return Err(NativeObjectError::Unknown(invalid("native seal confirmation exceeded its grant")));
+        }
+        self.seal_state = TailSealState::Sealed(Box::new(NativeSealedTail {
+            binding: self.binding.clone(), bucket: self.bucket.clone(), key: self.key.clone(),
+            incarnation: self.incarnation, object_offset: self.object_offset,
+            footer: footer.expect("three qualified members supplied a footer"),
+        }));
+        Ok(())
     }
     pub fn append(
         &mut self,
@@ -1850,6 +1977,9 @@ impl NativeTailWriter {
         data: &[u8],
         identity: AppendIdentity,
     ) -> Result<u64, NativeObjectError> {
+        if !matches!(self.seal_state, TailSealState::Open) {
+            return Err(invalid("native writer has entered sealing").into());
+        }
         if data.is_empty()
             || identity.attempt_id == [0; 16]
             || identity.object_incarnation != self.incarnation
@@ -2552,6 +2682,7 @@ mod shared_write_tests {
             object_offset: 0,
             incarnation: [4; 16],
             pending: None,
+            seal_state: TailSealState::Open,
             bucket: "bucket".into(),
             key: "key".into(),
             lease: WriterLease {

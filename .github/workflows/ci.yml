@@ -220,6 +220,60 @@ jobs:
           name: initialized-metadata-controls
           path: ${{ runner.temp }}/initialized-metadata-controls/
           if-no-files-found: error
+      - name: Issued tails freeze only their original settled prefix
+        run: |
+          set -euo pipefail
+          unset RUST_TEST_NOCAPTURE
+          mkdir -p /tmp/issued-tail-controls
+          cargo test --locked --features metadata-consensus --lib cluster::native_object_client::lease_tests::an_issued_tail_seals_its_exact_prefix_on_all_members_without_publishing_metadata -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/issued-tail-controls/1.log
+          log=/tmp/issued-tail-controls/1.log
+          [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+          [ "$(grep -Fxc 'test cluster::native_object_client::lease_tests::an_issued_tail_seals_its_exact_prefix_on_all_members_without_publishing_metadata ... ok' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+          cargo test --locked --features metadata-consensus --lib cluster::native_object_client::lease_tests::a_partial_seal_reply_stops_appends_and_retries_the_same_member_bound_tail -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/issued-tail-controls/2.log
+          log=/tmp/issued-tail-controls/2.log
+          [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+          [ "$(grep -Fxc 'test cluster::native_object_client::lease_tests::a_partial_seal_reply_stops_appends_and_retries_the_same_member_bound_tail ... ok' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+          cargo test --locked --features metadata-consensus --lib cluster::native_object_client::lease_tests::sealing_does_not_discard_or_adopt_an_unsettled_original_append -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/issued-tail-controls/3.log
+          log=/tmp/issued-tail-controls/3.log
+          [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+          [ "$(grep -Fxc 'test cluster::native_object_client::lease_tests::sealing_does_not_discard_or_adopt_an_unsettled_original_append ... ok' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+          cargo test --locked --features metadata-consensus --lib cluster::native_object_client::lease_tests::native_tail_seals_reach_all_members_before_waiting_for_any_reply -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/issued-tail-controls/4.log
+          log=/tmp/issued-tail-controls/4.log
+          [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+          [ "$(grep -Fxc 'test cluster::native_object_client::lease_tests::native_tail_seals_reach_all_members_before_waiting_for_any_reply ... ok' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+          cargo test --locked --features metadata-consensus --lib cluster::native_object_client::lease_tests::an_expired_grant_cannot_start_a_native_tail_seal -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/issued-tail-controls/5.log
+          log=/tmp/issued-tail-controls/5.log
+          [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+          [ "$(grep -Fxc 'test cluster::native_object_client::lease_tests::an_expired_grant_cannot_start_a_native_tail_seal ... ok' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+          cargo test --locked --features metadata-consensus --lib cluster::native_object_client::lease_tests::an_uncertain_tail_seal_retries_after_all_owned_processes_restart -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/issued-tail-controls/6.log
+          log=/tmp/issued-tail-controls/6.log
+          [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+          [ "$(grep -Fxc 'test cluster::native_object_client::lease_tests::an_uncertain_tail_seal_retries_after_all_owned_processes_restart ... ok' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+      - name: Retain issued tail controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: issued-tail-controls
+          path: /tmp/issued-tail-controls/
+          if-no-files-found: error
       - name: Check module execution parser
         run: python3 tools/test_verified_module.py
       - name: Check checkpoint outcomes before storage controls

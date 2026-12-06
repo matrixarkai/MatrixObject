@@ -296,6 +296,11 @@ pub(crate) struct Cluster {
     proxies: Vec<crate::cluster::chunk_log_tests::FaultProxy>,
 }
 impl Cluster {
+    pub(crate) fn restart_owned_processes_for_tail_control(&mut self) {
+        for process in &mut self.data { process.restart(); }
+        for process in &mut self.meta { process.restart(); }
+    }
+
     pub(crate) fn new() -> Self {
         Self::with_operation_gate(None)
     }
