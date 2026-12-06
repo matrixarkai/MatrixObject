@@ -220,6 +220,25 @@ jobs:
           name: initialized-metadata-controls
           path: ${{ runner.temp }}/initialized-metadata-controls/
           if-no-files-found: error
+      - name: Check module execution parser
+        run: python3 tools/test_verified_module.py
+      - name: Check checkpoint outcomes before storage controls
+        run: |
+          set -euo pipefail
+          python3 tools/run_verified_module.py --filter native_object_outcome_tests:: --minimum 14 --log /tmp/native-outcomes.log
+          python3 tools/run_verified_module.py --filter cluster::meta_snapshot_file::tests::native_journal:: --minimum 1 --log /tmp/native-journal.log
+      - name: Retain discovered checkpoint controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: discovered-checkpoint-controls
+          path: |
+            /tmp/native-outcomes.log
+            /tmp/native-outcomes.list
+            /tmp/native-outcomes.ignored.list
+            /tmp/native-journal.log
+            /tmp/native-journal.list
+            /tmp/native-journal.ignored.list
       - name: Check named guard discovery before storage controls
         shell: bash
         run: |
@@ -2495,10 +2514,8 @@ jobs:
       - name: native binary commands and checkpoint recovery
         run: |
           set -euo pipefail
-          cargo test --locked --lib native_object_outcome_tests:: -- --test-threads=1 2>&1 | tee /tmp/native-outcomes.log
-          grep -q '^test result: ok. 12 passed' /tmp/native-outcomes.log
-          cargo test --locked --lib cluster::meta_snapshot_file::tests::native_journal:: -- --test-threads=1 2>&1 | tee /tmp/native-journal.log
-          grep -q '^test result: ok. 1 passed' /tmp/native-journal.log
+          python3 tools/run_verified_module.py --filter native_object_outcome_tests:: --minimum 14 --log /tmp/native-outcomes.log
+          python3 tools/run_verified_module.py --filter cluster::meta_snapshot_file::tests::native_journal:: --minimum 1 --log /tmp/native-journal.log
       - name: physical metadata bindings and pinned readers
         run: |
           set -euo pipefail
