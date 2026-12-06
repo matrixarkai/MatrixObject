@@ -259,8 +259,8 @@ jobs:
       - name: Check object RPC admission before storage controls
         run: |
           set -euo pipefail
-          python3 tools/run_verified_module.py --filter native_object_commands::tests --minimum 6 --features metadata-consensus --log /tmp/native-object-rpc.log
-          python3 tools/run_verified_module.py --filter native_object_commands::publication_grant_tests --minimum 1 --features metadata-consensus --log /tmp/native-publication-grant.log
+          python3 tools/run_verified_module.py --filter native_object_commands::tests:: --minimum 6 --features metadata-consensus --log /tmp/native-object-rpc.log
+          python3 tools/run_verified_module.py --filter native_object_commands::publication_grant_tests:: --minimum 1 --features metadata-consensus --log /tmp/native-publication-grant.log
           python3 tools/run_verified_module.py --filter native_object_client::lease_tests:: --minimum 5 --features metadata-consensus --log /tmp/native-writer-renewal.log
       - name: Retain discovered object RPC controls
         if: always()
@@ -2572,8 +2572,8 @@ jobs:
       - name: native object RPC admission and binary receipts
         run: |
           set -euo pipefail
-          python3 tools/run_verified_module.py --filter native_object_commands::tests --minimum 6 --features metadata-consensus --log /tmp/native-object-rpc.log
-          python3 tools/run_verified_module.py --filter native_object_commands::publication_grant_tests --minimum 1 --features metadata-consensus --log /tmp/native-publication-grant.log
+          python3 tools/run_verified_module.py --filter native_object_commands::tests:: --minimum 6 --features metadata-consensus --log /tmp/native-object-rpc.log
+          python3 tools/run_verified_module.py --filter native_object_commands::publication_grant_tests:: --minimum 1 --features metadata-consensus --log /tmp/native-publication-grant.log
           python3 tools/run_verified_module.py --filter native_object_client::lease_tests:: --minimum 5 --features metadata-consensus --log /tmp/native-writer-renewal.log
       - name: native object Raft batches restore uncommitted state
         run: |
