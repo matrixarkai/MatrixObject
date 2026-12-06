@@ -2586,11 +2586,15 @@ jobs:
           unset RUST_TEST_NOCAPTURE
           cargo test --locked --features metadata-consensus --lib native_object_path_tests -- --test-threads=1 --color never 2>&1 | tee /tmp/native-object-processes.log
           log=/tmp/native-object-processes.log
-          [ "$(grep -Fxc 'running 9 tests' "$log" || true)" = 1 ]
-          [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 9 ]
+          [ "$(grep -Fxc 'running 18 tests' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 18 ]
           for name in \
             native_allocation_and_publication_fan_out_before_waiting_for_replies \
+            native_first_write_reconnects_after_a_probed_replica_restarts \
             native_object_stages_pins_and_data_only_appends_survive_six_process_restarts \
+            native_placement_publishes_to_the_healthy_group_during_drain \
+            native_publication_reconnects_after_a_lost_probe_reply \
+            native_publication_reconnects_after_a_sealed_write_replica_restarts \
             native_stage_prefixes_are_sealed_before_more_chunks_are_written \
             native_staged_write_reaches_every_member_before_waiting_for_any_acknowledgment \
             native_writer_renewal_keeps_original_attempts_across_process_restarts
@@ -2598,15 +2602,20 @@ jobs:
             [ "$(grep -Fxc "test cluster::meta_server::native_object_path_tests::$name ... ok" "$log" || true)" = 1 ]
           done
           for name in \
+            measure_native_partial_replacement \
             measure_native_publication_at_growing_catalogs \
             measure_native_publication_at_interleaved_catalogs \
+            native_checkpoint_recovers_pins_and_stages_across_leader_failover \
+            native_features_require_every_reader_before_activation \
+            native_names_share_writes_and_pins_through_metadata_restart \
             native_object_process_node \
+            native_partial_replacement_publishes_only_changed_chunks \
             native_sealed_publication_falls_back_with_one_legacy_replica
           do
             [ "$(grep -Fc "test cluster::meta_server::native_object_path_tests::$name ... ignored" "$log" || true)" = 1 ]
           done
           [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
-          [ "$(grep -Ec '^test result: ok\. 5 passed; 0 failed; 4 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test result: ok\. 9 passed; 0 failed; 9 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
       - name: retain initialized object process controls
         if: always()
         uses: actions/upload-artifact@v4
