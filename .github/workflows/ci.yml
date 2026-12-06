@@ -200,14 +200,18 @@ jobs:
           export CARGO_TERM_COLOR=never
           unset RUST_TEST_NOCAPTURE
           mkdir -p "$RUNNER_TEMP/repair-connection-progress-controls"
-          check_log() {
-            local t="$1" log="$2"
+          check_result() {
+            local log="$1"
             [ "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" = 1 ]
             [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
             [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
-            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
             [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
             [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+          }
+          check_log() {
+            local t="$1" log="$2"
+            check_result "$log"
+            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
           }
           count=0
           for t in \
@@ -223,10 +227,18 @@ jobs:
           done
           [ "$count" = 3 ]
           t=star_auto_repair::worker_discovers_two_star_groups_and_repairs_after_metadata_failover
+          list="$RUNNER_TEMP/repair-connection-progress-controls/network-progress.list"
+          cargo test --locked --all-features --test network_metadata_consensus "$t" \
+            -- --exact --list --color never 2>&1 | tee "$list"
+          [ "$(grep -Fxc "$t: test" "$list" || true)" = 1 ]
+          [ "$(grep -Ec ': test$' "$list" || true)" = 1 ]
+          [ "$(grep -Fxc '1 test, 0 benchmarks' "$list" || true)" = 1 ]
           log="$RUNNER_TEMP/repair-connection-progress-controls/network-progress.log"
           cargo test --locked --all-features --test network_metadata_consensus "$t" \
             -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
-          check_log "$t" "$log"
+          check_result "$log"
+          # Child-process stderr may split the pretty test row before its final ok.
+          [ "$(grep -Fc "test $t ... " "$log" || true)" = 1 ]
       - name: Retain repair connection and progress controls
         if: always()
         uses: actions/upload-artifact@v4
