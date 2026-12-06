@@ -2080,6 +2080,52 @@ fn native_publication_reconnects_after_a_sealed_write_replica_restarts() {
 }
 
 #[test]
+fn native_chunk_recovers_after_durable_write_replies_are_lost() {
+    use crate::cluster::log_op::{OP_APPEND, OP_INITIALIZE, OP_SEAL};
+
+    for operation in [OP_INITIALIZE, OP_APPEND, OP_SEAL] {
+        let mut cluster = Cluster::start_with_groups(1, None, Some(operation));
+        let mut client = cluster.client();
+        let body = [37; 4096];
+        let nonce = [11; 32];
+        let attempt = [12; 16];
+        let key = "interrupted-chunk-write";
+        let mut stage = client
+            .begin("bucket", key, "writer", nonce, body.len() as u64, None, 120_000)
+            .unwrap();
+        let owned = client.allocate(&mut stage, "native-group", body.len() as u64).unwrap();
+
+        if operation == OP_SEAL {
+            client.write_chunk(&stage, &owned, &body, attempt).unwrap();
+            assert!(client.publish(&stage, false).is_err());
+        } else {
+            assert!(client.write_chunk(&stage, &owned, &body, attempt).is_err());
+        }
+        for proxy in &cluster.proxies {
+            assert!(proxy.operations.lock().unwrap().contains(&operation));
+        }
+        assert!(client.pin("bucket", key, 30_000).is_err());
+
+        drop(client);
+        for node in &mut cluster.data {
+            node.halt();
+            node.restart();
+        }
+        let mut client = cluster.client();
+        let recovered = client.recover_stage("bucket", key, "writer", nonce).unwrap();
+        assert_eq!(recovered.chunks, stage.chunks);
+        if operation != OP_SEAL {
+            client.write_chunk(&recovered, &owned, &body, attempt).unwrap();
+        }
+        let published = client.publish(&recovered, false).unwrap();
+        assert_eq!(published.manifest.length, body.len() as u64);
+        let pin = client.pin("bucket", key, 30_000).unwrap();
+        assert_eq!(client.read_range(&pin, 0, body.len()).unwrap(), body);
+        client.close_pin(&pin).unwrap();
+    }
+}
+
+#[test]
 #[ignore = "requires a protocol-5 test binary predating combined append and seal"]
 fn native_sealed_publication_falls_back_with_one_legacy_replica() {
     use crate::cluster::log_op::OP_SEAL;

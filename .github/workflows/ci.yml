@@ -2586,10 +2586,11 @@ jobs:
           unset RUST_TEST_NOCAPTURE
           cargo test --locked --features metadata-consensus --lib native_object_path_tests -- --test-threads=1 --color never 2>&1 | tee /tmp/native-object-processes.log
           log=/tmp/native-object-processes.log
-          [ "$(grep -Fxc 'running 18 tests' "$log" || true)" = 1 ]
-          [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 18 ]
+          [ "$(grep -Fxc 'running 19 tests' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 19 ]
           for name in \
             native_allocation_and_publication_fan_out_before_waiting_for_replies \
+            native_chunk_recovers_after_durable_write_replies_are_lost \
             native_first_write_reconnects_after_a_probed_replica_restarts \
             native_object_stages_pins_and_data_only_appends_survive_six_process_restarts \
             native_placement_publishes_to_the_healthy_group_during_drain \
@@ -2615,7 +2616,7 @@ jobs:
             [ "$(grep -Fc "test cluster::meta_server::native_object_path_tests::$name ... ignored" "$log" || true)" = 1 ]
           done
           [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
-          [ "$(grep -Ec '^test result: ok\. 9 passed; 0 failed; 9 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test result: ok\. 10 passed; 0 failed; 9 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
       - name: retain initialized object process controls
         if: always()
         uses: actions/upload-artifact@v4
@@ -2638,8 +2639,8 @@ jobs:
         with:
           name: storage-authority-discovery-controls
           path: |
-            /tmp/storage-authority.log*
-            /tmp/storage-incarnation.log*
+            /tmp/storage-authority.*
+            /tmp/storage-incarnation.*
       - name: per-member initialization survives read repair and restart
         run: |
           set -euo pipefail
