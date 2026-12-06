@@ -25,6 +25,8 @@ mod worker {
         RepairTransferLimit,
     };
     use matrixobjectstore_rs::PageId;
+    use std::collections::HashSet;
+    use std::sync::mpsc::{self, Receiver};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -408,9 +410,33 @@ mod worker {
         Ok(groups)
     }
 
+    fn new_groups(
+        known: &mut HashSet<String>,
+        discovered: Vec<String>,
+        workers: usize,
+    ) -> impl Iterator<Item = (usize, String)> + '_ {
+        discovered.into_iter().filter_map(move |group| {
+            let partition = known.len() % workers;
+            known.insert(group.clone()).then_some((partition, group))
+        })
+    }
+
+    #[test]
+    fn discovery_assigns_new_groups_once_without_moving_existing_groups() {
+        let mut known = HashSet::new();
+        let groups = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+        let initial: Vec<_> = new_groups(&mut known, groups(&["b", "d"]), 3).collect();
+        assert_eq!(initial, [(0, "b".into()), (1, "d".into())]);
+        let refreshed: Vec<_> = new_groups(&mut known, groups(&["a", "b", "c", "c", "d"]), 3).collect();
+        assert_eq!(refreshed, [(2, "a".into()), (0, "c".into())]);
+        assert_eq!(new_groups(&mut known, groups(&["d", "b"]), 3).count(), 0);
+        assert_eq!(new_groups(&mut known, groups(&["a", "c"]), 3).count(), 0);
+    }
+
     fn run_partition(
         config: Config,
         groups: Vec<String>,
+        additions: Option<Receiver<String>>,
         remaining: Arc<AtomicUsize>,
     ) -> Result<(), String> {
         let mut metadata = None;
@@ -420,6 +446,9 @@ mod worker {
             .map(|group| GroupState::new(group, &config))
             .collect();
         loop {
+            if let Some(additions) = &additions {
+                states.extend(additions.try_iter().map(|group| GroupState::new(group, &config)));
+            }
             let mut next_at = Instant::now() + Duration::from_secs(1);
             // Partition slots are stable, so cache lookup needs no allocated group key.
             for (index, state) in states.iter_mut().enumerate() {
@@ -563,6 +592,7 @@ mod worker {
             return run_partition(
                 config.clone(),
                 vec![config.group.unwrap()],
+                None,
                 Arc::new(AtomicUsize::new(1)),
             );
         }
@@ -584,24 +614,30 @@ mod worker {
             }
         };
         let remaining = Arc::new(AtomicUsize::new(groups.len()));
-        let count = config.workers.min(groups.len());
+        let count = config.workers;
+        let mut known = HashSet::new();
         let mut partitions = vec![Vec::new(); count];
-        for (index, group) in groups.into_iter().enumerate() {
-            partitions[index % count].push(group);
+        for (partition, group) in new_groups(&mut known, groups, count) {
+            partitions[partition].push(group);
         }
-        let (sender, receiver) = std::sync::mpsc::channel();
+        let (sender, receiver) = mpsc::channel();
+        let mut additions = Vec::with_capacity(count);
         let mut handles = Vec::with_capacity(count);
         for partition in partitions {
+            let (add, added) = mpsc::channel();
+            additions.push(add);
             let config = config.clone();
             let sender = sender.clone();
             let remaining = Arc::clone(&remaining);
             handles.push(std::thread::spawn(move || {
-                if let Err(error) = run_partition(config, partition, remaining) {
+                if let Err(error) = run_partition(config, partition, Some(added), remaining) {
                     let _ = sender.send(error);
                 }
             }));
         }
         drop(sender);
+        const DISCOVERY_INTERVAL: Duration = Duration::from_secs(30);
+        let mut next_discovery = Instant::now() + DISCOVERY_INTERVAL;
         loop {
             match receiver.recv_timeout(Duration::from_secs(1)) {
                 Ok(error) => return Err(error),
@@ -611,6 +647,19 @@ mod worker {
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     if handles.iter().any(std::thread::JoinHandle::is_finished) {
                         return Err("repair worker stopped unexpectedly".into());
+                    }
+                    if Instant::now() >= next_discovery {
+                        match discover_groups(&config) {
+                            Ok(groups) => {
+                                for (partition, group) in new_groups(&mut known, groups, count) {
+                                    remaining.fetch_add(1, Ordering::AcqRel);
+                                    additions[partition].send(group)
+                                        .map_err(|_| "repair worker stopped during discovery")?;
+                                }
+                            }
+                            Err(error) => eprintln!("star repair catalog refresh will retry: {error}"),
+                        }
+                        next_discovery = Instant::now() + DISCOVERY_INTERVAL;
                     }
                 }
             }

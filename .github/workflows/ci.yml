@@ -314,7 +314,8 @@ jobs:
           for t in \
             connection_cache::tests::connection_budget_releases_old_sockets_before_reconnect_and_reuses_recent_groups \
             worker::retirement_poll_stops_after_the_first_blocked_step \
-            worker::retirement_poll_bounds_backlog_and_stops_when_idle
+            worker::retirement_poll_bounds_backlog_and_stops_when_idle \
+            worker::discovery_assigns_new_groups_once_without_moving_existing_groups
           do
             list="$RUNNER_TEMP/repair-connection-progress-controls/binary-$count.list"
             cargo test --locked --all-features --bin star_repaird "$t" \
@@ -328,7 +329,7 @@ jobs:
             check_log "$t" "$log"
             count=$((count + 1))
           done
-          [ "$count" = 3 ]
+          [ "$count" = 4 ]
           t=star_auto_repair::worker_discovers_two_star_groups_and_repairs_after_metadata_failover
           list="$RUNNER_TEMP/repair-connection-progress-controls/network-progress.list"
           cargo test --locked --all-features --test network_metadata_consensus "$t" \
@@ -2638,8 +2639,8 @@ jobs:
         with:
           name: storage-authority-discovery-controls
           path: |
-            /tmp/storage-authority.log*
-            /tmp/storage-incarnation.log*
+            /tmp/storage-authority.*
+            /tmp/storage-incarnation.*
       - name: per-member initialization survives read repair and restart
         run: |
           set -euo pipefail
