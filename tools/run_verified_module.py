@@ -87,13 +87,13 @@ def verify_module(filter, minimum, log, features=None, all_features=False, runne
     env['CARGO_TERM_COLOR'] = 'never'
     log = Path(log)
     log.parent.mkdir(parents=True, exist_ok=True)
-    listing = runner(command + ['--list', '--format', 'terse', '--color', 'never'], env)
+    listing = runner(command + ['--list', '--color', 'never'], env)
     log.with_suffix('.list').write_text(listing)
     names = discovered(listing)
     require(len(names) >= minimum, f'discovery selected fewer than {minimum} controls')
     require(all(name.startswith(filter) or f'::{filter}' in name for name in names),
             'foreign module in discovery')
-    ignored = runner(command + ['--ignored', '--list', '--format', 'terse', '--color', 'never'], env)
+    ignored = runner(command + ['--ignored', '--list', '--color', 'never'], env)
     log.with_suffix('.ignored.list').write_text(ignored)
     require(not discovered(ignored), 'a selected control is ignored')
     result = runner(command + ['--test-threads=1', '--color', 'never'], env)
