@@ -192,6 +192,18 @@ jobs:
           set -o pipefail
           cargo test --locked --all-features --lib cluster::meta_consensus::tests::catalog_batches -- --test-threads=1 | tee /tmp/catalog-batches.log
           grep -q 'test result: ok. 4 passed' /tmp/catalog-batches.log
+      - name: Check named guard discovery before storage controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset RUST_TEST_NOCAPTURE
+          for features in '' '--all-features'; do
+            cargo test --locked $features --lib repo_guard_tests::every_guard_the_workflow_pins_by_name_exists \
+              -- --exact --ignored --color never 2>&1 | tee /tmp/early-library-guard.log
+            grep -qx 'running 1 test' /tmp/early-library-guard.log
+            grep -qx 'test repo_guard_tests::every_guard_the_workflow_pins_by_name_exists ... ok' /tmp/early-library-guard.log
+            grep -q '^test result: ok. 1 passed; 0 failed; 0 ignored;' /tmp/early-library-guard.log
+          done
       - name: Check bounded Star repair connections and retained scan progress
         timeout-minutes: 15
         shell: bash
@@ -220,6 +232,12 @@ jobs:
             worker::retirement_poll_bounds_backlog_and_stops_when_idle \
             worker::discovery_assigns_new_groups_once_without_moving_existing_groups
           do
+            list="$RUNNER_TEMP/repair-connection-progress-controls/binary-$count.list"
+            cargo test --locked --all-features --bin star_repaird "$t" \
+              -- --exact --list --color never 2>&1 | tee "$list"
+            [ "$(grep -Fxc "$t: test" "$list" || true)" = 1 ]
+            [ "$(grep -Ec ': test$' "$list" || true)" = 1 ]
+            [ "$(grep -Fxc '1 test, 0 benchmarks' "$list" || true)" = 1 ]
             log="$RUNNER_TEMP/repair-connection-progress-controls/binary-$count.log"
             cargo test --locked --all-features --bin star_repaird "$t" \
               -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"

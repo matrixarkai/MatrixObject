@@ -5,6 +5,32 @@
 //! test files so that no store can be removed without these still running.
 use super::*;
 
+fn library_guard_workflow(workflow: &str) -> String {
+    let mut result = String::new();
+    let mut block = String::new();
+    let append = |block: &str, result: &mut String| {
+        // Explicit binary/integration discovery belongs to that compiled harness.
+        // Legacy and mixed-library steps stay here conservatively.
+        let other_target = block.contains("cargo test ")
+            && (block.contains("--bin ") || block.contains("--test "))
+            && block.contains("-- --exact --list")
+            && !block.contains("--lib");
+        if !other_target {
+            result.push_str(block);
+        }
+    };
+    for line in workflow.lines() {
+        if line.starts_with("      - name: ") {
+            append(&block, &mut result);
+            block.clear();
+        }
+        block.push_str(line);
+        block.push('\n');
+    }
+    append(&block, &mut result);
+    result
+}
+
 #[test]
 #[ignore = "compiled-harness discovery spawns a process; run separately with --ignored"]
 fn every_guard_the_workflow_pins_by_name_exists() {
@@ -18,6 +44,22 @@ fn every_guard_the_workflow_pins_by_name_exists() {
     // This is that missing half: rename a pinned guard and the suite says so, here, before
     // the push.
     const WORKFLOW: &str = include_str!("../.github/workflows/ci.yml");
+    let routes = concat!(
+        "      - name: library\n        run: cargo test --lib tests::library_guard\n",
+        "      - name: binary\n        run: cargo test --bin worker tests::binary_guard -- --exact --list\n",
+        "      - name: integration\n        run: cargo test --test network tests::network_guard -- --exact --list\n",
+        "      - name: legacy\n        run: cargo test --bin worker tests::legacy_guard\n",
+        "      - name: mixed\n        run: cargo test --bin worker tests::mixed_guard\n",
+        "        next: cargo test --lib tests::mixed_library\n",
+    );
+    let routed = library_guard_workflow(routes);
+    assert!(routed.contains("tests::library_guard"));
+    assert!(!routed.contains("tests::binary_guard"));
+    assert!(!routed.contains("tests::network_guard"));
+    assert!(routed.contains("tests::legacy_guard"));
+    assert!(routed.contains("tests::mixed_guard"));
+    assert!(routed.contains("tests::mixed_library"));
+    let library_workflow = library_guard_workflow(WORKFLOW);
     // Ask the compiled test harness, including tests in nested server modules.
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--list", "--format", "terse"])
@@ -42,7 +84,7 @@ fn every_guard_the_workflow_pins_by_name_exists() {
     // this build are checked by the all-feature invocation in CI.
     let mut requested_features_enabled = true;
     let mut unavailable = BTreeSet::new();
-    for line in WORKFLOW.lines() {
+    for line in library_workflow.lines() {
         if line.trim_start().starts_with("cargo test ") {
             requested_features_enabled = true;
         }
