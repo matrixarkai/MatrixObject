@@ -216,6 +216,9 @@ fn every_guard_the_workflow_pins_by_name_exists() {
         }
         // The step's own check sits within a few lines of the command it checks.
         for ahead in workflow_lines.iter().skip(index).take(8) {
+            if ahead.starts_with("      - ") {
+                break;
+            }
             let Some(rest) = ahead.split("test result: ok. ").nth(1) else {
                 continue;
             };
