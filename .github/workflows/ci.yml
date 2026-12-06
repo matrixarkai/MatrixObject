@@ -2630,10 +2630,16 @@ jobs:
       - name: physical storage authority and recovery
         run: |
           set -euo pipefail
-          cargo test --locked --lib cluster::native_storage_authority::tests:: -- --test-threads=1 2>&1 | tee /tmp/storage-authority.log
-          grep -q '^test result: ok. 15 passed; 0 failed; 0 ignored;' /tmp/storage-authority.log
-          cargo test --locked --lib cluster::chunk_log_tests::storage_incarnation_tests:: -- --test-threads=1 2>&1 | tee /tmp/storage-incarnation.log
-          grep -q '^test result: ok. 1 passed' /tmp/storage-incarnation.log
+          python3 tools/run_verified_module.py --filter cluster::native_storage_authority::tests:: --minimum 17 --log /tmp/storage-authority.log
+          python3 tools/run_verified_module.py --filter cluster::chunk_log_tests::storage_incarnation_tests:: --minimum 1 --log /tmp/storage-incarnation.log
+      - name: Retain storage authority discovery controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: storage-authority-discovery-controls
+          path: |
+            /tmp/storage-authority.log*
+            /tmp/storage-incarnation.log*
       - name: per-member initialization survives read repair and restart
         run: |
           set -euo pipefail
