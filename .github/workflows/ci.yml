@@ -192,6 +192,34 @@ jobs:
           set -o pipefail
           cargo test --locked --all-features --lib cluster::meta_consensus::tests::catalog_batches -- --test-threads=1 | tee /tmp/catalog-batches.log
           grep -q 'test result: ok. 4 passed' /tmp/catalog-batches.log
+      - name: Check initialized metadata controls before storage controls
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset RUST_TEST_NOCAPTURE
+          mkdir -p "$RUNNER_TEMP/initialized-metadata-controls"
+          count=0
+          for spec in 'native_object_state_tests:: 24' 'initialized_log_manifest_tests:: 10' 'initialized_admission_tests:: 3'; do
+            read -r filter expected <<< "$spec"
+            log="$RUNNER_TEMP/initialized-metadata-controls/module-$count.log"
+            cargo test --locked --lib "$filter" -- --test-threads=1 --color never 2>&1 | tee "$log"
+            [ "$(grep -Fxc "running $expected tests" "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" = 1 ]
+            [ "$(grep -Ec "^test ([^ ]*::)?${filter}[^ ]+ \.\.\. ok$" "$log" || true)" = "$expected" ]
+            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = "$expected" ]
+            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+            [ "$(grep -Ec "^test result: ok\. $expected passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$" "$log" || true)" = 1 ]
+            count=$((count + 1))
+          done
+          [ "$count" = 3 ]
+      - name: Retain initialized metadata controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: initialized-metadata-controls
+          path: ${{ runner.temp }}/initialized-metadata-controls/
+          if-no-files-found: error
       - name: Check named guard discovery before storage controls
         shell: bash
         run: |
@@ -2459,7 +2487,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --lib native_object_state_tests:: -- --test-threads=1 2>&1 | tee /tmp/native-state.log
-          grep -q '^test result: ok. 18 passed' /tmp/native-state.log
+          grep -q '^test result: ok. 24 passed' /tmp/native-state.log
           cargo test --locked --lib initialized_log_manifest_tests:: -- --test-threads=1 2>&1 | tee /tmp/native-identities.log
           grep -q '^test result: ok. 10 passed' /tmp/native-identities.log
           cargo test --locked --lib initialized_admission_tests:: -- --test-threads=1 2>&1 | tee /tmp/native-admission.log
