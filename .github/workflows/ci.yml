@@ -192,14 +192,164 @@ jobs:
           set -o pipefail
           cargo test --locked --all-features --lib cluster::meta_consensus::tests::catalog_batches -- --test-threads=1 | tee /tmp/catalog-batches.log
           grep -q 'test result: ok. 4 passed' /tmp/catalog-batches.log
-      - name: Check bounded Star repair connections and retained scan progress
+      - name: Check initialized metadata controls before storage controls
+        timeout-minutes: 10
         shell: bash
         run: |
-          set -o pipefail
-          cargo test --locked --all-features --bin star_repaird | tee /tmp/repair-connections.log
-          grep -q 'test result: ok. 1 passed' /tmp/repair-connections.log
-          cargo test --locked --all-features --test network_metadata_consensus star_auto_repair::worker_discovers_two_star_groups_and_repairs_after_metadata_failover -- --exact | tee /tmp/repair-progress.log
-          grep -q 'test result: ok. 1 passed' /tmp/repair-progress.log
+          set -euo pipefail
+          unset RUST_TEST_NOCAPTURE
+          mkdir -p "$RUNNER_TEMP/initialized-metadata-controls"
+          count=0
+          for spec in 'native_object_state_tests:: 24' 'initialized_log_manifest_tests:: 10' 'initialized_admission_tests:: 3'; do
+            read -r filter expected <<< "$spec"
+            log="$RUNNER_TEMP/initialized-metadata-controls/module-$count.log"
+            cargo test --locked --lib "$filter" -- --test-threads=1 --color never 2>&1 | tee "$log"
+            [ "$(grep -Fxc "running $expected tests" "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" = 1 ]
+            [ "$(grep -Ec "^test ([^ ]*::)?${filter}[^ ]+ \.\.\. ok$" "$log" || true)" = "$expected" ]
+            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = "$expected" ]
+            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+            [ "$(grep -Ec "^test result: ok\. $expected passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$" "$log" || true)" = 1 ]
+            count=$((count + 1))
+          done
+          [ "$count" = 3 ]
+      - name: Retain initialized metadata controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: initialized-metadata-controls
+          path: ${{ runner.temp }}/initialized-metadata-controls/
+          if-no-files-found: error
+      - name: Check module execution parser
+        run: python3 tools/test_verified_module.py
+      - name: Check checkpoint outcomes before storage controls
+        run: |
+          set -euo pipefail
+          python3 tools/run_verified_module.py --filter native_object_outcome_tests:: --minimum 14 --log /tmp/native-outcomes.log
+          python3 tools/run_verified_module.py --filter cluster::meta_snapshot_file::tests::native_journal:: --minimum 1 --log /tmp/native-journal.log
+      - name: Retain discovered checkpoint controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: discovered-checkpoint-controls
+          path: |
+            /tmp/native-outcomes.log
+            /tmp/native-outcomes.list
+            /tmp/native-outcomes.ignored.list
+            /tmp/native-journal.log
+            /tmp/native-journal.list
+            /tmp/native-journal.ignored.list
+      - name: Check physical metadata controls before storage controls
+        run: |
+          set -euo pipefail
+          python3 tools/run_verified_module.py --filter physical_member_binding_tests:: --minimum 7 --log /tmp/physical-bindings.log
+          python3 tools/run_verified_module.py --filter cluster::chunk_log_tests::physical_pinned_reader_tests:: --minimum 3 --log /tmp/physical-reader.log
+      - name: Retain physical module controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: physical-module-controls
+          path: |
+            /tmp/physical-bindings.log
+            /tmp/physical-bindings.list
+            /tmp/physical-bindings.ignored.list
+            /tmp/physical-reader.log
+            /tmp/physical-reader.list
+            /tmp/physical-reader.ignored.list
+      - name: Check object RPC admission before storage controls
+        run: |
+          set -euo pipefail
+          python3 tools/run_verified_module.py --filter native_object_commands::tests:: --minimum 6 --features metadata-consensus --log /tmp/native-object-rpc.log
+          python3 tools/run_verified_module.py --filter native_object_commands::publication_grant_tests:: --minimum 1 --features metadata-consensus --log /tmp/native-publication-grant.log
+          python3 tools/run_verified_module.py --filter native_object_client::lease_tests:: --minimum 5 --features metadata-consensus --log /tmp/native-writer-renewal.log
+      - name: Retain discovered object RPC controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: object-rpc-module-controls
+          path: |
+            /tmp/native-object-rpc.log
+            /tmp/native-object-rpc.list
+            /tmp/native-object-rpc.ignored.list
+            /tmp/native-publication-grant.log
+            /tmp/native-publication-grant.list
+            /tmp/native-publication-grant.ignored.list
+            /tmp/native-writer-renewal.log
+            /tmp/native-writer-renewal.list
+            /tmp/native-writer-renewal.ignored.list
+      - name: Check named guard discovery before storage controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset RUST_TEST_NOCAPTURE
+          for features in '' '--all-features'; do
+            cargo test --locked $features --lib repo_guard_tests::every_guard_the_workflow_pins_by_name_exists \
+              -- --exact --ignored --color never 2>&1 | tee /tmp/early-library-guard.log
+            grep -qx 'running 1 test' /tmp/early-library-guard.log
+            grep -qx 'test repo_guard_tests::every_guard_the_workflow_pins_by_name_exists ... ok' /tmp/early-library-guard.log
+            grep -q '^test result: ok. 1 passed; 0 failed; 0 ignored;' /tmp/early-library-guard.log
+          done
+      - name: Check bounded Star repair connections and retained scan progress
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE
+          mkdir -p "$RUNNER_TEMP/repair-connection-progress-controls"
+          check_result() {
+            local log="$1"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+          }
+          check_log() {
+            local t="$1" log="$2"
+            check_result "$log"
+            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+          }
+          count=0
+          for t in \
+            connection_cache::tests::connection_budget_releases_old_sockets_before_reconnect_and_reuses_recent_groups \
+            worker::retirement_poll_stops_after_the_first_blocked_step \
+            worker::retirement_poll_bounds_backlog_and_stops_when_idle \
+            worker::discovery_assigns_new_groups_once_without_moving_existing_groups
+          do
+            list="$RUNNER_TEMP/repair-connection-progress-controls/binary-$count.list"
+            cargo test --locked --all-features --bin star_repaird "$t" \
+              -- --exact --list --color never 2>&1 | tee "$list"
+            [ "$(grep -Fxc "$t: test" "$list" || true)" = 1 ]
+            [ "$(grep -Ec ': test$' "$list" || true)" = 1 ]
+            [ "$(grep -Fxc '1 test, 0 benchmarks' "$list" || true)" = 1 ]
+            log="$RUNNER_TEMP/repair-connection-progress-controls/binary-$count.log"
+            cargo test --locked --all-features --bin star_repaird "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            check_log "$t" "$log"
+            count=$((count + 1))
+          done
+          [ "$count" = 4 ]
+          t=star_auto_repair::worker_discovers_two_star_groups_and_repairs_after_metadata_failover
+          list="$RUNNER_TEMP/repair-connection-progress-controls/network-progress.list"
+          cargo test --locked --all-features --test network_metadata_consensus "$t" \
+            -- --exact --list --color never 2>&1 | tee "$list"
+          [ "$(grep -Fxc "$t: test" "$list" || true)" = 1 ]
+          [ "$(grep -Ec ': test$' "$list" || true)" = 1 ]
+          [ "$(grep -Fxc '1 test, 0 benchmarks' "$list" || true)" = 1 ]
+          log="$RUNNER_TEMP/repair-connection-progress-controls/network-progress.log"
+          cargo test --locked --all-features --test network_metadata_consensus "$t" \
+            -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+          check_result "$log"
+          # Child-process stderr may split the pretty test row before its final ok.
+          [ "$(grep -Fc "test $t ... " "$log" || true)" = 1 ]
+      - name: Retain repair connection and progress controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: repair-connection-progress-controls
+          path: ${{ runner.temp }}/repair-connection-progress-controls/
+          if-no-files-found: error
       - name: Check verified membership controller refresh
         shell: bash
         run: |
@@ -2395,7 +2545,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --lib native_object_state_tests:: -- --test-threads=1 2>&1 | tee /tmp/native-state.log
-          grep -q '^test result: ok. 18 passed' /tmp/native-state.log
+          grep -q '^test result: ok. 24 passed' /tmp/native-state.log
           cargo test --locked --lib initialized_log_manifest_tests:: -- --test-threads=1 2>&1 | tee /tmp/native-identities.log
           grep -q '^test result: ok. 10 passed' /tmp/native-identities.log
           cargo test --locked --lib initialized_admission_tests:: -- --test-threads=1 2>&1 | tee /tmp/native-admission.log
@@ -2403,17 +2553,13 @@ jobs:
       - name: native binary commands and checkpoint recovery
         run: |
           set -euo pipefail
-          cargo test --locked --lib native_object_outcome_tests:: -- --test-threads=1 2>&1 | tee /tmp/native-outcomes.log
-          grep -q '^test result: ok. 12 passed' /tmp/native-outcomes.log
-          cargo test --locked --lib cluster::meta_snapshot_file::tests::native_journal:: -- --test-threads=1 2>&1 | tee /tmp/native-journal.log
-          grep -q '^test result: ok. 1 passed' /tmp/native-journal.log
+          python3 tools/run_verified_module.py --filter native_object_outcome_tests:: --minimum 14 --log /tmp/native-outcomes.log
+          python3 tools/run_verified_module.py --filter cluster::meta_snapshot_file::tests::native_journal:: --minimum 1 --log /tmp/native-journal.log
       - name: physical metadata bindings and pinned readers
         run: |
           set -euo pipefail
-          cargo test --locked --lib physical_member_binding_tests:: -- --test-threads=1 2>&1 | tee /tmp/physical-bindings.log
-          grep -q '^test result: ok. 6 passed' /tmp/physical-bindings.log
-          cargo test --locked --lib cluster::chunk_log_tests::physical_pinned_reader_tests:: -- --test-threads=1 2>&1 | tee /tmp/physical-reader.log
-          grep -q '^test result: ok. 3 passed' /tmp/physical-reader.log
+          python3 tools/run_verified_module.py --filter physical_member_binding_tests:: --minimum 7 --log /tmp/physical-bindings.log
+          python3 tools/run_verified_module.py --filter cluster::chunk_log_tests::physical_pinned_reader_tests:: --minimum 3 --log /tmp/physical-reader.log
       - name: native append fanout shares canonical request payloads
         run: |
           set -euo pipefail
@@ -2426,12 +2572,9 @@ jobs:
       - name: native object RPC admission and binary receipts
         run: |
           set -euo pipefail
-          cargo test --locked --features metadata-consensus --lib native_object_commands::tests -- --test-threads=1 2>&1 | tee /tmp/native-object-rpc.log
-          grep -q '^test result: ok. 4 passed' /tmp/native-object-rpc.log
-          cargo test --locked --features metadata-consensus --lib native_object_commands::publication_grant_tests -- --test-threads=1 2>&1 | tee /tmp/native-publication-grant.log
-          grep -q '^test result: ok. 1 passed; 0 failed;' /tmp/native-publication-grant.log
-          cargo test --locked --features metadata-consensus --lib native_object_client::lease_tests:: -- --test-threads=1 2>&1 | tee /tmp/native-writer-renewal.log
-          grep -q '^test result: ok. 5 passed; 0 failed;' /tmp/native-writer-renewal.log
+          python3 tools/run_verified_module.py --filter native_object_commands::tests:: --minimum 6 --features metadata-consensus --log /tmp/native-object-rpc.log
+          python3 tools/run_verified_module.py --filter native_object_commands::publication_grant_tests:: --minimum 1 --features metadata-consensus --log /tmp/native-publication-grant.log
+          python3 tools/run_verified_module.py --filter native_object_client::lease_tests:: --minimum 5 --features metadata-consensus --log /tmp/native-writer-renewal.log
       - name: native object Raft batches restore uncommitted state
         run: |
           set -euo pipefail
@@ -2443,11 +2586,15 @@ jobs:
           unset RUST_TEST_NOCAPTURE
           cargo test --locked --features metadata-consensus --lib native_object_path_tests -- --test-threads=1 --color never 2>&1 | tee /tmp/native-object-processes.log
           log=/tmp/native-object-processes.log
-          [ "$(grep -Fxc 'running 9 tests' "$log" || true)" = 1 ]
-          [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 9 ]
+          [ "$(grep -Fxc 'running 18 tests' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 18 ]
           for name in \
             native_allocation_and_publication_fan_out_before_waiting_for_replies \
+            native_first_write_reconnects_after_a_probed_replica_restarts \
             native_object_stages_pins_and_data_only_appends_survive_six_process_restarts \
+            native_placement_publishes_to_the_healthy_group_during_drain \
+            native_publication_reconnects_after_a_lost_probe_reply \
+            native_publication_reconnects_after_a_sealed_write_replica_restarts \
             native_stage_prefixes_are_sealed_before_more_chunks_are_written \
             native_staged_write_reaches_every_member_before_waiting_for_any_acknowledgment \
             native_writer_renewal_keeps_original_attempts_across_process_restarts
@@ -2455,15 +2602,20 @@ jobs:
             [ "$(grep -Fxc "test cluster::meta_server::native_object_path_tests::$name ... ok" "$log" || true)" = 1 ]
           done
           for name in \
+            measure_native_partial_replacement \
             measure_native_publication_at_growing_catalogs \
             measure_native_publication_at_interleaved_catalogs \
+            native_checkpoint_recovers_pins_and_stages_across_leader_failover \
+            native_features_require_every_reader_before_activation \
+            native_names_share_writes_and_pins_through_metadata_restart \
             native_object_process_node \
+            native_partial_replacement_publishes_only_changed_chunks \
             native_sealed_publication_falls_back_with_one_legacy_replica
           do
             [ "$(grep -Fc "test cluster::meta_server::native_object_path_tests::$name ... ignored" "$log" || true)" = 1 ]
           done
           [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
-          [ "$(grep -Ec '^test result: ok\. 5 passed; 0 failed; 4 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test result: ok\. 9 passed; 0 failed; 9 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
       - name: retain initialized object process controls
         if: always()
         uses: actions/upload-artifact@v4
@@ -2478,10 +2630,16 @@ jobs:
       - name: physical storage authority and recovery
         run: |
           set -euo pipefail
-          cargo test --locked --lib cluster::native_storage_authority::tests:: -- --test-threads=1 2>&1 | tee /tmp/storage-authority.log
-          grep -q '^test result: ok. 15 passed; 0 failed; 0 ignored;' /tmp/storage-authority.log
-          cargo test --locked --lib cluster::chunk_log_tests::storage_incarnation_tests:: -- --test-threads=1 2>&1 | tee /tmp/storage-incarnation.log
-          grep -q '^test result: ok. 1 passed' /tmp/storage-incarnation.log
+          python3 tools/run_verified_module.py --filter cluster::native_storage_authority::tests:: --minimum 17 --log /tmp/storage-authority.log
+          python3 tools/run_verified_module.py --filter cluster::chunk_log_tests::storage_incarnation_tests:: --minimum 1 --log /tmp/storage-incarnation.log
+      - name: Retain storage authority discovery controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: storage-authority-discovery-controls
+          path: |
+            /tmp/storage-authority.log*
+            /tmp/storage-incarnation.log*
       - name: per-member initialization survives read repair and restart
         run: |
           set -euo pipefail
