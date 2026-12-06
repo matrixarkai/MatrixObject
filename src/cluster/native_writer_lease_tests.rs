@@ -262,3 +262,190 @@ fn only_the_opening_client_renews_its_data_writer() {
     original.renew_writer(&mut writer, 60_000).unwrap();
     assert_eq!(original.metadata_position().unwrap(), before + 1);
 }
+
+fn tail_identity(writer: &NativeTailWriter, tag: u8, length: usize) -> AppendIdentity {
+    AppendIdentity { object_incarnation: writer.incarnation, attempt_id: [tag; 16],
+        request_offset: writer.length(), request_length: length as u64 }
+}
+
+fn member_probes(writer: &NativeTailWriter, endpoints: &[String]) -> Vec<LogOpReply> {
+    endpoints.iter().enumerate().map(|(index, endpoint)| {
+        let mut client = RemoteReplicaClient::connect(endpoint, &writer.options).unwrap();
+        client.log_call(LogOpRequest::publication_probe(writer.binding.volume_id,
+            writer.binding.chunk_id, writer.binding.generation)
+            .for_storage(writer.binding.storage_incarnations[index], writer.binding.initializations[index])).unwrap()
+    }).collect()
+}
+
+#[test]
+fn an_issued_tail_seals_its_exact_prefix_on_all_members_without_publishing_metadata() {
+    let cluster = Cluster::new();
+    let (mut client, mut log) = writer(&cluster, "owned-tail-seal", 81);
+    let data = vec![7; 4096];
+    let identity = tail_identity(&log, 81, data.len());
+    let end = log.append(&data, identity).unwrap();
+    let metadata_before = client.metadata_position().unwrap();
+    let expected_binding = log.binding.clone();
+    let receipt = log.seal().unwrap();
+    assert_eq!(receipt.length(), end);
+    assert_eq!(receipt.physical_binding(), &expected_binding);
+    assert_eq!(receipt.object_identity().0, "bucket");
+    assert_eq!(receipt.object_identity().1, "owned-tail-seal");
+    let receipt_address = receipt as *const NativeSealedTail;
+    assert_eq!(log.seal().unwrap() as *const NativeSealedTail, receipt_address);
+    assert_eq!(client.metadata_position().unwrap(), metadata_before);
+    let late = tail_identity(&log, 82, 4);
+    assert!(log.append(b"late", late).is_err());
+    assert!(log.pending_identity().is_none());
+    for reply in member_probes(&log, &log.group.api_endpoints) {
+        assert!(reply.sealed);
+        assert_eq!((reply.length, reply.durable_length, reply.published_length), (end, end, end));
+        assert_eq!(reply.epoch, expected_binding.writer_epoch);
+        assert_eq!(reply.crc, log.seal().unwrap().footer().crc);
+    }
+    let pinned = client.pin("bucket", "owned-tail-seal", 30_000).unwrap();
+    assert_eq!(client.length(&pinned).unwrap(), end);
+    let mut expected = b"init".to_vec();
+    expected.extend_from_slice(&data);
+    assert_eq!(client.read_range(&pinned, 0, expected.len()).unwrap(), expected);
+    client.close_pin(&pinned).unwrap();
+    let (_, mut peer) = writer(&cluster, "owned-tail-seal-peer", 83);
+    let identity = tail_identity(&peer, 83, 4);
+    assert_eq!(peer.append(b"peer", identity).unwrap(), 8);
+}
+
+#[test]
+fn a_partial_seal_reply_stops_appends_and_retries_the_same_member_bound_tail() {
+    let cluster = Cluster::new();
+    let (_client, mut log) = writer(&cluster, "lost-tail-seal", 84);
+    let identity = tail_identity(&log, 84, 7);
+    let end = log.append(b"settled", identity).unwrap();
+    let endpoints = log.group.api_endpoints.clone();
+    let original_binding = log.binding.clone();
+    let proxy = crate::cluster::chunk_log_tests::FaultProxy::new(
+        endpoints[2].clone(), crate::cluster::log_op::OP_SEAL, true);
+    log.group.api_endpoints[2] = proxy.addr.clone();
+    log.clients[2] = None;
+    assert!(matches!(log.seal(), Err(NativeObjectError::Unknown(_))));
+    assert!(matches!(log.seal_state, TailSealState::Sealing));
+    let late = tail_identity(&log, 85, 4);
+    assert!(log.append(b"late", late).is_err());
+    assert!(log.pending_identity().is_none());
+    assert_eq!(log.length(), end);
+    assert!(member_probes(&log, &endpoints).iter().all(|reply| reply.sealed));
+    log.group.api_endpoints = endpoints;
+    log.clients = std::array::from_fn(|_| None);
+    let receipt = log.seal().unwrap();
+    assert_eq!(receipt.physical_binding(), &original_binding);
+    assert_eq!(receipt.length(), end);
+    assert_eq!(proxy.operations.lock().unwrap().iter()
+        .filter(|operation| **operation == crate::cluster::log_op::OP_SEAL).count(), 1);
+}
+
+#[test]
+fn sealing_does_not_discard_or_adopt_an_unsettled_original_append() {
+    let cluster = Cluster::new();
+    let (_client, mut log) = writer(&cluster, "pending-tail-seal", 86);
+    let identity = tail_identity(&log, 86, 7);
+    let endpoints = log.group.api_endpoints.clone();
+    let proxy = crate::cluster::chunk_log_tests::FaultProxy::new(
+        endpoints[2].clone(), crate::cluster::log_op::OP_APPEND, true);
+    log.group.api_endpoints[2] = proxy.addr.clone();
+    log.clients[2] = None;
+    assert!(matches!(log.append(b"settled", identity), Err(NativeObjectError::Unknown(_))));
+    assert!(matches!(log.seal(), Err(NativeObjectError::Unknown(_))));
+    assert_eq!(log.pending_identity(), Some(identity));
+    assert!(matches!(log.seal_state, TailSealState::Open));
+    assert!(member_probes(&log, &endpoints).iter().all(|reply| !reply.sealed));
+    assert_eq!(proxy.operations.lock().unwrap().iter()
+        .filter(|operation| **operation == crate::cluster::log_op::OP_SEAL).count(), 0);
+    log.group.api_endpoints = endpoints;
+    log.clients = std::array::from_fn(|_| None);
+    let end = log.append(b"settled", identity).unwrap();
+    assert_eq!(log.seal().unwrap().length(), end);
+}
+
+#[test]
+fn native_tail_seals_reach_all_members_before_waiting_for_any_reply() {
+    let cluster = Cluster::new();
+    let (_client, mut log) = writer(&cluster, "fanout-tail-seal", 87);
+    let identity = tail_identity(&log, 87, 7);
+    let end = log.append(b"settled", identity).unwrap();
+    let gate = std::sync::Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
+    let proxies: Vec<_> = log.group.api_endpoints.iter().map(|endpoint|
+        crate::cluster::chunk_log_tests::FaultProxy::with_operation_gate(endpoint.clone(), 0, false,
+            Some(std::sync::Arc::clone(&gate)), crate::cluster::log_op::OP_SEAL)).collect();
+    log.group.api_endpoints = proxies.iter().map(|proxy| proxy.addr.clone()).collect();
+    log.clients = std::array::from_fn(|_| None);
+    assert_eq!(log.seal().unwrap().length(), end);
+    assert_eq!(*gate.0.lock().unwrap(), 3);
+    assert!(proxies.iter().all(|proxy| proxy.operations.lock().unwrap().iter()
+        .filter(|operation| **operation == crate::cluster::log_op::OP_SEAL).count() == 1));
+}
+
+#[test]
+fn an_expired_grant_cannot_start_a_native_tail_seal() {
+    let cluster = Cluster::new();
+    let (_client, mut log) = writer(&cluster, "expired-tail-seal", 88);
+    log.deadline = Instant::now();
+    assert!(matches!(log.seal(), Err(NativeObjectError::Unknown(_))));
+    assert!(matches!(log.seal_state, TailSealState::Open));
+    assert!(member_probes(&log, &log.group.api_endpoints).iter().all(|reply| !reply.sealed));
+}
+
+#[test]
+fn an_uncertain_tail_seal_retries_after_all_owned_processes_restart() {
+    let mut cluster = Cluster::new();
+    let (mut client, mut log) = writer(&cluster, "restarted-tail-seal", 89);
+    client.renew_writer(&mut log, 60_000).unwrap();
+    let payload = vec![0x67; 8192];
+    let identity = tail_identity(&log, 89, payload.len());
+    let end = log.append(&payload, identity).unwrap();
+    let endpoints = log.group.api_endpoints.clone();
+    let binding = log.binding.clone();
+    let lease = log.lease.clone();
+    let proxy = crate::cluster::chunk_log_tests::FaultProxy::new(
+        endpoints[2].clone(), crate::cluster::log_op::OP_SEAL, true);
+    log.group.api_endpoints[2] = proxy.addr.clone();
+    log.clients[2] = None;
+    assert!(matches!(log.seal(), Err(NativeObjectError::Unknown(_))));
+    assert!(matches!(log.seal_state, TailSealState::Sealing));
+    assert!(log.pending_identity().is_none());
+    assert!(member_probes(&log, &endpoints).iter().all(|reply| reply.sealed));
+    assert_eq!(proxy.operations.lock().unwrap().iter()
+        .filter(|operation| **operation == crate::cluster::log_op::OP_SEAL).count(), 1);
+    log.group.api_endpoints = endpoints;
+    log.clients = std::array::from_fn(|_| None);
+    cluster.restart_owned_processes_for_tail_control();
+    assert!(Instant::now() < log.deadline, "the original grant expired during fixture restart");
+    let recovered = member_probes(&log, &log.group.api_endpoints);
+    assert_eq!(recovered.len(), 3);
+    for (index, reply) in recovered.iter().enumerate() {
+        check_member(reply, binding.storage_incarnations[index], binding.initializations[index],
+            binding.writer_epoch).unwrap();
+        assert!(reply.sealed);
+        assert_eq!((reply.length, reply.durable_length, reply.published_length), (end, end, end));
+    }
+    let receipt = log.seal().unwrap();
+    assert_eq!(receipt.physical_binding(), &binding);
+    assert_eq!(receipt.length(), end);
+    for reply in &recovered {
+        assert_eq!(reply.crc, receipt.footer().crc);
+        assert_eq!(reply.sha256, receipt.footer().sha256);
+    }
+    assert_eq!(log.lease, lease);
+    let late = tail_identity(&log, 90, 4);
+    assert!(log.append(b"late", late).is_err());
+    let mut reopened = cluster.client();
+    let metadata_before = reopened.metadata_position().unwrap();
+    let pinned = reopened.pin("bucket", "restarted-tail-seal", 30_000).unwrap();
+    assert_eq!(reopened.length(&pinned).unwrap(), end);
+    let mut expected = b"init".to_vec();
+    expected.extend_from_slice(&payload);
+    assert_eq!(reopened.read_range(&pinned, 0, expected.len()).unwrap(), expected);
+    reopened.close_pin(&pinned).unwrap();
+    assert!(reopened.metadata_position().unwrap() > metadata_before);
+    let (_, mut peer) = writer(&cluster, "restart-seal-peer", 91);
+    let identity = tail_identity(&peer, 91, 4);
+    assert_eq!(peer.append(b"peer", identity).unwrap(), 8);
+}
