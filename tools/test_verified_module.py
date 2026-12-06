@@ -45,10 +45,16 @@ class ModuleControls(unittest.TestCase):
     def test_exact_set_passes_and_capture_is_forced(self):
         names, calls = self.call(self.good())
         self.assertEqual(names, set(self.names))
-        self.assertEqual(calls[0][-6:], ['--', '--list', '--format', 'terse', '--color', 'never'])
+        self.assertEqual(calls[0][-4:], ['--', '--list', '--color', 'never'])
         self.assertIn('--ignored', calls[1])
         self.assertIn('--test-threads=1', calls[2])
         self.assertTrue(all('--locked' in c and '--lib' in c for c in calls))
+
+    def test_both_listings_keep_the_default_summary_format(self):
+        _, calls = self.call(self.good())
+        for command in calls[:2]:
+            self.assertIn('--list', command)
+            self.assertNotIn('--format', command)
 
     def test_added_controls_all_execute(self):
         names = self.names + ['owner::tests::added']
