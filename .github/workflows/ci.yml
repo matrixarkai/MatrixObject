@@ -256,6 +256,27 @@ jobs:
             /tmp/physical-reader.log
             /tmp/physical-reader.list
             /tmp/physical-reader.ignored.list
+      - name: Check object RPC admission before storage controls
+        run: |
+          set -euo pipefail
+          python3 tools/run_verified_module.py --filter native_object_commands::tests --minimum 6 --features metadata-consensus --log /tmp/native-object-rpc.log
+          python3 tools/run_verified_module.py --filter native_object_commands::publication_grant_tests --minimum 1 --features metadata-consensus --log /tmp/native-publication-grant.log
+          python3 tools/run_verified_module.py --filter native_object_client::lease_tests:: --minimum 5 --features metadata-consensus --log /tmp/native-writer-renewal.log
+      - name: Retain discovered object RPC controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: object-rpc-module-controls
+          path: |
+            /tmp/native-object-rpc.log
+            /tmp/native-object-rpc.list
+            /tmp/native-object-rpc.ignored.list
+            /tmp/native-publication-grant.log
+            /tmp/native-publication-grant.list
+            /tmp/native-publication-grant.ignored.list
+            /tmp/native-writer-renewal.log
+            /tmp/native-writer-renewal.list
+            /tmp/native-writer-renewal.ignored.list
       - name: Check named guard discovery before storage controls
         shell: bash
         run: |
@@ -2550,12 +2571,9 @@ jobs:
       - name: native object RPC admission and binary receipts
         run: |
           set -euo pipefail
-          cargo test --locked --features metadata-consensus --lib native_object_commands::tests -- --test-threads=1 2>&1 | tee /tmp/native-object-rpc.log
-          grep -q '^test result: ok. 4 passed' /tmp/native-object-rpc.log
-          cargo test --locked --features metadata-consensus --lib native_object_commands::publication_grant_tests -- --test-threads=1 2>&1 | tee /tmp/native-publication-grant.log
-          grep -q '^test result: ok. 1 passed; 0 failed;' /tmp/native-publication-grant.log
-          cargo test --locked --features metadata-consensus --lib native_object_client::lease_tests:: -- --test-threads=1 2>&1 | tee /tmp/native-writer-renewal.log
-          grep -q '^test result: ok. 5 passed; 0 failed;' /tmp/native-writer-renewal.log
+          python3 tools/run_verified_module.py --filter native_object_commands::tests --minimum 6 --features metadata-consensus --log /tmp/native-object-rpc.log
+          python3 tools/run_verified_module.py --filter native_object_commands::publication_grant_tests --minimum 1 --features metadata-consensus --log /tmp/native-publication-grant.log
+          python3 tools/run_verified_module.py --filter native_object_client::lease_tests:: --minimum 5 --features metadata-consensus --log /tmp/native-writer-renewal.log
       - name: native object Raft batches restore uncommitted state
         run: |
           set -euo pipefail
