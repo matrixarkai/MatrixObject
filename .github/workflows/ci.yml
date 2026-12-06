@@ -239,6 +239,23 @@ jobs:
             /tmp/native-journal.log
             /tmp/native-journal.list
             /tmp/native-journal.ignored.list
+      - name: Check physical metadata controls before storage controls
+        run: |
+          set -euo pipefail
+          python3 tools/run_verified_module.py --filter physical_member_binding_tests:: --minimum 7 --log /tmp/physical-bindings.log
+          python3 tools/run_verified_module.py --filter cluster::chunk_log_tests::physical_pinned_reader_tests:: --minimum 3 --log /tmp/physical-reader.log
+      - name: Retain physical module controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: physical-module-controls
+          path: |
+            /tmp/physical-bindings.log
+            /tmp/physical-bindings.list
+            /tmp/physical-bindings.ignored.list
+            /tmp/physical-reader.log
+            /tmp/physical-reader.list
+            /tmp/physical-reader.ignored.list
       - name: Check named guard discovery before storage controls
         shell: bash
         run: |
@@ -2519,10 +2536,8 @@ jobs:
       - name: physical metadata bindings and pinned readers
         run: |
           set -euo pipefail
-          cargo test --locked --lib physical_member_binding_tests:: -- --test-threads=1 2>&1 | tee /tmp/physical-bindings.log
-          grep -q '^test result: ok. 6 passed' /tmp/physical-bindings.log
-          cargo test --locked --lib cluster::chunk_log_tests::physical_pinned_reader_tests:: -- --test-threads=1 2>&1 | tee /tmp/physical-reader.log
-          grep -q '^test result: ok. 3 passed' /tmp/physical-reader.log
+          python3 tools/run_verified_module.py --filter physical_member_binding_tests:: --minimum 7 --log /tmp/physical-bindings.log
+          python3 tools/run_verified_module.py --filter cluster::chunk_log_tests::physical_pinned_reader_tests:: --minimum 3 --log /tmp/physical-reader.log
       - name: native append fanout shares canonical request payloads
         run: |
           set -euo pipefail
