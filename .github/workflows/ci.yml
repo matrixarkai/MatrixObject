@@ -193,13 +193,47 @@ jobs:
           cargo test --locked --all-features --lib cluster::meta_consensus::tests::catalog_batches -- --test-threads=1 | tee /tmp/catalog-batches.log
           grep -q 'test result: ok. 4 passed' /tmp/catalog-batches.log
       - name: Check bounded Star repair connections and retained scan progress
+        timeout-minutes: 15
         shell: bash
         run: |
-          set -o pipefail
-          cargo test --locked --all-features --bin star_repaird | tee /tmp/repair-connections.log
-          grep -q 'test result: ok. 1 passed' /tmp/repair-connections.log
-          cargo test --locked --all-features --test network_metadata_consensus star_auto_repair::worker_discovers_two_star_groups_and_repairs_after_metadata_failover -- --exact | tee /tmp/repair-progress.log
-          grep -q 'test result: ok. 1 passed' /tmp/repair-progress.log
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE
+          mkdir -p "$RUNNER_TEMP/repair-connection-progress-controls"
+          check_log() {
+            local t="$1" log="$2"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+          }
+          count=0
+          for t in \
+            connection_cache::tests::connection_budget_releases_old_sockets_before_reconnect_and_reuses_recent_groups \
+            worker::retirement_poll_stops_after_the_first_blocked_step \
+            worker::retirement_poll_bounds_backlog_and_stops_when_idle
+          do
+            log="$RUNNER_TEMP/repair-connection-progress-controls/binary-$count.log"
+            cargo test --locked --all-features --bin star_repaird "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            check_log "$t" "$log"
+            count=$((count + 1))
+          done
+          [ "$count" = 3 ]
+          t=star_auto_repair::worker_discovers_two_star_groups_and_repairs_after_metadata_failover
+          log="$RUNNER_TEMP/repair-connection-progress-controls/network-progress.log"
+          cargo test --locked --all-features --test network_metadata_consensus "$t" \
+            -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+          check_log "$t" "$log"
+      - name: Retain repair connection and progress controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: repair-connection-progress-controls
+          path: ${{ runner.temp }}/repair-connection-progress-controls/
+          if-no-files-found: error
       - name: Check verified membership controller refresh
         shell: bash
         run: |
