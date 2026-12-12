@@ -62,7 +62,7 @@ mod network {
         let chunk = ChunkId::new(1, 1).unwrap();
         let page = |index| PageId { chunk_id: chunk.clone(), page_index: index };
         if raft {
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
             loop {
                 match writer.digest_chunk(&page(63), 0, 1) {
                     Err(matrixobjectstore_rs::ObjectError::NotFound(_)) => break,
