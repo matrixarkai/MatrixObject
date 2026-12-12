@@ -153,7 +153,62 @@ pub fn verify_range(
     first_page: u64,
     pages: &[&[u8]],
 ) -> Result<(), IntegrityError> {
-    if page_bytes == 0 || extent_length == 0 || digest.len() != DIGEST_BYTES || pages.is_empty() {
+    verify_range_inner(digest, digest_page, extent_length, page_bytes, first_page, RangePages::Bytes(pages))
+}
+
+/// A fresh page observation from a confirmed digest read, not a retention or publication token.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageRangeDigest {
+    pub length: u64,
+    pub sha256: [u8; DIGEST_BYTES],
+}
+
+/// Verify confirmed page observations against the same extent commitment used by byte reads.
+/// The caller must obtain fresh observations from the owning storage route; cached digests do
+/// not establish current integrity. This function grants no namespace or source lifetime.
+pub fn verify_range_digests(
+    digest: &[u8],
+    digest_page: Option<&[u8]>,
+    extent_length: u64,
+    page_bytes: u64,
+    first_page: u64,
+    pages: &[PageRangeDigest],
+) -> Result<(), IntegrityError> {
+    verify_range_inner(digest, digest_page, extent_length, page_bytes, first_page, RangePages::Digests(pages))
+}
+
+enum RangePages<'a> {
+    Bytes(&'a [&'a [u8]]),
+    Digests(&'a [PageRangeDigest]),
+}
+
+impl RangePages<'_> {
+    fn len(&self) -> usize {
+        match self { Self::Bytes(pages) => pages.len(), Self::Digests(pages) => pages.len() }
+    }
+
+    fn length(&self, index: usize) -> Result<usize, IntegrityError> {
+        match self {
+            Self::Bytes(pages) => Ok(pages[index].len()),
+            Self::Digests(pages) => usize::try_from(pages[index].length)
+                .map_err(|_| IntegrityError::Geometry("page length exceeds address space")),
+        }
+    }
+
+    fn digest(&self, index: usize) -> [u8; DIGEST_BYTES] {
+        match self { Self::Bytes(pages) => sha256(pages[index]), Self::Digests(pages) => pages[index].sha256 }
+    }
+}
+
+fn verify_range_inner(
+    digest: &[u8],
+    digest_page: Option<&[u8]>,
+    extent_length: u64,
+    page_bytes: u64,
+    first_page: u64,
+    pages: RangePages<'_>,
+) -> Result<(), IntegrityError> {
+    if page_bytes == 0 || extent_length == 0 || digest.len() != DIGEST_BYTES || pages.len() == 0 {
         return Err(IntegrityError::Geometry("a read names an extent, a page size and pages"));
     }
     let total = data_pages(extent_length, page_bytes);
@@ -177,11 +232,11 @@ pub fn verify_range(
         if digest_page.is_some() {
             return Err(IntegrityError::UnexpectedDigestPage);
         }
-        let page = pages[0];
-        if page.len() != expected_len(0) {
-            return Err(IntegrityError::PageLength { page: 0, expected: expected_len(0), found: page.len() });
+        let length = pages.length(0)?;
+        if length != expected_len(0) {
+            return Err(IntegrityError::PageLength { page: 0, expected: expected_len(0), found: length });
         }
-        if sha256(page).as_slice() != digest {
+        if pages.digest(0).as_slice() != digest {
             return Err(IntegrityError::PageMismatch { page: 0 });
         }
         return Ok(());
@@ -194,13 +249,14 @@ pub fn verify_range(
     if sha256(digest_page).as_slice() != digest {
         return Err(IntegrityError::DigestPageMismatch);
     }
-    for (offset, page) in pages.iter().enumerate() {
+    for offset in 0..pages.len() {
         let index = first_page + offset as u64;
-        if page.len() != expected_len(index) {
-            return Err(IntegrityError::PageLength { page: index, expected: expected_len(index), found: page.len() });
+        let length = pages.length(offset)?;
+        if length != expected_len(index) {
+            return Err(IntegrityError::PageLength { page: index, expected: expected_len(index), found: length });
         }
         let at = index as usize * DIGEST_BYTES;
-        if sha256(page).as_slice() != &digest_page[at..at + DIGEST_BYTES] {
+        if pages.digest(offset).as_slice() != &digest_page[at..at + DIGEST_BYTES] {
             return Err(IntegrityError::PageMismatch { page: index });
         }
     }
