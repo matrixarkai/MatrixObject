@@ -27,6 +27,31 @@ impl ChunkWriteFailure {
 }
 
 impl RemoteGroupClient {
+    fn digest_pages(
+        &mut self,
+        pages: &[(crate::PageId, u64, u64)],
+    ) -> Result<Vec<crate::chunk_integrity::PageRangeDigest>, ObjectError> {
+        let observed = match self {
+            Self::Raft(client) if pages.iter().all(|(_, _, length)| *length <= 1024 * 1024) => {
+                client.digest_chunks_pipelined(pages)?
+                    .into_iter()
+                    .map(|(_, length, sha256)| crate::chunk_integrity::PageRangeDigest { length, sha256 })
+                    .collect::<Vec<_>>()
+            }
+            // Other routes retain their normal confirmed byte-read semantics.
+            _ => self.read_pages(pages)?.into_iter().map(|read| {
+                crate::chunk_integrity::PageRangeDigest {
+                    length: read.data.len() as u64,
+                    sha256: crate::chunk_integrity::sha256(&read.data),
+                }
+            }).collect(),
+        };
+        if observed.len() != pages.len() {
+            return Err(ObjectError::Corruption("a digest read returned a different number of pages".into()));
+        }
+        Ok(observed)
+    }
+
     /// Read whole or partial pages with no digest expected: the caller verifies what comes back.
     pub(super) fn read_pages(
         &mut self,
@@ -565,6 +590,57 @@ impl RemoteMetaClient {
             )?;
         }
         Ok(out)
+    }
+
+    /// Check current page integrity without returning the requested object's payload.
+    /// This checks a supplied manifest, not its current catalog membership, and grants no
+    /// retention, durability-completion or publication authority. Callers keep their own leases.
+    pub fn verify_chunk_object_range(
+        &mut self,
+        manifest: &crate::chunk_manifest::ChunkManifest,
+        offset: u64,
+        length: u64,
+        options: &ObjectWriteOptions,
+    ) -> Result<(), ObjectError> {
+        self.check_operation_deadline()?;
+        manifest.validate()?;
+        let page_bytes = manifest.page_bytes;
+        for read in crate::chunk_object::plan_read(manifest, offset, length)? {
+            self.check_operation_deadline()?;
+            let extent = &manifest.extents[read.extent];
+            let route = self.read_chunk_routes(std::slice::from_ref(&extent.group))?
+                .pop().ok_or_else(|| ObjectError::Corruption("group route missing".into()))?;
+            let mut client = match self.take_group_connection(&extent.group, &route, &options.replica) {
+                Some(client) => client,
+                None => connect_group(&route, &options.replica)?,
+            };
+            let total = crate::chunk_integrity::data_pages(extent.length, page_bytes);
+            let chunk = crate::ChunkId::new(extent.volume_id, extent.chunk_id)?;
+            let base = extent.chunk_offset / page_bytes;
+            let page_id = |local| crate::PageId { chunk_id: chunk.clone(), page_index: base + local };
+            let digest_page = if read.digest_page {
+                let mut result = client.read_pages(&[(page_id(total), 0,
+                    total * crate::chunk_integrity::DIGEST_BYTES as u64)])?;
+                Some(result.pop().ok_or_else(|| ObjectError::Corruption("digest page missing".into()))?.data)
+            } else { None };
+            let mut observed = Vec::with_capacity(read.pages as usize);
+            // Digest RPCs accept at most eight pages; byte-read fallbacks may be narrower.
+            let limit = client.read_batch_limit().min(8).max(1);
+            let requests: Vec<_> = (read.first_page..read.first_page + read.pages).map(|local| {
+                let length = if local + 1 == total { extent.length - local * page_bytes } else { page_bytes };
+                (page_id(local), 0, length)
+            }).collect();
+            for batch in requests.chunks(limit) {
+                self.check_operation_deadline()?;
+                observed.extend(client.digest_pages(batch)?);
+            }
+            crate::chunk_integrity::verify_range_digests(
+                &extent.digest, digest_page.as_deref(), extent.length, page_bytes,
+                read.first_page, &observed,
+            ).map_err(|error| error.into_object_error())?;
+            self.cache_group_connection(extent.group.clone(), route, client);
+        }
+        Ok(())
     }
 
     /// Read a whole chunk object: its manifest and its verified bytes. A deleted or never-published

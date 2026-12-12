@@ -1,0 +1,37 @@
+name: Chunk range integrity
+on:
+  pull_request:
+    paths:
+      - src/chunk_integrity.rs
+      - src/cluster/chunk_object_client.rs
+      - tests/chunk_range_verification.rs
+      - tests/chunk_range_network.rs
+      - .github/workflows/chunk-range-verification.yml
+  workflow_dispatch:
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89
+      - name: Run integrity controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --test chunk_range_verification -- --list | tee selectors.log
+          test "$(grep -c ': test$' selectors.log)" = 3
+          cargo test --locked --test chunk_range_verification -- --test-threads=1 | tee results.log
+          grep -E '^test result: ok\. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;' results.log
+      - name: Run confirmed-read transport controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --features chunk-consensus --test chunk_range_network -- --list | tee network-selectors.log
+          test "$(grep -c ': test$' network-selectors.log)" = 2
+          cargo test --locked --features chunk-consensus --test chunk_range_network -- --test-threads=1 | tee network-results.log
+          grep -E '^test result: ok\. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;' network-results.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: chunk-range-integrity
+          path: '*.log'
