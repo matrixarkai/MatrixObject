@@ -651,6 +651,42 @@ impl RemoteMetaClient {
         self.verify_chunk_object_range(receipt.manifest(), offset, length, options)
     }
 
+    /// Verify original append bytes while the current key still retains their
+    /// exact published prefix. `false` requires the caller's checked fallback;
+    /// it never certifies a replaced or removed source. Source leases are still
+    /// required across this observation and any later use.
+    pub fn verify_current_chunk_append_range(
+        &mut self,
+        receipt: &ChunkAppendReceipt,
+        bucket: &str,
+        key: &str,
+        offset: u64,
+        length: u64,
+        options: &ObjectWriteOptions,
+    ) -> Result<bool, ObjectError> {
+        self.check_operation_deadline()?;
+        receipt.check_range(bucket, key, offset, length)?;
+        if !self.current_append_prefix(receipt)? {
+            return Ok(false);
+        }
+        self.verify_chunk_object_range(receipt.manifest(), offset, length, options)?;
+        self.current_append_prefix(receipt)
+    }
+
+    fn current_append_prefix(&mut self, receipt: &ChunkAppendReceipt) -> Result<bool, ObjectError> {
+        let original = receipt.manifest();
+        let current = match self.read_chunk_manifest(&original.bucket, &original.key) {
+            Ok(current) => current,
+            Err(ObjectError::NotFound(_)) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        current.validate()?;
+        Ok(!current.deleted && current.bucket == original.bucket && current.key == original.key
+            && current.format_version == original.format_version && current.kind == original.kind
+            && current.page_bytes == original.page_bytes && current.generation >= original.generation
+            && current.length >= original.length && current.extents.starts_with(&original.extents))
+    }
+
     /// Check current page integrity without returning the requested object's payload.
     /// This checks a supplied manifest, not its current catalog membership, and grants no
     /// retention, durability-completion or publication authority. Callers keep their own leases.

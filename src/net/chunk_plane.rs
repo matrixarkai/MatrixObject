@@ -127,8 +127,7 @@ impl ObjectPlane for ChunkPlane {
             return Ok(false);
         };
         let options = self.write_options();
-        self.client.verify_chunk_append_range(receipt, bucket, key, offset, length, &options)?;
-        Ok(true)
+        self.client.verify_current_chunk_append_range(receipt, bucket, key, offset, length, &options)
     }
 
     fn read_manifest(&mut self, bucket: &str, key: &str) -> Result<ObjectManifest, ObjectError> {
