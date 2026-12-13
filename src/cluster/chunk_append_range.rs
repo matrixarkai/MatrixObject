@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 MatrixArkAI
 
 const APPEND_RANGE_MAGIC: &[u8; 4] = b"MOA1";
 
