@@ -177,6 +177,13 @@ mod network {
         assert!(sdk.verify_append_observation(original.as_ref(), "door", 4, 6).unwrap());
         client.verify_chunk_append_range(&original, "bucket", "door", 4, 6, &object_options).unwrap();
         assert_eq!(sdk.get("door").unwrap(), b"seedbridgenext");
+        let current = client.read_chunk_manifest("bucket", "door").unwrap();
+        let replacement = vec![19; current.length as usize];
+        client.write_chunk_object("bucket", "door", Some(&current), &replacement, &object_options, 4096).unwrap();
+        assert_eq!(sdk.get("door").unwrap(), replacement);
+        client.verify_chunk_append_range(&original, "bucket", "door", 4, 6, &object_options).unwrap();
+        assert!(!sdk.verify_append_observation(original.as_ref(), "door", 4, 6).unwrap(),
+            "old pages being intact must not certify a key that now names different pages");
     }
 
     #[test]
