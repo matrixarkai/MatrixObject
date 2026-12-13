@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
 
-use crate::transport::{Reply, Transport, TransportError};
+use crate::transport::{AppendObservation, Reply, Transport, TransportError};
 use crate::wire::{
     classify_append_status, AppendStatus, AttemptId, Resolution, ResolveRequest, ATTEMPT_HEADER,
     OBJECT_SIZE_HEADER, RESOLUTION_HEADER, WRITE_OFFSET_HEADER,
@@ -513,6 +513,39 @@ impl<T: Transport> S3Client<T> {
     /// back to decide: two writers that append identical bytes at one offset leave one copy, and a
     /// comparison would tell both that theirs landed.
     pub fn append(&self, key: &str, bytes: &[u8]) -> Result<AppendReceipt, ClientError> {
+        self.append_inner(key, bytes, false).map(|(receipt, _)| receipt)
+    }
+
+    /// Append with optional evidence from the directly acknowledged operation.
+    /// A resolved lost reply returns the normal receipt but no observation;
+    /// callers must retain their checked fallback for that case.
+    pub fn append_with_observation(
+        &self,
+        key: &str,
+        bytes: &[u8],
+    ) -> Result<(AppendReceipt, Option<AppendObservation>), ClientError> {
+        self.append_inner(key, bytes, true)
+    }
+
+    /// Validate a range with fresh producer reads. Unsupported transports return
+    /// `false`; errors must not be treated as a successful fallback verification.
+    pub fn verify_append_observation(
+        &self,
+        observation: &(dyn std::any::Any + Send + Sync),
+        key: &str,
+        offset: u64,
+        length: u64,
+    ) -> Result<bool, ClientError> {
+        self.object_target(key)?;
+        Ok(self.transport.verify_append_observation(observation, &self.bucket, key, offset, length)?)
+    }
+
+    fn append_inner(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        observe: bool,
+    ) -> Result<(AppendReceipt, Option<AppendObservation>), ClientError> {
         let bytes_written = bytes.len() as u64;
         let mut last_failure: Option<ClientError> = None;
         let mut unsettled: Option<(u64, AttemptId)> = None;
@@ -524,7 +557,7 @@ impl<T: Transport> S3Client<T> {
         for attempt in 0..APPEND_ATTEMPTS {
             if let Some((start_offset, id)) = unsettled.take() {
                 if let Some(receipt) = self.settle(key, id, start_offset, bytes)? {
-                    return Ok(receipt);
+                    return Ok((receipt, None));
                 }
             }
             // A FRESH IDENTITY PER ATTEMPT, reused only by the transport's own repeats of this one
@@ -537,12 +570,16 @@ impl<T: Transport> S3Client<T> {
                 Some(length) if attempt == 0 => length,
                 _ => self.length_or_zero(key)?,
             };
-            let reply = match self.send(
-                "PUT",
-                &self.object_target(key)?,
-                &[(WRITE_OFFSET_HEADER, start_offset.to_string()), (ATTEMPT_HEADER, id.hex())],
-                bytes,
-            ) {
+            let target = self.object_target(key)?;
+            let headers = [(WRITE_OFFSET_HEADER, start_offset.to_string()), (ATTEMPT_HEADER, id.hex())];
+            let answer = if observe {
+                self.requests.fetch_add(1, Ordering::Relaxed);
+                self.transport.send_with_append_observation("PUT", &target, &headers, bytes)
+                    .map_err(ClientError::from)
+            } else {
+                self.send("PUT", &target, &headers, bytes).map(|reply| (reply, None))
+            };
+            let (reply, observation) = match answer {
                 Ok(reply) => reply,
                 Err(error) => {
                     // The request may have been served before the connection failed.
@@ -572,7 +609,7 @@ impl<T: Transport> S3Client<T> {
                         )));
                     }
                     self.remember_length(key, object_length);
-                    return Ok(AppendReceipt { start_offset, end_offset, bytes_written, object_length });
+                    return Ok((AppendReceipt { start_offset, end_offset, bytes_written, object_length }, observation));
                 }
                 // The end moved, the gateway could not decide, or the server failed: none of those
                 // says whether this append was committed. Settle before writing again.
@@ -589,7 +626,7 @@ impl<T: Transport> S3Client<T> {
         // "not written" when it was.
         if let Some((start_offset, id)) = unsettled.take() {
             if let Some(receipt) = self.settle(key, id, start_offset, bytes)? {
-                return Ok(receipt);
+                return Ok((receipt, None));
             }
         }
         Err(last_failure.unwrap_or_else(|| {

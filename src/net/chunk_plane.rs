@@ -24,7 +24,7 @@ use crate::object_manifest::{ManifestListPage, ManifestListRequest, ObjectExtent
 use crate::ObjectError;
 use std::time::Instant;
 
-use super::cluster_gateway::{ClusterGateway, GatewayOptions, ObjectPlane, PlaneFailure};
+use super::cluster_gateway::{AppendContext, ClusterGateway, GatewayOptions, ObjectPlane, PlaneFailure};
 
 /// One connection's worth of cluster operations over chunk manifests.
 pub struct ChunkPlane {
@@ -115,6 +115,22 @@ fn failure(failure: ChunkWriteFailure, kept: usize) -> PlaneFailure {
 }
 
 impl ObjectPlane for ChunkPlane {
+    fn verify_append_observation(
+        &mut self,
+        observation: &(dyn std::any::Any + Send + Sync),
+        bucket: &str,
+        key: &str,
+        offset: u64,
+        length: u64,
+    ) -> Result<bool, ObjectError> {
+        let Some(receipt) = observation.downcast_ref::<crate::cluster::ChunkAppendReceipt>() else {
+            return Ok(false);
+        };
+        let options = self.write_options();
+        self.client.verify_chunk_append_range(receipt, bucket, key, offset, length, &options)?;
+        Ok(true)
+    }
+
     fn read_manifest(&mut self, bucket: &str, key: &str) -> Result<ObjectManifest, ObjectError> {
         self.client.read_chunk_manifest(bucket, key).map(|manifest| head(&manifest))
     }
@@ -177,6 +193,31 @@ impl ObjectPlane for ChunkPlane {
         self.client
             .append_chunk_object(&current, data, &options, DEFAULT_STRIPE_BYTES)
             .map(|manifest| head(&manifest))
+            .map_err(|error| failure(error, kept))
+    }
+
+    fn append_with_attempt_observation(
+        &mut self,
+        bucket: &str,
+        key: &str,
+        expected: Option<ObjectManifest>,
+        data: &[u8],
+        attributes: &ChunkAttributes,
+        context: AppendContext,
+    ) -> Result<(ObjectManifest, Option<matrixobject_client::AppendObservation>), PlaneFailure> {
+        let expected = match expected {
+            Some(manifest) if !manifest.deleted => manifest,
+            other => return self.append_with_attempt(bucket, key, other, data, attributes, context)
+                .map(|manifest| (manifest, None)),
+        };
+        let current = self.live(&expected.bucket, &expected.key)?;
+        if current.generation != expected.generation || current.length != expected.length {
+            return Err(ObjectError::PreconditionFailed("object manifest changed before append".into()).into());
+        }
+        let options = self.write_options();
+        let kept = current.extents.len();
+        self.client.append_chunk_object_with_receipt(&current, data, &options, DEFAULT_STRIPE_BYTES)
+            .map(|receipt| (head(receipt.manifest()), Some(Box::new(receipt) as matrixobject_client::AppendObservation)))
             .map_err(|error| failure(error, kept))
     }
 

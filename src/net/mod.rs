@@ -41,6 +41,27 @@ pub use in_process_door::{request_from_target, InProcessDoor};
 /// or any other backend.
 pub trait RequestHandler: Send + Sync {
     fn handle(&self, request: &Request) -> Response;
+
+    /// Fresh producer validation, without granting source lifetime or ownership.
+    fn verify_append_observation(
+        &self,
+        _observation: &(dyn std::any::Any + Send + Sync),
+        _bucket: &str,
+        _key: &str,
+        _offset: u64,
+        _length: u64,
+    ) -> Result<bool, crate::ObjectError> {
+        Ok(false)
+    }
+
+    /// Optional in-process evidence from the operation that produced this reply.
+    /// The default performs the ordinary request once and supplies no evidence.
+    fn handle_with_append_observation(
+        &self,
+        request: &Request,
+    ) -> (Response, Option<matrixobject_client::AppendObservation>) {
+        (self.handle(request), None)
+    }
 }
 
 use std::collections::HashMap;

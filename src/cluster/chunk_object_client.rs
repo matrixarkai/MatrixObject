@@ -26,6 +26,37 @@ impl ChunkWriteFailure {
     }
 }
 
+/// Metadata returned by one successful chunk append publication.
+///
+/// This retains no payload and cannot be constructed from a later catalog lookup.
+/// It grants no retention, namespace ownership or permission to reclaim pages.
+/// Callers retain their original source leases and freshly verify ranges before use.
+#[derive(Debug)]
+pub struct ChunkAppendReceipt {
+    manifest: crate::chunk_manifest::ChunkManifest,
+    start_offset: u64,
+    bytes_written: u64,
+}
+
+impl ChunkAppendReceipt {
+    pub fn manifest(&self) -> &crate::chunk_manifest::ChunkManifest { &self.manifest }
+    pub fn start_offset(&self) -> u64 { self.start_offset }
+    pub fn end_offset(&self) -> u64 { self.manifest.length }
+    pub fn bytes_written(&self) -> u64 { self.bytes_written }
+
+    fn check_range(&self, bucket: &str, key: &str, offset: u64, length: u64) -> Result<(), ObjectError> {
+        self.manifest.validate()?;
+        let end = offset.checked_add(length).ok_or_else(||
+            ObjectError::InvalidArgument("append verification range overflow".into()))?;
+        if bucket != self.manifest.bucket || key != self.manifest.key
+            || self.start_offset.checked_add(self.bytes_written) != Some(self.manifest.length)
+            || length == 0 || offset < self.start_offset || end > self.manifest.length {
+            return Err(ObjectError::InvalidArgument("range does not belong to this append publication".into()));
+        }
+        Ok(())
+    }
+}
+
 impl RemoteGroupClient {
     fn digest_pages(
         &mut self,
@@ -412,6 +443,19 @@ impl RemoteMetaClient {
         self.publish_chunk_outcome(&expected.bucket, &expected.key, outcome)
     }
 
+    /// Append through the normal publication path and retain that exact result.
+    /// A refused or unconfirmed publication produces no receipt.
+    pub fn append_chunk_object_with_receipt(
+        &mut self,
+        expected: &crate::chunk_manifest::ChunkManifest,
+        data: &[u8],
+        options: &ObjectWriteOptions,
+        stripe_bytes: u64,
+    ) -> Result<ChunkAppendReceipt, ChunkWriteFailure> {
+        let manifest = self.append_chunk_object(expected, data, options, stripe_bytes)?;
+        Ok(ChunkAppendReceipt { manifest, start_offset: expected.length, bytes_written: data.len() as u64 })
+    }
+
     /// Publish `expected` again one generation later with exactly its extents: the fence an append
     /// resolve uses. No publication that built on an older generation can succeed afterwards.
     pub fn republish_chunk_manifest(
@@ -590,6 +634,21 @@ impl RemoteMetaClient {
             )?;
         }
         Ok(out)
+    }
+
+    /// Check only bytes belonging to the original successful append, using fresh reads.
+    /// A later append cannot replace the retained manifest or enlarge this receipt's range.
+    pub fn verify_chunk_append_range(
+        &mut self,
+        receipt: &ChunkAppendReceipt,
+        bucket: &str,
+        key: &str,
+        offset: u64,
+        length: u64,
+        options: &ObjectWriteOptions,
+    ) -> Result<(), ObjectError> {
+        receipt.check_range(bucket, key, offset, length)?;
+        self.verify_chunk_object_range(receipt.manifest(), offset, length, options)
     }
 
     /// Check current page integrity without returning the requested object's payload.
