@@ -4,6 +4,7 @@ on:
     paths:
       - src/chunk_integrity.rs
       - src/cluster/chunk_object_client.rs
+      - src/cluster/chunk_append_range.rs
       - src/cluster/mod.rs
       - src/net/**
       - crates/matrixobject-client/**
@@ -44,9 +45,9 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --features chunk-consensus,metadata-consensus --test chunk_append_receipts -- --list | tee append-selectors.log
-          test "$(grep -c ': test$' append-selectors.log)" = 2
+          test "$(grep -c ': test$' append-selectors.log)" = 4
           cargo test --locked --features chunk-consensus,metadata-consensus --test chunk_append_receipts -- --test-threads=1 | tee append-results.log
-          grep -E '^test result: ok\. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;' append-results.log
+          grep -E '^test result: ok\. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;' append-results.log
       - name: Run append evidence SDK controls
         shell: bash
         run: |

@@ -9,6 +9,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::transport::{Reply, Transport, TransportError, WireStats};
+use crate::wire::{APPEND_OBSERVATION_HEADER, APPEND_OBSERVATION_MEDIA_TYPE, APPEND_VERIFY_QUERY,
+    MAX_APPEND_OBSERVATION_BYTES, OBJECT_SIZE_HEADER, WRITE_OFFSET_HEADER};
+
+struct TcpAppendObservation {
+    target: String,
+    start: u64,
+    length: u64,
+    evidence: Vec<u8>,
+}
 
 /// The limits a [`TcpTransport`] works within.
 ///
@@ -116,10 +125,11 @@ impl TcpTransport {
         target: &str,
         headers: &[(&str, String)],
         body: &[u8],
+        options: &TcpOptions,
     ) -> Result<Exchange, TransportError> {
         let mut fresh = self.open()?;
         let exchange =
-            http_exchange(&mut fresh, &self.inner.addr, method, target, headers, body, &self.inner.options)?;
+            http_exchange(&mut fresh, &self.inner.addr, method, target, headers, body, options)?;
         if exchange.reusable {
             self.give_back(fresh);
         }
@@ -127,14 +137,17 @@ impl TcpTransport {
     }
 }
 
-impl Transport for TcpTransport {
-    fn send(
+impl TcpTransport {
+    fn send_bounded(
         &self,
         method: &str,
         target: &str,
         headers: &[(&str, String)],
         body: &[u8],
+        max_body_bytes: usize,
     ) -> Result<Reply, TransportError> {
+        let mut options = self.inner.options;
+        options.max_body_bytes = options.max_body_bytes.min(max_body_bytes);
         // A POOLED SOCKET MAY HAVE DIED WHILE IT SAT IDLE, and nothing tells the holder: a server
         // may close an idle keep-alive connection whenever it likes. So a failure on a REUSED
         // socket is retried once on a fresh one, and only a failure on a connection this call
@@ -142,23 +155,86 @@ impl Transport for TcpTransport {
         // proportion to how long it was idle.
         let exchange = match self.take() {
             Some(mut pooled) => {
-                match http_exchange(&mut pooled, &self.inner.addr, method, target, headers, body, &self.inner.options) {
+                match http_exchange(&mut pooled, &self.inner.addr, method, target, headers, body, &options) {
                     Ok(exchange) => {
                         if exchange.reusable {
                             self.give_back(pooled);
                         }
                         exchange
                     }
-                    Err(_) => self.exchange_on_fresh(method, target, headers, body)?,
+                    Err(_) => self.exchange_on_fresh(method, target, headers, body, &options)?,
                 }
             }
-            None => self.exchange_on_fresh(method, target, headers, body)?,
+            None => self.exchange_on_fresh(method, target, headers, body, &options)?,
         };
         // COUNTED FROM WHAT THE TRANSPORT ACTUALLY MOVED, not from the payload: the head is most
         // of a small request and all of a HEAD reply.
         self.inner.sent.fetch_add(exchange.request_len as u64, Ordering::Relaxed);
         self.inner.received.fetch_add(exchange.raw_len as u64, Ordering::Relaxed);
         Ok(exchange.reply)
+    }
+}
+
+impl Transport for TcpTransport {
+    fn send(&self, method: &str, target: &str, headers: &[(&str, String)], body: &[u8])
+        -> Result<Reply, TransportError>
+    {
+        self.send_bounded(method, target, headers, body, self.inner.options.max_body_bytes)
+    }
+
+    fn send_with_append_observation(
+        &self, method: &str, target: &str, headers: &[(&str, String)], body: &[u8],
+    ) -> Result<(Reply, Option<crate::AppendObservation>), TransportError> {
+        if self.inner.options.max_body_bytes < MAX_APPEND_OBSERVATION_BYTES {
+            return self.send(method, target, headers, body).map(|reply| (reply, None));
+        }
+        let mut extra = headers.to_vec();
+        extra.retain(|(name, _)| !name.eq_ignore_ascii_case(APPEND_OBSERVATION_HEADER));
+        extra.push((APPEND_OBSERVATION_HEADER, "1".to_owned()));
+        let mut reply = self.send_bounded(method, target, &extra, body, MAX_APPEND_OBSERVATION_BYTES)?;
+        let start = headers.iter().find(|(name, _)| name.eq_ignore_ascii_case(WRITE_OFFSET_HEADER))
+            .and_then(|(_, value)| value.parse::<u64>().ok());
+        let original = start.and_then(|start| {
+            let end = start.checked_add(body.len() as u64)?;
+            if method != "PUT" || !(200..300).contains(&reply.status) || body.is_empty()
+                || reply.header(APPEND_OBSERVATION_HEADER) != Some("1")
+                || reply.header("content-type") != Some(APPEND_OBSERVATION_MEDIA_TYPE)
+                || reply.header(OBJECT_SIZE_HEADER).and_then(|value| value.parse::<u64>().ok()) != Some(end)
+                || reply.body.is_empty() || reply.body.len() > MAX_APPEND_OBSERVATION_BYTES
+            {
+                return None;
+            }
+            Some(Box::new(TcpAppendObservation {
+                target: target.to_owned(), start, length: body.len() as u64,
+                evidence: std::mem::take(&mut reply.body),
+            }) as crate::AppendObservation)
+        });
+        Ok((reply, original))
+    }
+
+    fn verify_append_observation(
+        &self, observation: &(dyn std::any::Any + Send + Sync), bucket: &str, key: &str,
+        offset: u64, length: u64,
+    ) -> Result<bool, TransportError> {
+        let Some(original) = observation.downcast_ref::<TcpAppendObservation>() else { return Ok(false); };
+        if bucket.is_empty() || bucket.contains(['/', '?', '%']) || key.is_empty()
+            || key.len() > crate::MAX_KEY_BYTES
+            || original.target != format!("/{}/{}", bucket, crate::client::encode_key(key))
+            || length == 0 || offset < original.start
+            || offset.checked_add(length).is_none_or(|end| original.start.checked_add(original.length).is_none_or(|limit| end > limit))
+        {
+            return Err(TransportError("range is outside the original append response".into()));
+        }
+        let target = format!("{}?{APPEND_VERIFY_QUERY}&offset={offset}&length={length}", original.target);
+        let reply = self.send_bounded("POST", &target,
+            &[("content-type", APPEND_OBSERVATION_MEDIA_TYPE.to_owned())],
+            &original.evidence, MAX_APPEND_OBSERVATION_BYTES)?;
+        match reply.status {
+            204 if reply.header(APPEND_OBSERVATION_HEADER) == Some("1") => Ok(true),
+            409 if reply.header(APPEND_OBSERVATION_HEADER) == Some("1") => Ok(false),
+            404 | 405 | 501 => Ok(false),
+            status => Err(TransportError(format!("append verification failed with HTTP {status}"))),
+        }
     }
 
     fn wire_stats(&self) -> WireStats {

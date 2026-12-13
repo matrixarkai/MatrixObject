@@ -11,7 +11,7 @@ mod network {
         fn drop(&mut self) { if let Some(cleanup) = self.0.take() { cleanup(); } }
     }
 
-    fn check_append(raft: bool) {
+    fn check_append(raft: bool, tcp: bool) {
         let root = std::env::temp_dir().join(format!("chunk-append-receipt-{}-{}",
             std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
         std::fs::create_dir(&root).unwrap();
@@ -148,46 +148,63 @@ mod network {
         let created_bucket = gateway.handle(&matrixobjectstore_rs::net::request_from_target(
             "PUT", "/bucket", &[], b""));
         assert_eq!(created_bucket.status, 200, "bucket creation refused: {:?}", created_bucket.body);
-        let door = std::sync::Arc::new(matrixobjectstore_rs::net::InProcessDoor::new(std::sync::Arc::new(gateway)));
+        let gateway = std::sync::Arc::new(gateway);
+        let (door, _http): (std::sync::Arc<dyn matrixobject_client::Transport>, Option<Cleanup>) = if tcp {
+            let server = matrixobjectstore_rs::net::ObjectHttpServer::bind_handler(
+                "127.0.0.1:0", gateway, Default::default()).unwrap().spawn().unwrap();
+            let transport = matrixobject_client::TcpTransport::new(server.local_addr.to_string());
+            (std::sync::Arc::new(transport), Some(Cleanup(Some(Box::new(move || {
+                server.shutdown_within(Duration::from_secs(5));
+            })))))
+        } else {
+            (std::sync::Arc::new(matrixobjectstore_rs::net::InProcessDoor::new(gateway)), None)
+        };
         let sdk = matrixobject_client::S3Client::new(door, "bucket");
         let (created, observation) = sdk.append_with_observation("door", b"seed").unwrap();
         assert_eq!(created.end_offset, 4);
         assert!(observation.is_none(), "object creation keeps the checked fallback");
         let (appended, observation) = sdk.append_with_observation("door", b"bridge").unwrap();
-        let original = observation.expect("the actual accepted gateway append must return its receipt")
-            .downcast::<ChunkAppendReceipt>().expect("the original typed append receipt");
+        let original = observation.expect("the actual accepted gateway append must return its receipt");
         assert_eq!((appended.start_offset, appended.end_offset), (4, 10));
-        assert_eq!((original.start_offset(), original.end_offset()), (4, 10));
+        if !tcp {
+            let typed = original.downcast_ref::<OriginalAppendRange>().expect("the original typed append range");
+            assert_eq!((typed.start_offset(), typed.end_offset()), (4, 10));
+            assert_eq!(typed.bytes_written(), 6);
+            assert_eq!(typed.extents().len(), 1);
+        }
         assert!(sdk.verify_append_observation(original.as_ref(), "door", 4, 6).unwrap());
         assert!(sdk.verify_append_observation(original.as_ref(), "other", 4, 6).is_err());
         assert!(sdk.verify_append_observation(original.as_ref(), "door", 0, 1).is_err());
         assert!(!sdk.verify_append_observation(&17u64, "door", 4, 6).unwrap());
         sdk.append("door", b"next").unwrap();
         assert!(sdk.verify_append_observation(original.as_ref(), "door", 4, 6).unwrap());
-        client.verify_chunk_append_range(&original, "bucket", "door", 4, 6, &object_options).unwrap();
-        let extent = original.manifest().extents.last().unwrap();
+        let accepted = client.read_chunk_manifest("bucket", "door").unwrap();
+        let extent = accepted.extents.iter().find(|extent| extent.object_offset == 4).unwrap();
         let page = PageId { chunk_id: ChunkId::new(extent.volume_id, extent.chunk_id).unwrap(),
-            page_index: extent.chunk_offset / original.manifest().page_bytes };
-        let (sequence, _, _) = writer.digest_chunk(&page, 0, 6).unwrap();
+            page_index: extent.chunk_offset / accepted.page_bytes };
+        let (sequence, _, original_digest) = writer.digest_chunk(&page, 0, 6).unwrap();
         writer.write_chunk_if_sequence(page.clone(), 0, b"broken", sequence).unwrap();
         assert!(sdk.verify_append_observation(original.as_ref(), "door", 4, 6).is_err());
-        assert!(client.verify_chunk_append_range(&original, "bucket", "door", 4, 6, &object_options).is_err());
         let (sequence, _, _) = writer.digest_chunk(&page, 0, 6).unwrap();
-        writer.write_chunk_if_sequence(page, 0, b"bridge", sequence).unwrap();
+        writer.write_chunk_if_sequence(page.clone(), 0, b"bridge", sequence).unwrap();
         assert!(sdk.verify_append_observation(original.as_ref(), "door", 4, 6).unwrap());
-        client.verify_chunk_append_range(&original, "bucket", "door", 4, 6, &object_options).unwrap();
         assert_eq!(sdk.get("door").unwrap(), b"seedbridgenext");
         let current = client.read_chunk_manifest("bucket", "door").unwrap();
         let replacement = vec![19; current.length as usize];
         client.write_chunk_object("bucket", "door", Some(&current), &replacement, &object_options, 4096).unwrap();
         assert_eq!(sdk.get("door").unwrap(), replacement);
-        client.verify_chunk_append_range(&original, "bucket", "door", 4, 6, &object_options).unwrap();
+        assert_eq!(writer.digest_chunk(&page, 0, 6).unwrap().2, original_digest,
+            "replacement must leave the original physical bytes intact");
         assert!(!sdk.verify_append_observation(original.as_ref(), "door", 4, 6).unwrap(),
             "old pages being intact must not certify a key that now names different pages");
     }
 
     #[test]
-    fn raft_append_receipt_keeps_its_original_range_and_refuses_older_page_changes() { check_append(true); }
+    fn raft_append_receipt_keeps_its_original_range_and_refuses_older_page_changes() { check_append(true, false); }
     #[test]
-    fn star_append_receipt_keeps_its_original_range_and_refuses_older_page_changes() { check_append(false); }
+    fn star_append_receipt_keeps_its_original_range_and_refuses_older_page_changes() { check_append(false, false); }
+    #[test]
+    fn raft_tcp_append_receipt_refuses_changed_pages_and_replaced_keys() { check_append(true, true); }
+    #[test]
+    fn star_tcp_append_receipt_refuses_changed_pages_and_replaced_keys() { check_append(false, true); }
 }

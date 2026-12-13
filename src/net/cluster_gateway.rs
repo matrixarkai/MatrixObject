@@ -23,7 +23,8 @@ use super::RequestHandler;
 use matrixobject_client::AppendObservation;
 use matrixobject_client::wire::{
     AttemptId, Resolution, ResolveRequest, APPEND_STATE_AMBIGUOUS, APPEND_STATE_HEADER, OBJECT_SIZE_HEADER,
-    RESOLUTION_HEADER,
+    RESOLUTION_HEADER, APPEND_OBSERVATION_HEADER, APPEND_OBSERVATION_MEDIA_TYPE,
+    APPEND_VERIFY_QUERY, MAX_APPEND_OBSERVATION_BYTES,
 };
 use crate::cluster::{
     MetaClientOptions, ObjectWriteFailure, ObjectWriteOptions,
@@ -161,6 +162,16 @@ pub struct AppendContext {
 
 /// One connection's worth of cluster operations.
 pub trait ObjectPlane: Send {
+    fn encode_append_observation(&mut self, _observation: &(dyn std::any::Any + Send + Sync)) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn verify_append_observation_wire(
+        &mut self, _bytes: &[u8], _bucket: &str, _key: &str, _offset: u64, _length: u64,
+    ) -> Result<Option<bool>, ObjectError> {
+        Ok(None)
+    }
+
     fn verify_append_observation(
         &mut self,
         _observation: &(dyn std::any::Any + Send + Sync),
@@ -805,6 +816,16 @@ impl ClusterGateway {
                 &format!("keys under {} are reserved for multipart uploads", s3_verbs::RESERVED_PREFIX),
                 &resource,
             );
+        }
+        if request.query_param(APPEND_VERIFY_QUERY).is_some() {
+            if method != "POST" { return method_not_allowed("POST", &resource); }
+            if starts_upload || upload_id.is_some() || part_number.is_some()
+                || request.query_param("append-resolve").is_some()
+                || request.query_param("versionId").is_some()
+            {
+                return error_response(ObjectError::InvalidArgument("append verification cannot select another operation".into()), &resource, false);
+            }
+            return self.verify_append_request(request, bucket, key);
         }
         // The multipart family, selected by `uploads`, `uploadId` and `partNumber`.
         match (method, starts_upload, upload_id.as_deref(), part_number.as_deref()) {
@@ -1514,6 +1535,27 @@ impl RequestHandler for ClusterGateway {
     }
 
     fn handle(&self, request: &Request) -> Response {
+        if request.method == "PUT" && request.header(WRITE_OFFSET_HEADER).is_some()
+            && request.header(APPEND_OBSERVATION_HEADER) == Some("1")
+        {
+            let (mut response, original) = self.handle_with_append_observation(request);
+            if (200..300).contains(&response.status) {
+                if let Some(original) = original {
+                    if let Ok(Some(bytes)) = self.with_plane(|plane|
+                        Ok(plane.encode_append_observation(original.as_ref())))
+                    {
+                        if bytes.len() <= MAX_APPEND_OBSERVATION_BYTES {
+                            response.body = bytes;
+                            response.headers.retain(|(name, _)|
+                                !name.eq_ignore_ascii_case("content-type") && !name.eq_ignore_ascii_case("content-length"));
+                            response.headers.push(("content-type".into(), APPEND_OBSERVATION_MEDIA_TYPE.into()));
+                            response.headers.push((APPEND_OBSERVATION_HEADER.into(), "1".into()));
+                        }
+                    }
+                }
+            }
+            return response;
+        }
         self.handle_append_observation(request, None)
     }
 
@@ -1525,6 +1567,33 @@ impl RequestHandler for ClusterGateway {
 }
 
 impl ClusterGateway {
+    fn verify_append_request(&self, request: &Request, bucket: &str, key: &str) -> Response {
+        let resource = format!("/{bucket}/{key}");
+        if request.header("content-type") != Some(APPEND_OBSERVATION_MEDIA_TYPE) {
+            return error_response(ObjectError::InvalidArgument("unsupported append observation media type".into()), &resource, false);
+        }
+        let arguments = request.query_param("offset").and_then(|value| value.parse::<u64>().ok())
+            .zip(request.query_param("length").and_then(|value| value.parse::<u64>().ok()));
+        let Some((offset, length)) = arguments.filter(|(offset, length)|
+            *length != 0 && offset.checked_add(*length).is_some())
+        else {
+            return error_response(ObjectError::InvalidArgument("invalid append verification range".into()), &resource, false);
+        };
+        if request.body.len() > MAX_APPEND_OBSERVATION_BYTES {
+            return error_response(ObjectError::InvalidArgument("append observation exceeds its bound".into()), &resource, false);
+        }
+        match self.with_plane(|plane|
+            plane.verify_append_observation_wire(&request.body, bucket, key, offset, length))
+        {
+            Ok(Some(verified)) => Response {
+                status: if verified { 204 } else { 409 },
+                headers: vec![(APPEND_OBSERVATION_HEADER.into(), "1".into())], body: Vec::new(),
+            },
+            Ok(None) => Response::text(501, "append observation verification is not supported\n"),
+            Err(error) => error_response(error, &resource, false),
+        }
+    }
+
     fn handle_append_observation(&self, request: &Request, observation: Option<&mut Option<AppendObservation>>) -> Response {
         // a browser's preflight is answered from the bucket's CORS rules; everything else is routed and then dressed
         if let Some(preflight) = self.cors_preflight(request) {
