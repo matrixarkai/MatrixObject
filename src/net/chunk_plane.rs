@@ -115,6 +115,18 @@ fn failure(failure: ChunkWriteFailure, kept: usize) -> PlaneFailure {
 }
 
 impl ObjectPlane for ChunkPlane {
+    fn encode_append_observation(&mut self, observation: &(dyn std::any::Any + Send + Sync)) -> Option<Vec<u8>> {
+        observation.downcast_ref::<crate::cluster::OriginalAppendRange>()?.encode()
+    }
+
+    fn verify_append_observation_wire(
+        &mut self, bytes: &[u8], bucket: &str, key: &str, offset: u64, length: u64,
+    ) -> Result<Option<bool>, ObjectError> {
+        let original = crate::cluster::OriginalAppendRange::decode(bytes)?;
+        let options = self.write_options();
+        self.client.verify_original_append_range(&original, bucket, key, offset, length, &options).map(Some)
+    }
+
     fn verify_append_observation(
         &mut self,
         observation: &(dyn std::any::Any + Send + Sync),
@@ -123,6 +135,10 @@ impl ObjectPlane for ChunkPlane {
         offset: u64,
         length: u64,
     ) -> Result<bool, ObjectError> {
+        if let Some(original) = observation.downcast_ref::<crate::cluster::OriginalAppendRange>() {
+            let options = self.write_options();
+            return self.client.verify_original_append_range(original, bucket, key, offset, length, &options);
+        }
         let Some(receipt) = observation.downcast_ref::<crate::cluster::ChunkAppendReceipt>() else {
             return Ok(false);
         };
@@ -216,7 +232,12 @@ impl ObjectPlane for ChunkPlane {
         let options = self.write_options();
         let kept = current.extents.len();
         self.client.append_chunk_object_with_receipt(&current, data, &options, DEFAULT_STRIPE_BYTES)
-            .map(|receipt| (head(receipt.manifest()), Some(Box::new(receipt) as matrixobject_client::AppendObservation)))
+            .map(|receipt| {
+                let manifest = head(receipt.manifest());
+                let original = receipt.into_range().map(|range|
+                    Box::new(range) as matrixobject_client::AppendObservation);
+                (manifest, original)
+            })
             .map_err(|error| failure(error, kept))
     }
 

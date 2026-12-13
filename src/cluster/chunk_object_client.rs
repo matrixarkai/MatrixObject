@@ -39,6 +39,9 @@ pub struct ChunkAppendReceipt {
 }
 
 impl ChunkAppendReceipt {
+    pub(crate) fn into_range(self) -> Option<OriginalAppendRange> {
+        OriginalAppendRange::capture(self.manifest, self.start_offset, self.bytes_written)
+    }
     pub fn manifest(&self) -> &crate::chunk_manifest::ChunkManifest { &self.manifest }
     pub fn start_offset(&self) -> u64 { self.start_offset }
     pub fn end_offset(&self) -> u64 { self.manifest.length }
@@ -56,6 +59,8 @@ impl ChunkAppendReceipt {
         Ok(())
     }
 }
+
+include!("chunk_append_range.rs");
 
 impl RemoteGroupClient {
     fn digest_pages(

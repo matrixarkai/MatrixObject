@@ -12,6 +12,12 @@ use std::fmt;
 /// Bumped on any change a peer built against the previous value would misread.
 pub const WIRE_REVISION: u32 = 1;
 
+/// Optional bounded evidence in the directly successful append response.
+pub const APPEND_OBSERVATION_HEADER: &str = "x-matrixobject-append-observation";
+pub const APPEND_OBSERVATION_MEDIA_TYPE: &str = "application/vnd.matrixobject.append-range";
+pub const APPEND_VERIFY_QUERY: &str = "append-verify";
+pub const MAX_APPEND_OBSERVATION_BYTES: usize = 64 * 1024;
+
 /// Offset a `PutObject` body is expected to land at, which turns the put into an append.
 ///
 /// Spelled as S3 spells it: S3 Express One Zone takes this header on `PutObject` and appends when

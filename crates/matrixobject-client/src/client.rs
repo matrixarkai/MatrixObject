@@ -721,7 +721,7 @@ impl<T: Transport> S3Client<T> {
 /// A key with slashes in it is one object whose name contains them, exactly as S3 has it: the door
 /// takes everything after the bucket as the key. Encoding them would address a different object,
 /// and the bug would show only on keys that happen to contain one.
-fn encode_key(key: &str) -> String {
+pub(crate) fn encode_key(key: &str) -> String {
     let mut out = String::with_capacity(key.len());
     for byte in key.bytes() {
         match byte {
