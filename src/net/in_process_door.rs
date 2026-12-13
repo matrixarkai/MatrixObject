@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use matrixobject_client::{Reply, Transport, TransportError};
+use matrixobject_client::{AppendObservation, Reply, Transport, TransportError};
 
 use super::http::percent_decode;
 use super::{Request, RequestHandler};
@@ -55,6 +55,18 @@ impl std::fmt::Debug for InProcessDoor {
 }
 
 impl Transport for InProcessDoor {
+    fn verify_append_observation(
+        &self,
+        observation: &(dyn std::any::Any + Send + Sync),
+        bucket: &str,
+        key: &str,
+        offset: u64,
+        length: u64,
+    ) -> Result<bool, TransportError> {
+        self.handler.verify_append_observation(observation, bucket, key, offset, length)
+            .map_err(|error| TransportError(error.to_string()))
+    }
+
     fn send(
         &self,
         method: &str,
@@ -64,6 +76,18 @@ impl Transport for InProcessDoor {
     ) -> Result<Reply, TransportError> {
         let response = self.handler.handle(&request_from_target(method, target, headers, body));
         Ok(Reply { status: response.status, headers: response.headers, body: response.body })
+    }
+
+    fn send_with_append_observation(
+        &self,
+        method: &str,
+        target: &str,
+        headers: &[(&str, String)],
+        body: &[u8],
+    ) -> Result<(Reply, Option<AppendObservation>), TransportError> {
+        let (response, observation) = self.handler.handle_with_append_observation(
+            &request_from_target(method, target, headers, body));
+        Ok((Reply { status: response.status, headers: response.headers, body: response.body }, observation))
     }
 }
 

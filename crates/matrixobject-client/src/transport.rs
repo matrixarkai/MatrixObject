@@ -7,6 +7,7 @@
 //! answer at all returns an error, and the client treats that as an outcome it cannot know: the
 //! request may have been served before the connection failed.
 
+use std::any::Any;
 use std::fmt;
 use std::sync::Arc;
 
@@ -17,6 +18,11 @@ pub struct Reply {
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
 }
+
+/// Transport-specific evidence returned by the same accepted append operation.
+/// The concrete producer defines its validation rules. Presence alone grants no
+/// integrity, retention, or disposal authority. It is never serialized on a wire.
+pub type AppendObservation = Box<dyn Any + Send + Sync>;
 
 impl Reply {
     /// The first header named `name`, matched without regard to case.
@@ -63,6 +69,19 @@ pub struct WireStats {
 /// `target` is the path and query as they appear on the wire, percent-encoded. `headers` are the
 /// extra headers the client sets; the transport adds the ones its own framing needs.
 pub trait Transport: Send + Sync + fmt::Debug {
+    /// Fresh validation against producer-specific append evidence. `false` means
+    /// unsupported, not verified. An integrity failure must return an error.
+    fn verify_append_observation(
+        &self,
+        _observation: &(dyn Any + Send + Sync),
+        _bucket: &str,
+        _key: &str,
+        _offset: u64,
+        _length: u64,
+    ) -> Result<bool, TransportError> {
+        Ok(false)
+    }
+
     fn send(
         &self,
         method: &str,
@@ -71,12 +90,35 @@ pub trait Transport: Send + Sync + fmt::Debug {
         body: &[u8],
     ) -> Result<Reply, TransportError>;
 
+    /// Ordinary transports return no additional evidence. Implementations must
+    /// not manufacture evidence from a later lookup or repeat the write to get it.
+    fn send_with_append_observation(
+        &self,
+        method: &str,
+        target: &str,
+        headers: &[(&str, String)],
+        body: &[u8],
+    ) -> Result<(Reply, Option<AppendObservation>), TransportError> {
+        self.send(method, target, headers, body).map(|reply| (reply, None))
+    }
+
     fn wire_stats(&self) -> WireStats {
         WireStats::default()
     }
 }
 
 impl<T: Transport + ?Sized> Transport for Arc<T> {
+    fn verify_append_observation(
+        &self,
+        observation: &(dyn Any + Send + Sync),
+        bucket: &str,
+        key: &str,
+        offset: u64,
+        length: u64,
+    ) -> Result<bool, TransportError> {
+        (**self).verify_append_observation(observation, bucket, key, offset, length)
+    }
+
     fn send(
         &self,
         method: &str,
@@ -85,6 +127,16 @@ impl<T: Transport + ?Sized> Transport for Arc<T> {
         body: &[u8],
     ) -> Result<Reply, TransportError> {
         (**self).send(method, target, headers, body)
+    }
+
+    fn send_with_append_observation(
+        &self,
+        method: &str,
+        target: &str,
+        headers: &[(&str, String)],
+        body: &[u8],
+    ) -> Result<(Reply, Option<AppendObservation>), TransportError> {
+        (**self).send_with_append_observation(method, target, headers, body)
     }
 
     fn wire_stats(&self) -> WireStats {

@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use super::http::{self, Request, ResolvedRange, Response};
 use super::s3;
 use super::RequestHandler;
+use matrixobject_client::AppendObservation;
 use matrixobject_client::wire::{
     AttemptId, Resolution, ResolveRequest, APPEND_STATE_AMBIGUOUS, APPEND_STATE_HEADER, OBJECT_SIZE_HEADER,
     RESOLUTION_HEADER,
@@ -160,6 +161,17 @@ pub struct AppendContext {
 
 /// One connection's worth of cluster operations.
 pub trait ObjectPlane: Send {
+    fn verify_append_observation(
+        &mut self,
+        _observation: &(dyn std::any::Any + Send + Sync),
+        _bucket: &str,
+        _key: &str,
+        _offset: u64,
+        _length: u64,
+    ) -> Result<bool, ObjectError> {
+        Ok(false)
+    }
+
     fn read_manifest(&mut self, bucket: &str, key: &str) -> Result<ObjectManifest, ObjectError>;
     /// Publish a whole object on top of `expected` (`None`: the key has never existed).
     fn write(
@@ -200,6 +212,22 @@ pub trait ObjectPlane: Send {
             Some(manifest) if !manifest.deleted => self.append_best(manifest, data),
             other => self.write_with(bucket, key, other, data, attributes),
         }
+    }
+
+    /// Preserve the ordinary attempt path unless this plane can return evidence
+    /// from its original successful publication. Never rebuild it from a read.
+    #[allow(clippy::too_many_arguments)]
+    fn append_with_attempt_observation(
+        &mut self,
+        bucket: &str,
+        key: &str,
+        expected: Option<ObjectManifest>,
+        data: &[u8],
+        attributes: &ChunkAttributes,
+        context: AppendContext,
+    ) -> Result<(ObjectManifest, Option<AppendObservation>), PlaneFailure> {
+        self.append_with_attempt(bucket, key, expected, data, attributes, context)
+            .map(|manifest| (manifest, None))
     }
     fn read(&mut self, bucket: &str, key: &str) -> Result<(ObjectManifest, Vec<u8>), ObjectError>;
     /// The manifest and what the object carries besides its bytes. A plane that keeps no attributes answers none.
@@ -520,7 +548,7 @@ impl ClusterGateway {
         self.manifests.lock().ok().and_then(|mut cache| cache.get(bucket, key))
     }
 
-    fn route(&self, request: &Request) -> Response {
+    fn route(&self, request: &Request, observation: Option<&mut Option<AppendObservation>>) -> Response {
         match request.path.as_str() {
             "/healthz" | "/health" => return self.health(request),
             "/" => return self.list_buckets_from_records(request),
@@ -551,7 +579,7 @@ impl ClusterGateway {
             if let Some(refusal) = self.bucket_gate(bucket) {
                 return refusal;
             }
-            self.object_request(request, bucket, key)
+            self.object_request(request, bucket, key, observation)
         }
     }
 }
@@ -765,7 +793,7 @@ impl ClusterGateway {
         }
     }
 
-    fn object_request(&self, request: &Request, bucket: &str, key: &str) -> Response {
+    fn object_request(&self, request: &Request, bucket: &str, key: &str, observation: Option<&mut Option<AppendObservation>>) -> Response {
         let resource = format!("/{bucket}/{key}");
         let method = request.method.as_str();
         let upload_id = request.query_param("uploadId");
@@ -832,7 +860,7 @@ impl ClusterGateway {
                 if let Some(source) = request.header("x-amz-copy-source") {
                     return self.copy_object(request, bucket, key, source);
                 }
-                self.put_object(request, bucket, key)
+                self.put_object(request, bucket, key, observation)
             }
             "GET" => self.get_object(request, bucket, key, false),
             "HEAD" => self.get_object(request, bucket, key, true),
@@ -844,7 +872,7 @@ impl ClusterGateway {
         }
     }
 
-    fn put_object(&self, request: &Request, bucket: &str, key: &str) -> Response {
+    fn put_object(&self, request: &Request, bucket: &str, key: &str, observation: Option<&mut Option<AppendObservation>>) -> Response {
         let resource = format!("/{bucket}/{key}");
         let offset = match request
             .header(WRITE_OFFSET_HEADER)
@@ -889,7 +917,7 @@ impl ClusterGateway {
             Err(refusal) => return refusal,
         };
         match offset {
-            Some(offset) => self.append_object(bucket, key, offset, &request.body, attempt, &attributes, lock),
+            Some(offset) => self.append_object(bucket, key, offset, &request.body, attempt, &attributes, lock, observation),
             None => self.replace_object(
                 bucket,
                 key,
@@ -1041,6 +1069,7 @@ impl ClusterGateway {
         attempt: Option<[u8; 16]>,
         attributes: &ChunkAttributes,
         lock: attributes::LockCheck,
+        mut observation: Option<&mut Option<AppendObservation>>,
     ) -> Response {
         let resource = format!("/{bucket}/{key}");
         const ATTEMPTS: usize = 4;
@@ -1102,19 +1131,34 @@ impl ClusterGateway {
                                 true,
                             )));
                         }
-                        plane.append_with_attempt(bucket, key, Some(manifest), body, attributes, context)
+                        if observation.is_some() {
+                            plane.append_with_attempt_observation(bucket, key, Some(manifest), body, attributes, context)
+                        } else {
+                            plane.append_with_attempt(bucket, key, Some(manifest), body, attributes, context)
+                                .map(|manifest| (manifest, None))
+                        }
                     }
-                    other => plane.append_with_attempt(bucket, key, other, body, attributes, context),
+                    other => {
+                        if observation.is_some() {
+                            plane.append_with_attempt_observation(bucket, key, other, body, attributes, context)
+                        } else {
+                            plane.append_with_attempt(bucket, key, other, body, attributes, context)
+                                .map(|manifest| (manifest, None))
+                        }
+                    }
                 };
                 Ok(result.map_err(|failure| (failure, false)))
             });
             match outcome {
                 Err(error) => return error_response(error, &resource, false),
-                Ok(Ok(manifest)) => {
+                Ok(Ok((manifest, accepted_observation))) => {
                     self.note_attempt(attempt, bucket, key, offset, body.len() as u64, &manifest.extents);
                     self.remember(&manifest);
                     self.note_usage(bucket, body.len() as i64);
                     self.note_change(bucket, "append", key, manifest.generation, manifest.length);
+                    if let Some(destination) = observation.as_deref_mut() {
+                        *destination = accepted_observation;
+                    }
                     return with_attempt(object_written(&manifest), attempt);
                 }
                 Ok(Err((failure, decided))) => {
@@ -1458,12 +1502,35 @@ impl ClusterGateway {
 }
 
 impl RequestHandler for ClusterGateway {
+    fn verify_append_observation(
+        &self,
+        observation: &(dyn std::any::Any + Send + Sync),
+        bucket: &str,
+        key: &str,
+        offset: u64,
+        length: u64,
+    ) -> Result<bool, ObjectError> {
+        self.with_plane(|plane| plane.verify_append_observation(observation, bucket, key, offset, length))
+    }
+
     fn handle(&self, request: &Request) -> Response {
+        self.handle_append_observation(request, None)
+    }
+
+    fn handle_with_append_observation(&self, request: &Request) -> (Response, Option<AppendObservation>) {
+        let mut observation = None;
+        let response = self.handle_append_observation(request, Some(&mut observation));
+        (response, observation)
+    }
+}
+
+impl ClusterGateway {
+    fn handle_append_observation(&self, request: &Request, observation: Option<&mut Option<AppendObservation>>) -> Response {
         // a browser's preflight is answered from the bucket's CORS rules; everything else is routed and then dressed
         if let Some(preflight) = self.cors_preflight(request) {
             return preflight;
         }
-        let mut response = self.route(request);
+        let mut response = self.route(request, observation);
         self.cors_headers(request, &mut response);
         // The whole reason goes to stderr: a client log may cut the body, and a failed request
         // is rare enough that one line each costs nothing.

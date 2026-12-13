@@ -16,6 +16,102 @@ use crate::wire::{
 };
 use crate::{AppendResolutions, ClientError, S3Client, TcpTransport};
 
+#[derive(Debug)]
+struct ObservingDoor {
+    inner: FakeDoor,
+    observed_sends: std::sync::atomic::AtomicUsize,
+}
+
+#[derive(Debug, PartialEq)]
+struct SendWitness(usize);
+
+impl Transport for ObservingDoor {
+    fn send(&self, method: &str, target: &str, headers: &[(&str, String)], body: &[u8])
+        -> Result<Reply, TransportError>
+    {
+        self.inner.send(method, target, headers, body)
+    }
+
+    fn send_with_append_observation(
+        &self, method: &str, target: &str, headers: &[(&str, String)], body: &[u8],
+    ) -> Result<(Reply, Option<crate::AppendObservation>), TransportError> {
+        let serial = self.observed_sends.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let reply = self.inner.send(method, target, headers, body)?;
+        // Deliberately attach even to refused replies: the SDK must discard it.
+        Ok((reply, Some(Box::new(SendWitness(serial)))))
+    }
+}
+
+fn observing_door() -> Arc<ObservingDoor> {
+    Arc::new(ObservingDoor {
+        inner: FakeDoor::new(),
+        observed_sends: std::sync::atomic::AtomicUsize::new(0),
+    })
+}
+
+#[test]
+fn observed_append_preserves_the_same_send_through_nested_arc_transports() {
+    let door = observing_door();
+    let client = S3Client::new(Arc::new(door.clone()), "bucket");
+    let (receipt, observation) = client.append_with_observation("wal", b"abc").unwrap();
+    assert_eq!((receipt.start_offset, receipt.end_offset), (0, 3));
+    assert_eq!(*observation.unwrap().downcast::<SendWitness>().unwrap(), SendWitness(1));
+    assert_eq!(door.inner.puts(), 1);
+    assert_eq!(door.inner.object("wal"), b"abc");
+    assert_eq!(client.requests_issued(), 2);
+    client.append("wal", b"d").unwrap();
+    assert_eq!(door.observed_sends.load(std::sync::atomic::Ordering::Relaxed), 1,
+        "ordinary append retains its original transport path");
+}
+
+#[test]
+fn observed_append_default_transport_returns_no_evidence() {
+    let door = FakeDoor::new();
+    let client = S3Client::new(door.clone(), "bucket");
+    let (receipt, observation) = client.append_with_observation("wal", b"abc").unwrap();
+    assert_eq!(receipt.bytes_written, 3);
+    assert!(observation.is_none());
+    assert_eq!(door.puts(), 1);
+}
+
+#[test]
+fn observed_append_lost_or_failed_commit_reply_never_mints_evidence_on_resolve() {
+    for fault in [Fault::DropReplyAfterCommit, Fault::Answer503AfterCommit] {
+        let door = observing_door();
+        door.inner.fault(fault);
+        let client = S3Client::new(door.clone(), "bucket");
+        let (receipt, observation) = client.append_with_observation("wal", b"abc").unwrap();
+        assert_eq!((receipt.start_offset, receipt.end_offset), (0, 3));
+        assert!(observation.is_none());
+        assert_eq!(door.inner.puts(), 1, "the committed append must not be sent again");
+        assert_eq!(client.append_resolutions().landed, 1);
+    }
+}
+
+#[test]
+fn observed_append_retry_returns_only_the_new_accepted_send_evidence() {
+    let door = observing_door();
+    door.inner.fault(Fault::Answer503Uncommitted);
+    let client = S3Client::new(door.clone(), "bucket");
+    let (receipt, observation) = client.append_with_observation("wal", b"abc").unwrap();
+    assert_eq!(receipt.end_offset, 3);
+    assert_eq!(*observation.unwrap().downcast::<SendWitness>().unwrap(), SendWitness(2));
+    assert_eq!(door.inner.puts(), 2);
+    assert_eq!(door.inner.object("wal"), b"abc");
+    assert_eq!(client.append_resolutions().absent, 1);
+}
+
+#[test]
+fn observed_append_unknown_resolution_refuses_instead_of_retrying() {
+    let door = observing_door();
+    door.inner.0.lock().unwrap().always_ambiguous = true;
+    door.inner.fault(Fault::DropReplyAfterCommit);
+    let client = S3Client::new(door.clone(), "bucket");
+    assert!(matches!(client.append_with_observation("wal", b"abc"), Err(ClientError::OutcomeUnknown { .. })));
+    assert_eq!(door.inner.puts(), 1);
+    assert_eq!(client.append_resolutions().ambiguous, 1);
+}
+
 /// What the fake door does with the next append it receives.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Fault {
