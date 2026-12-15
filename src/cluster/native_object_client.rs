@@ -1079,7 +1079,17 @@ impl NativeObjectClient {
         // Fixed Star routes are immutable for this catalog. Reuse only the
         // last route within this publication, and still probe each member.
         if !last_route.as_ref().is_some_and(|group| group.placement_id == extent.group) {
-            *last_route = Some(self.group(&extent.group)?);
+            let group = if retain_route {
+                self.group(&extent.group)?
+            } else {
+                let route = self.meta.read_chunk_route_owned(std::mem::take(&mut extent.group))?;
+                let mut group = Self::native_group(route)?;
+                // The route reply was checked against the request. Move its name into the
+                // completed extent while consuming the final endpoint strings below.
+                extent.group = std::mem::take(&mut group.placement_id);
+                group
+            };
+            *last_route = Some(group);
         }
         let endpoints: [Cow<'_, str>; 3] = if retain_route {
             let group = last_route.as_ref().unwrap();

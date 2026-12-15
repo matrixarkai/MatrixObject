@@ -752,8 +752,14 @@ impl RemoteMetaClient {
     }
     /// Read the inventory and retained membership fence after metadata quorum confirmation.
     pub fn read_chunk_route(&mut self, placement_id: &str) -> Result<super::ChunkGroupRoute, ObjectError> {
-        match self.call(MetaRequest::ReadChunkRoute { placement_id: placement_id.into() })? {
-            MetaReply::ChunkRoute(route) if route.group.as_ref().is_some_and(|g| g.placement_id == placement_id) => Ok(route),
+        self.read_chunk_route_owned(placement_id.into())
+    }
+
+    pub(super) fn read_chunk_route_owned(&mut self, placement_id: String) -> Result<super::ChunkGroupRoute, ObjectError> {
+        let request = MetaRequest::ReadChunkRoute { placement_id };
+        let MetaRequest::ReadChunkRoute { placement_id } = &request else { unreachable!() };
+        match self.try_call_admission(&request).0.into_result()? {
+            MetaReply::ChunkRoute(route) if route.group.as_ref().is_some_and(|g| &g.placement_id == placement_id) => Ok(route),
             _ => Err(ObjectError::Corruption("missing chunk route reply".into())),
         }
     }
