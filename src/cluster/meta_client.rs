@@ -1170,7 +1170,7 @@ impl RemoteMetaClient {
         };
         loop {
             let mut refusals = 0;
-            let mut unreachable = 0;
+            let mut unavailable = 0;
             for offset in 0..endpoints.len() {
                 let endpoint = &endpoints[(start + offset) % endpoints.len()];
                 if !self.live || self.endpoint != *endpoint {
@@ -1195,7 +1195,7 @@ impl RemoteMetaClient {
                                     }
                                     Err(error) => {
                                         last = MetaCallOutcome::Unreachable(error);
-                                        unreachable += 1;
+                                        unavailable += 1;
                                         continue;
                                     }
                                     Ok(Err(error)) => return (MetaCallOutcome::Refused(error), unadmitted),
@@ -1206,7 +1206,7 @@ impl RemoteMetaClient {
                         }
                         Err(error) => {
                             last = MetaCallOutcome::Unreachable(error);
-                            unreachable += 1;
+                            unavailable += 1;
                             continue;
                         }
                     }
@@ -1217,6 +1217,12 @@ impl RemoteMetaClient {
                         refusals += 1;
                     }
                     Ok(Ok(reply)) => return (MetaCallOutcome::Answered(reply), false),
+                    Ok(Err(error)) if read_only && super::consensus_unavailable(&error) => {
+                        // A voter can accept TCP before consensus can serve this read.
+                        unadmitted = false;
+                        last = MetaCallOutcome::Refused(error);
+                        unavailable += 1;
+                    }
                     Ok(Err(error)) => {
                         let proven = refusal_proves_not_admitted(&error);
                         return (MetaCallOutcome::Refused(error), proven);
@@ -1227,7 +1233,7 @@ impl RemoteMetaClient {
                         if !read_only {
                             return (last, false);
                         }
-                        unreachable += 1;
+                        unavailable += 1;
                     }
                 }
             }
@@ -1235,7 +1241,7 @@ impl RemoteMetaClient {
             // retry only when every voter explicitly refused admission.
             saw_all_refused |= refusals == endpoints.len();
             let retryable = refusals == endpoints.len()
-                || (read_only && refusals + unreachable == endpoints.len());
+                || (read_only && refusals + unavailable == endpoints.len());
             if !retryable || !retry_until.is_some_and(|deadline|
                 deadline.saturating_duration_since(Instant::now()) > retry_delay) {
                 break;
@@ -1769,13 +1775,19 @@ mod operation_deadline_tests {
         let worker = std::thread::spawn(move || {
             let (mut server, _) = listener.accept().unwrap();
             server.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            for reply in [MetaReply::NotLeader, MetaReply::RootNodes(Vec::new())] {
+            let replies = [
+                super::super::meta_message::encode_meta_reply(&MetaReply::NotLeader),
+                super::super::message::encode_failure(
+                    StatusCode::InvalidArgument,
+                    "invalid argument: metadata consensus deadline; last observed phase=queued; read request; no mutation submitted",
+                ),
+                super::super::meta_message::encode_meta_reply(&MetaReply::RootNodes(Vec::new())),
+            ];
+            for reply in replies {
                 let mut request = vec![0; expected.len()];
                 server.read_exact(&mut request).unwrap();
                 assert_eq!(request, expected);
-                server
-                    .write_all(&super::super::meta_message::encode_meta_reply(&reply))
-                    .unwrap();
+                server.write_all(&reply).unwrap();
             }
         });
         assert!(client.list_placement_nodes().unwrap().is_empty());
