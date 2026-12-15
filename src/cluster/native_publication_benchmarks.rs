@@ -645,7 +645,12 @@ fn measure_concurrent_native_publication() {
                         let allocated = trace_publication.then(Instant::now);
                         client.write_sealed_chunk(&stage, &owned, &PAYLOAD, attempt).unwrap();
                         let written = trace_publication.then(Instant::now);
-                        let published = client.publish(&stage, false).unwrap();
+                        let (published, publish_phases) = if trace_publication {
+                            let (published, phases) = client.measure_publish(&stage).unwrap();
+                            (published, Some(phases))
+                        } else {
+                            (client.publish(&stage, false).unwrap(), None)
+                        };
                         let finished = Instant::now();
                         if measure_allocations {
                             let (calls, bytes) = allocation_measurement::finish();
@@ -658,6 +663,7 @@ fn measure_concurrent_native_publication() {
                             (
                                 [begun - start, allocated - begun, written - allocated, finished - written],
                                 allocation_phases.unwrap(),
+                                publish_phases.unwrap(),
                             )
                         });
                         timings.push((finished - start, phases));
@@ -713,11 +719,12 @@ fn measure_concurrent_native_publication() {
             |percent: usize| samples[(samples.len() * percent).div_ceil(100) - 1].0.as_nanos();
         if trace_publication {
             for (total, phases) in samples.iter().rev().take(5) {
-                let (publication, allocation) = phases.unwrap();
+                let (publication, allocation, publishing) = phases.unwrap();
                 let [begin, allocate, write, publish] = publication.map(|time| time.as_nanos());
                 let [route, connect, probe, extend] = allocation.map(|time| time.as_nanos());
+                let [publish_route, verify, commit] = publishing.map(|time| time.as_nanos());
                 eprintln!(
-                    "NATIVE_CONCURRENT_TAIL clients={width} corpus={starting_objects} total_ns={} begin_ns={begin} allocate_ns={allocate} write_ns={write} publish_ns={publish} route_ns={route} connect_ns={connect} probe_ns={probe} extend_ns={extend}",
+                    "NATIVE_CONCURRENT_TAIL clients={width} corpus={starting_objects} total_ns={} begin_ns={begin} allocate_ns={allocate} write_ns={write} publish_ns={publish} route_ns={route} connect_ns={connect} probe_ns={probe} extend_ns={extend} publish_route_ns={publish_route} verify_ns={verify} commit_ns={commit}",
                     total.as_nanos(),
                 );
             }
