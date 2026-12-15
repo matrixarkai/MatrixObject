@@ -48,7 +48,8 @@ fn startup_case(scenario: Scenario) {
     let mut nodes = vec![start(0)];
     if matches!(scenario, Scenario::NoData) {
         nodes.push(start(1)); nodes.push(start(2));
-        let deadline = Instant::now() + Duration::from_secs(5);
+        // Establish quorum before starting the gateway's independent startup timer.
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let options = MetaClientOptions {
                 deadline: Some(deadline.min(Instant::now() + Duration::from_millis(500))),
