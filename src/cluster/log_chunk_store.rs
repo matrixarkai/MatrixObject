@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 /// A chunk of one log: the size a writer fills before it switches to the next.
 pub const LOG_CHUNK_LIMIT: u64 = 64 * 1024 * 1024;
+pub(super) const MAX_GROUP_REQUESTS: usize = 64;
 /// Chunk files held open at once. A SEALED chunk past this is closed (least recently used first)
 /// and reopened when something reads it again; nothing is refused for it.
 pub const MAX_OPEN_LOG_CHUNKS: usize = 256;
@@ -596,13 +597,15 @@ impl LogChunkStore {
     ) -> Result<Option<Vec<Result<LogOpReply, ObjectError>>>, ObjectError> {
         use super::log_op::FLAG_CREATE_SEALED;
 
-        if requests.len() < 2 || !self.publication_writes || !self.native_authority_present {
+        if !(2..=MAX_GROUP_REQUESTS).contains(&requests.len())
+            || !self.publication_writes || !self.native_authority_present
+        {
             return Ok(None);
         }
         let io_error = |error: std::io::Error| ObjectError::Corruption(error.to_string());
         let mut prepared = Vec::with_capacity(requests.len());
-        let mut paths = Vec::with_capacity(requests.len());
-        for request in requests {
+        let mut paths: [PathBuf; MAX_GROUP_REQUESTS] = std::array::from_fn(|_| PathBuf::new());
+        for (request, path_slot) in requests.iter().zip(&mut paths) {
             if request.version != 5
                 || request.op != OP_APPEND
                 || request.flags != FLAG_CREATE_SEALED
@@ -636,7 +639,7 @@ impl LogChunkStore {
                 return Ok(None);
             };
             prepared.push((key, owner));
-            paths.push(path);
+            *path_slot = path;
         }
         self.native_authority()?.commit_distinct(&prepared).map_err(io_error)?;
 
