@@ -627,8 +627,15 @@ fn measure_concurrent_native_publication() {
                             "bucket", &key, "writer", nonce, PAYLOAD.len() as u64, None, 120_000,
                         ).unwrap();
                         let begun = trace_publication.then(Instant::now);
-                        let owned = client.allocate(&mut stage, "native-group", PAYLOAD.len() as u64)
-                            .unwrap();
+                        let (owned, allocation_phases) = if trace_publication {
+                            let (owned, phases) = client.measure_allocate(
+                                &mut stage, Some("native-group"), PAYLOAD.len() as u64,
+                            ).unwrap();
+                            (owned, Some(phases))
+                        } else {
+                            (client.allocate(&mut stage, "native-group", PAYLOAD.len() as u64)
+                                .unwrap(), None)
+                        };
                         let allocated = trace_publication.then(Instant::now);
                         client.write_sealed_chunk(&stage, &owned, &PAYLOAD, attempt).unwrap();
                         let written = trace_publication.then(Instant::now);
@@ -637,7 +644,10 @@ fn measure_concurrent_native_publication() {
                         let phases = trace_publication.then(|| {
                             let (begun, allocated, written) =
                                 (begun.unwrap(), allocated.unwrap(), written.unwrap());
-                            [begun - start, allocated - begun, written - allocated, finished - written]
+                            (
+                                [begun - start, allocated - begun, written - allocated, finished - written],
+                                allocation_phases.unwrap(),
+                            )
                         });
                         timings.push((finished - start, phases));
                         assert_eq!(published.manifest.length, PAYLOAD.len() as u64);
@@ -678,9 +688,11 @@ fn measure_concurrent_native_publication() {
             |percent: usize| samples[(samples.len() * percent).div_ceil(100) - 1].0.as_nanos();
         if trace_publication {
             for (total, phases) in samples.iter().rev().take(5) {
-                let [begin, allocate, write, publish] = phases.unwrap().map(|time| time.as_nanos());
+                let (publication, allocation) = phases.unwrap();
+                let [begin, allocate, write, publish] = publication.map(|time| time.as_nanos());
+                let [route, connect, probe, extend] = allocation.map(|time| time.as_nanos());
                 eprintln!(
-                    "NATIVE_CONCURRENT_TAIL clients={width} corpus={starting_objects} total_ns={} begin_ns={begin} allocate_ns={allocate} write_ns={write} publish_ns={publish}",
+                    "NATIVE_CONCURRENT_TAIL clients={width} corpus={starting_objects} total_ns={} begin_ns={begin} allocate_ns={allocate} write_ns={write} publish_ns={publish} route_ns={route} connect_ns={connect} probe_ns={probe} extend_ns={extend}",
                     total.as_nanos(),
                 );
             }
