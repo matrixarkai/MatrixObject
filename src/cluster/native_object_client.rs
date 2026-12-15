@@ -131,6 +131,7 @@ struct AdmittedWriteRoute {
     group: InlineRouteString,
     endpoints: [InlineRouteString; 3],
     clients: [RemoteReplicaClient; 3],
+    create_capacity: Option<usize>,
 }
 
 struct SealedWriteConnections {
@@ -614,7 +615,12 @@ impl NativeObjectClient {
         ];
         #[cfg(test)]
         let probing = connecting.map(|_| Instant::now());
-        let request = LogOpRequest::storage_probe();
+        let probe_create = length <= super::log_op::MAX_OP_DATA as u64;
+        let request = if probe_create {
+            LogOpRequest::create_sealed_storage_probe()
+        } else {
+            LogOpRequest::storage_probe()
+        };
         let mut replies = std::array::from_fn(|_| None);
         {
             let mut pending = std::array::from_fn(|_| None);
@@ -627,16 +633,24 @@ impl NativeObjectClient {
             collect_member_replies(&mut pending, &mut replies, #[cfg(test)] None);
         }
         let mut replicas = Vec::with_capacity(3);
+        let mut create_capacity = probe_create.then_some(super::log_op::MAX_OP_DATA);
         for (index, ((client, result), member_id)) in
             clients.iter_mut().zip(replies).zip(group.member_ids).enumerate()
         {
             let result = result.unwrap();
-            let probe = if reused[index] && result.is_err() && client.needs_standalone_reconnect() {
-                // The connection can close between checking it and sending the read-only probe.
-                *client = RemoteReplicaClient::connect_for_native_control(client.endpoint(), &self.replica)?;
-                client.log_call(LogOpRequest::storage_probe())?
-            } else {
-                member_log_reply(result, client)?
+            let probe = match member_log_reply(result, client) {
+                Ok(probe) if !probe_create || probe.storage_incarnation()
+                    .is_some_and(|root| probe.has_storage_write_protocol(root)) => probe,
+                _ if probe_create || (reused[index] && client.needs_standalone_reconnect()) => {
+                    create_capacity = None;
+                    if client.needs_standalone_reconnect() {
+                        *client = RemoteReplicaClient::connect_for_native_control(client.endpoint(), &self.replica)?;
+                    }
+                    // Older replicas may reject the capability flag. The ordinary read-only
+                    // probe still admits an allocation against those replicas.
+                    client.log_call(LogOpRequest::storage_probe())?
+                }
+                result => result?,
             };
             let root = probe
                 .storage_incarnation()
@@ -644,6 +658,9 @@ impl NativeObjectClient {
             if !probe.has_storage_write_protocol(root) {
                 return Err(invalid("storage publication writes are unavailable").into());
             }
+            create_capacity = create_capacity.and_then(|limit| {
+                capacity_of(&probe, &self.replica).ok().map(|capacity| limit.min(capacity))
+            });
             replicas.push(InitializedReplica {
                 member_id,
                 storage_incarnation: root.to_vec(),
@@ -711,6 +728,7 @@ impl NativeObjectClient {
             group: route_group,
             endpoints: clients.each_ref().map(|client| InlineRouteString::capture(client.endpoint())),
             clients,
+            create_capacity,
         });
         Ok(owned)
     }
@@ -785,19 +803,22 @@ impl NativeObjectClient {
             .ok_or_else(|| invalid("stage range overflow"))? < stage.start.target_length;
         // Admission has already checked this fixed route. Reuse it once for
         // the matching allocation, while still probing each storage incarnation.
-        let (endpoints, mut clients) = match self.admitted_write_route.take() {
+        let (endpoints, mut clients, create_capacity) = match self.admitted_write_route.take() {
             Some(route) if route.stage_id == stage.start.stage_id
                 && route.allocation_id == owned.allocation_id
                 && route.group.as_ref() == extent.group => (
                     route.endpoints,
                     route.clients.map(|client| client.reusable_standalone_socket().then_some(client)),
+                    route.create_capacity,
                 ),
             _ => {
                 let endpoints: [String; 3] = self.group(&extent.group)?.api_endpoints.try_into().unwrap();
-                (endpoints.map(InlineRouteString::Owned), std::array::from_fn(|_| None))
+                (endpoints.map(InlineRouteString::Owned), std::array::from_fn(|_| None), None)
             }
         };
         let mut requests: [Option<LogOpRequest>; 3] = std::array::from_fn(|_| None);
+        let reuse_create_probe = create_capacity.is_some_and(|capacity| data.len() <= capacity)
+            && clients.iter().all(Option::is_some);
         let mut identities = [([0; 16], [0; 16]); 3];
         let mut capacity = super::log_op::MAX_OP_DATA;
         let mut sealed = [false; 3];
@@ -854,10 +875,10 @@ impl NativeObjectClient {
         };
         #[cfg(test)]
         let create_probe = started.map(|_| Instant::now());
-        if create_sealed && supports_combined_seal(
+        if create_sealed && (reuse_create_probe || supports_combined_seal(
             &mut clients, &identities, LogOpRequest::create_sealed_storage_probe(),
             Some((data.len(), &self.replica)),
-        ) {
+        )) {
             #[cfg(test)]
             let creating = started.map(|_| Instant::now());
             let tag = identity.record_tag(extent.volume_id, extent.chunk_id, binding.chunk_generation,
