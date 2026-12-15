@@ -469,9 +469,11 @@ fn measure_repair_pacing_across_destinations() {
 #[test]
 #[ignore = "release-mode publication benchmark with concurrent network clients"]
 fn measure_concurrent_native_publication() {
+    use crate::cluster::meta_server::native_object_path_tests::allocation_measurement;
     const PER_CLIENT: usize = 64;
     const PAYLOAD: [u8; 4096] = [63; 4096];
     let trace_publication = std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_CONCURRENT_PUBLICATION").is_some();
+    let measure_allocations = std::env::var_os("MATRIXOBJECT_NATIVE_MEASURE_CONCURRENT_ALLOCATIONS").is_some();
     let starting_objects = std::env::var("MATRIXOBJECT_NATIVE_CONCURRENT_PREFILL_OBJECTS")
         .map(|value| value.parse::<usize>().expect("invalid concurrent publication prefill count"))
         .unwrap_or(0);
@@ -588,7 +590,7 @@ fn measure_concurrent_native_publication() {
         let before = cluster_write_bytes(&cluster);
         let started = Instant::now();
         let concurrent_start = trace_control.then(clock);
-        let (mut samples, control_samples) = std::thread::scope(|scope| {
+        let (mut samples, control_samples, allocations) = std::thread::scope(|scope| {
             let controllers: Vec<_> = controls.into_iter().enumerate().map(|(control, (mut client, key))| {
                 let start_gate = &start_gate;
                 let writers_left = &writers_left;
@@ -615,6 +617,7 @@ fn measure_concurrent_native_publication() {
                 let writers_left = &writers_left;
                 scope.spawn(move || {
                     let mut timings = Vec::with_capacity(PER_CLIENT);
+                    let mut allocations = (0, 0);
                     start_gate.wait();
                     for object in 0..PER_CLIENT {
                         let id = writer * PER_CLIENT + object + 1;
@@ -622,6 +625,9 @@ fn measure_concurrent_native_publication() {
                         let mut nonce = [0; 32];
                         let attempt = (id as u128).to_le_bytes();
                         nonce[..16].copy_from_slice(&attempt);
+                        if measure_allocations {
+                            allocation_measurement::start();
+                        }
                         let start = Instant::now();
                         let mut stage = client.begin(
                             "bucket", &key, "writer", nonce, PAYLOAD.len() as u64, None, 120_000,
@@ -641,6 +647,11 @@ fn measure_concurrent_native_publication() {
                         let written = trace_publication.then(Instant::now);
                         let published = client.publish(&stage, false).unwrap();
                         let finished = Instant::now();
+                        if measure_allocations {
+                            let (calls, bytes) = allocation_measurement::finish();
+                            allocations.0 += calls;
+                            allocations.1 += bytes;
+                        }
                         let phases = trace_publication.then(|| {
                             let (begun, allocated, written) =
                                 (begun.unwrap(), allocated.unwrap(), written.unwrap());
@@ -653,15 +664,29 @@ fn measure_concurrent_native_publication() {
                         assert_eq!(published.manifest.length, PAYLOAD.len() as u64);
                     }
                     writers_left.fetch_sub(1, std::sync::atomic::Ordering::Release);
-                    timings
+                    (timings, allocations)
                 })
             }).collect::<Vec<_>>();
-            let samples = requests.into_iter().flat_map(|task| task.join().unwrap()).collect::<Vec<_>>();
+            let mut samples = Vec::with_capacity(width * PER_CLIENT);
+            let mut allocations = (0, 0);
+            for task in requests {
+                let (timings, (calls, bytes)) = task.join().unwrap();
+                samples.extend(timings);
+                allocations.0 += calls;
+                allocations.1 += bytes;
+            }
             let controls = controllers.into_iter().map(|task| task.join().unwrap()).collect::<Vec<_>>();
-            (samples, controls)
+            (samples, controls, allocations)
         });
         let elapsed = started.elapsed();
         let after = cluster_write_bytes(&cluster);
+        if measure_allocations {
+            let (calls, bytes) = allocations;
+            eprintln!(
+                "NATIVE_CONCURRENT_ALLOC clients={width} corpus={starting_objects} samples={} calls={calls} requested={bytes}",
+                samples.len(),
+            );
+        }
         if let Some(sample) = block_sample {
             let sectors = sample.written_sectors();
             let written = sectors.checked_mul(512).expect("block device write count overflow");
