@@ -474,6 +474,16 @@ fn measure_concurrent_native_publication() {
     let starting_objects = std::env::var("MATRIXOBJECT_NATIVE_CONCURRENT_PREFILL_OBJECTS")
         .map(|value| value.parse::<usize>().expect("invalid concurrent publication prefill count"))
         .unwrap_or(0);
+    let prefill_clients = std::env::var("MATRIXOBJECT_NATIVE_CONCURRENT_PREFILL_CLIENTS")
+        .map(|value| value.parse::<usize>().expect("invalid concurrent publication prefill client count"))
+        .unwrap_or(1);
+    assert!((1..=8).contains(&prefill_clients), "expected one to eight prefill clients");
+    let widths: &[usize] = match std::env::var("MATRIXOBJECT_NATIVE_CONCURRENT_PUBLISHERS").as_deref() {
+        Ok("1") => &[1],
+        Ok("8") => &[8],
+        Err(std::env::VarError::NotPresent) => &[1, 8],
+        _ => panic!("expected one or eight concurrent publishers"),
+    };
     let control_clients = std::env::var("MATRIXOBJECT_NATIVE_CONTROL_CLIENTS")
         .map(|value| value.parse::<usize>().expect("invalid metadata client count"))
         .unwrap_or_else(|_| usize::from(
@@ -483,25 +493,36 @@ fn measure_concurrent_native_publication() {
     let trace_control = control_clients != 0
         && std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_METADATA_READS").is_some();
     let clock = crate::cluster::consensus_checkpoint::checkpoint_clock_ns;
-    for width in [1, 8] {
+    for &width in widths {
         let cluster = Cluster::new();
         if starting_objects != 0 {
-            let mut prefill = cluster.benchmark_prefill_client(Cluster::benchmark_prefill_timeout());
-            for index in 0..starting_objects {
-                let key = format!("prefill-{index:08}");
-                let attempt = (index as u128 + 1).to_le_bytes();
-                let mut nonce = [0; 32];
-                nonce[..16].copy_from_slice(&attempt);
-                let mut stage = prefill.begin(
-                    "bucket", &key, "prefill", nonce, PAYLOAD.len() as u64, None, 120_000,
-                ).unwrap();
-                let chunk = prefill.allocate(&mut stage, "native-group", PAYLOAD.len() as u64).unwrap();
-                prefill.write_sealed_chunk(&stage, &chunk, &PAYLOAD, attempt).unwrap();
-                prefill.publish(&stage, false).unwrap();
-                if (index + 1) % 1024 == 0 || index + 1 == starting_objects {
-                    eprintln!("NATIVE_CONCURRENT_PREFILL clients={width} objects={}", index + 1);
+            let completed = std::sync::atomic::AtomicUsize::new(0);
+            let timeout = Cluster::benchmark_prefill_timeout();
+            std::thread::scope(|scope| {
+                for writer in 0..prefill_clients {
+                    let completed = &completed;
+                    let mut prefill = cluster.benchmark_prefill_client(timeout);
+                    scope.spawn(move || {
+                        for index in (writer..starting_objects).step_by(prefill_clients) {
+                            let key = format!("prefill-{index:08}");
+                            let attempt = (index as u128 + 1).to_le_bytes();
+                            let mut nonce = [0; 32];
+                            nonce[..16].copy_from_slice(&attempt);
+                            let mut stage = prefill.begin(
+                                "bucket", &key, "prefill", nonce, PAYLOAD.len() as u64, None, 120_000,
+                            ).unwrap();
+                            let chunk = prefill.allocate(&mut stage, "native-group", PAYLOAD.len() as u64).unwrap();
+                            prefill.write_sealed_chunk(&stage, &chunk, &PAYLOAD, attempt).unwrap();
+                            prefill.publish(&stage, false).unwrap();
+                            let total = completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                            if total % 1024 == 0 || total == starting_objects {
+                                eprintln!("NATIVE_CONCURRENT_PREFILL clients={width} objects={total}");
+                            }
+                        }
+                    });
                 }
-            }
+            });
+            assert_eq!(completed.into_inner(), starting_objects);
         }
         let clients = (0..width).map(|_| cluster.client()).collect::<Vec<_>>();
         let mut controls: Vec<_> = (0..control_clients).map(|index| {
