@@ -286,7 +286,12 @@ impl LogChunkStore {
     }
 
     fn path(&self, volume: u64, chunk: u64) -> PathBuf {
-        self.dir.join(format!("{volume:016x}-{chunk:016x}.log"))
+        use std::io::Write as _;
+
+        // Two fixed-width hexadecimal identifiers, a separator, and the suffix.
+        let mut name = [0; 16 + 1 + 16 + 4];
+        write!(&mut name[..], "{volume:016x}-{chunk:016x}.log").unwrap();
+        self.dir.join(std::str::from_utf8(&name).unwrap())
     }
 
     #[cfg(feature = "metadata-consensus")]
