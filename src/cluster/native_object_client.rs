@@ -127,8 +127,8 @@ pub struct NativeObjectClient {
 struct AdmittedWriteRoute {
     stage_id: u64,
     allocation_id: u64,
-    group: String,
-    endpoints: [ReconnectEndpoint; 3],
+    group: InlineRouteString,
+    endpoints: [InlineRouteString; 3],
     clients: [RemoteReplicaClient; 3],
 }
 
@@ -137,12 +137,12 @@ struct SealedWriteConnections {
     clients: [Option<RemoteReplicaClient>; 3],
 }
 
-enum ReconnectEndpoint {
+enum InlineRouteString {
     Inline { bytes: [u8; 64], len: usize },
     Owned(String),
 }
 
-impl ReconnectEndpoint {
+impl InlineRouteString {
     fn capture(endpoint: &str) -> Self {
         let mut bytes = [0; 64];
         let len = endpoint.len();
@@ -154,7 +154,7 @@ impl ReconnectEndpoint {
     }
 }
 
-impl AsRef<str> for ReconnectEndpoint {
+impl AsRef<str> for InlineRouteString {
     fn as_ref(&self) -> &str {
         match self {
             Self::Inline { bytes, len } => std::str::from_utf8(&bytes[..*len]).unwrap(),
@@ -641,9 +641,10 @@ impl NativeObjectClient {
                     .checked_add(c.extent.as_ref().unwrap().length)
                     .ok_or_else(|| invalid("stage offset overflow"))
             })?;
+        let route_group = InlineRouteString::capture(&group.placement_id);
         let owned = NativeOwnedChunk {
             extent: Some(ChunkExtent {
-                group: group.placement_id.clone(),
+                group: group.placement_id,
                 kind: CHUNK_KIND_LOG,
                 object_offset: offset,
                 length,
@@ -685,8 +686,8 @@ impl NativeObjectClient {
         self.admitted_write_route = Some(AdmittedWriteRoute {
             stage_id: stage.start.stage_id,
             allocation_id: owned.allocation_id,
-            group: group.placement_id,
-            endpoints: clients.each_ref().map(|client| ReconnectEndpoint::capture(client.endpoint())),
+            group: route_group,
+            endpoints: clients.each_ref().map(|client| InlineRouteString::capture(client.endpoint())),
             clients,
         });
         Ok(owned)
@@ -765,13 +766,13 @@ impl NativeObjectClient {
         let (endpoints, mut clients) = match self.admitted_write_route.take() {
             Some(route) if route.stage_id == stage.start.stage_id
                 && route.allocation_id == owned.allocation_id
-                && route.group == extent.group => (
+                && route.group.as_ref() == extent.group => (
                     route.endpoints,
                     route.clients.map(|client| client.reusable_standalone_socket().then_some(client)),
                 ),
             _ => {
                 let endpoints: [String; 3] = self.group(&extent.group)?.api_endpoints.try_into().unwrap();
-                (endpoints.map(ReconnectEndpoint::Owned), std::array::from_fn(|_| None))
+                (endpoints.map(InlineRouteString::Owned), std::array::from_fn(|_| None))
             }
         };
         let mut requests: [Option<LogOpRequest>; 3] = std::array::from_fn(|_| None);
