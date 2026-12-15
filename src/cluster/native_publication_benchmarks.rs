@@ -471,6 +471,7 @@ fn measure_repair_pacing_across_destinations() {
 fn measure_concurrent_native_publication() {
     const PER_CLIENT: usize = 64;
     const PAYLOAD: [u8; 4096] = [63; 4096];
+    let trace_publication = std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_CONCURRENT_PUBLICATION").is_some();
     let starting_objects = std::env::var("MATRIXOBJECT_NATIVE_CONCURRENT_PREFILL_OBJECTS")
         .map(|value| value.parse::<usize>().expect("invalid concurrent publication prefill count"))
         .unwrap_or(0);
@@ -625,11 +626,20 @@ fn measure_concurrent_native_publication() {
                         let mut stage = client.begin(
                             "bucket", &key, "writer", nonce, PAYLOAD.len() as u64, None, 120_000,
                         ).unwrap();
+                        let begun = trace_publication.then(Instant::now);
                         let owned = client.allocate(&mut stage, "native-group", PAYLOAD.len() as u64)
                             .unwrap();
+                        let allocated = trace_publication.then(Instant::now);
                         client.write_sealed_chunk(&stage, &owned, &PAYLOAD, attempt).unwrap();
+                        let written = trace_publication.then(Instant::now);
                         let published = client.publish(&stage, false).unwrap();
-                        timings.push(start.elapsed());
+                        let finished = Instant::now();
+                        let phases = trace_publication.then(|| {
+                            let (begun, allocated, written) =
+                                (begun.unwrap(), allocated.unwrap(), written.unwrap());
+                            [begun - start, allocated - begun, written - allocated, finished - written]
+                        });
+                        timings.push((finished - start, phases));
                         assert_eq!(published.manifest.length, PAYLOAD.len() as u64);
                     }
                     writers_left.fetch_sub(1, std::sync::atomic::Ordering::Release);
@@ -663,9 +673,18 @@ fn measure_concurrent_native_publication() {
         }
         let baseline = std::env::var_os("MATRIXOBJECT_NATIVE_DATA_TEST_BIN").is_some();
         let groups = cluster.ownership_groups_since(&ownership_offsets);
-        samples.sort_unstable();
+        samples.sort_unstable_by_key(|(total, _)| *total);
         let percentile =
-            |percent: usize| samples[(samples.len() * percent).div_ceil(100) - 1].as_nanos();
+            |percent: usize| samples[(samples.len() * percent).div_ceil(100) - 1].0.as_nanos();
+        if trace_publication {
+            for (total, phases) in samples.iter().rev().take(5) {
+                let [begin, allocate, write, publish] = phases.unwrap().map(|time| time.as_nanos());
+                eprintln!(
+                    "NATIVE_CONCURRENT_TAIL clients={width} corpus={starting_objects} total_ns={} begin_ns={begin} allocate_ns={allocate} write_ns={write} publish_ns={publish}",
+                    total.as_nanos(),
+                );
+            }
+        }
         eprintln!(
             "NATIVE_CONCURRENT baseline={baseline} clients={width} objects={} data_B={} meta_B={} logical_B={} elapsed_ms={} p50_ns={} p95_ns={} p99_ns={} groups={groups:?} starting_objects={starting_objects}",
             samples.len(), after.0 - before.0, after.1 - before.1, samples.len() * PAYLOAD.len(),
