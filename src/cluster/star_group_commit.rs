@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 use super::*;
+use crate::cluster::log_chunk_store::MAX_GROUP_REQUESTS;
 use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::TryLockError;
 use std::thread::JoinHandle;
 
-const MAX_GROUP_REQUESTS: usize = 64;
 const MAX_GROUP_MUTATIONS: usize = 64;
 type ResultReply = Result<ReplicaReply, ObjectError>;
 
