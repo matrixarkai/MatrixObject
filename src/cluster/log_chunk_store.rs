@@ -291,7 +291,11 @@ impl LogChunkStore {
         // Two fixed-width hexadecimal identifiers, a separator, and the suffix.
         let mut name = [0; 16 + 1 + 16 + 4];
         write!(&mut name[..], "{volume:016x}-{chunk:016x}.log").unwrap();
-        self.dir.join(std::str::from_utf8(&name).unwrap())
+        let directory = self.dir.as_os_str();
+        let mut path = PathBuf::with_capacity(directory.len() + 1 + name.len());
+        path.as_mut_os_string().push(directory);
+        path.push(std::str::from_utf8(&name).unwrap());
+        path
     }
 
     #[cfg(feature = "metadata-consensus")]
