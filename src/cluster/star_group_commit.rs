@@ -452,10 +452,13 @@ fn apply_jobs(
         if ownership_batching && count > 1 && !guard.health.maintenance() {
             check_replica_health(guard)?;
             if let Some(store) = guard.log_chunks.as_mut() {
-                let requests: Vec<_> = run.iter()
-                    .map(|job| fresh_create(job.request.as_ref().unwrap()).unwrap())
-                    .collect();
-                if let Some(replies) = store.apply_fresh_sealed_batch(&requests)? {
+                let mut fresh_requests = run.iter()
+                    .map(|job| fresh_create(job.request.as_ref().unwrap()).unwrap());
+                let mut requests = [fresh_requests.next().unwrap(); MAX_GROUP_REQUESTS];
+                for (slot, request) in requests[1..count].iter_mut().zip(fresh_requests) {
+                    *slot = request;
+                }
+                if let Some(replies) = store.apply_fresh_sealed_batch(&requests[..count])? {
                     for (job, reply) in run.iter_mut().zip(replies) {
                         job.result = Some(reply.and_then(|reply| {
                             crate::cluster::message::check_reply_size(
