@@ -122,6 +122,7 @@ pub struct NativeObjectClient {
     origin: std::sync::Arc<()>,
     admitted_write_route: Option<AdmittedWriteRoute>,
     sealed_write_connections: Option<SealedWriteConnections>,
+    publication_connections: [Option<RemoteReplicaClient>; 3],
 }
 
 struct AdmittedWriteRoute {
@@ -172,6 +173,7 @@ impl NativeObjectClient {
             origin: std::sync::Arc::new(()),
             admitted_write_route: None,
             sealed_write_connections: None,
+            publication_connections: std::array::from_fn(|_| None),
         }
     }
     pub fn with_chunk_bytes(mut self, bytes: u64) -> Result<Self, ObjectError> {
@@ -591,11 +593,24 @@ impl NativeObjectClient {
     ) -> Result<NativeOwnedChunk, NativeObjectError> {
         #[cfg(test)]
         let connecting = timings.as_ref().map(|_| Instant::now());
+        let mut reused = [false; 3];
+        let mut connect_member = |index: usize, endpoint: String| {
+            if let Some(mut client) = self.publication_connections[index].take() {
+                if client.endpoint() == endpoint
+                    && client.prepare_direct_for_reuse(&self.replica, &self.replica)
+                    && client.reusable_standalone_socket()
+                {
+                    reused[index] = true;
+                    return Ok(client);
+                }
+            }
+            RemoteReplicaClient::connect_for_native_control(endpoint, &self.replica)
+        };
         let [first, second, third]: [String; 3] = group.api_endpoints.try_into().unwrap();
         let mut clients = [
-            RemoteReplicaClient::connect_for_native_control(first, &self.replica)?,
-            RemoteReplicaClient::connect_for_native_control(second, &self.replica)?,
-            RemoteReplicaClient::connect_for_native_control(third, &self.replica)?,
+            connect_member(0, first)?,
+            connect_member(1, second)?,
+            connect_member(2, third)?,
         ];
         #[cfg(test)]
         let probing = connecting.map(|_| Instant::now());
@@ -612,10 +627,17 @@ impl NativeObjectClient {
             collect_member_replies(&mut pending, &mut replies, #[cfg(test)] None);
         }
         let mut replicas = Vec::with_capacity(3);
-        for ((client, result), member_id) in
-            clients.iter().zip(replies).zip(group.member_ids)
+        for (index, ((client, result), member_id)) in
+            clients.iter_mut().zip(replies).zip(group.member_ids).enumerate()
         {
-            let probe = member_log_reply(result.unwrap(), client)?;
+            let result = result.unwrap();
+            let probe = if reused[index] && result.is_err() && client.needs_standalone_reconnect() {
+                // The connection can close between checking it and sending the read-only probe.
+                *client = RemoteReplicaClient::connect_for_native_control(client.endpoint(), &self.replica)?;
+                client.log_call(LogOpRequest::storage_probe())?
+            } else {
+                member_log_reply(result, client)?
+            };
             let root = probe
                 .storage_incarnation()
                 .ok_or_else(|| invalid("storage probe omitted its incarnation"))?;
@@ -1144,6 +1166,7 @@ impl NativeObjectClient {
             collect_member_replies(&mut pending, &mut seals, #[cfg(test)] None);
         }
         let mut footer = None;
+        let mut validated_connections = std::array::from_fn(|_| None);
         for (index, (client, root, init, probe)) in members.into_iter().enumerate() {
             let reply = match seals[index].take() {
                 Some(result) => member_log_reply(result, &client)?,
@@ -1168,7 +1191,9 @@ impl NativeObjectClient {
                 }
                 footer = Some(current);
             }
+            validated_connections[index] = Some(client);
         }
+        self.publication_connections = validated_connections;
         extent.flags = if tail {
             CHUNK_FLAG_TAIL
         } else {
