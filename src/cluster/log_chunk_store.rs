@@ -55,6 +55,7 @@ pub struct LogChunkStore {
     // Pending keys fence mutations during directory sync. Keep the transition buffer between batches.
     completing_native_batch: Vec<((u64, u64), OwnerState)>,
     completing_native_replies: Vec<Result<LogOpReply, ObjectError>>,
+    native_batch_paths: Vec<PathBuf>,
     publication_payload_limit: usize,
     // Release ownership after all cached chunk handles.
     directory_lock: Option<Arc<File>>,
@@ -212,6 +213,7 @@ impl LogChunkStore {
             native_authority: None,
             completing_native_batch: Vec::new(),
             completing_native_replies: Vec::new(),
+            native_batch_paths: Vec::new(),
             publication_payload_limit: super::log_op::MAX_OP_DATA + 256,
         })
     }
@@ -303,16 +305,22 @@ impl LogChunkStore {
     }
 
     fn path(&self, volume: u64, chunk: u64) -> PathBuf {
+        let mut path = PathBuf::new();
+        self.write_path(&mut path, volume, chunk);
+        path
+    }
+
+    fn write_path(&self, path: &mut PathBuf, volume: u64, chunk: u64) {
         use std::io::Write as _;
 
         // Two fixed-width hexadecimal identifiers, a separator, and the suffix.
         let mut name = [0; 16 + 1 + 16 + 4];
         write!(&mut name[..], "{volume:016x}-{chunk:016x}.log").unwrap();
         let directory = self.dir.as_os_str();
-        let mut path = PathBuf::with_capacity(directory.len() + 1 + name.len());
+        path.clear();
+        path.reserve(directory.len() + 1 + name.len());
         path.as_mut_os_string().push(directory);
         path.push(std::str::from_utf8(&name).unwrap());
-        path
     }
 
     #[cfg(feature = "metadata-consensus")]
@@ -407,12 +415,18 @@ impl LogChunkStore {
         &mut self,
         request: &LogOpRequest,
         create: bool,
-        initialization: Option<(PathBuf, bool)>,
+        initialization: Option<(&Path, bool)>,
     ) -> Result<Option<&mut LogChunk>, ObjectError> {
         let key = (request.volume, request.chunk);
         if !self.chunks.contains_key(&key) {
-            let (path, fresh) = initialization
-                .unwrap_or_else(|| (self.path(request.volume, request.chunk), false));
+            let fallback;
+            let (path, fresh) = match initialization {
+                Some(initialization) => initialization,
+                None => {
+                    fallback = self.path(request.volume, request.chunk);
+                    (fallback.as_path(), false)
+                }
+            };
             // A missing-chunk query neither caches a handle nor reserves storage.
             if self.directory_lock.is_none()
                 && !create
@@ -439,7 +453,7 @@ impl LogChunkStore {
             let read_hint = (request.op == OP_READ && request.length != 0)
                 .then_some((request.offset, &mut self.cache));
             let opened = match LogChunk::open_with_read_hint(
-                &path, request.generation, LOG_CHUNK_LIMIT, mode, read_hint,
+                path, request.generation, LOG_CHUNK_LIMIT, mode, read_hint,
             ) {
                 Err(LogError::Io(error))
                     if matches!(mode, LogChunkOpenMode::Existing | LogChunkOpenMode::Initialized)
@@ -599,7 +613,7 @@ impl LogChunkStore {
                 authority.authorize(request.volume,request.chunk,request.generation,initialization).map_err(|e| ObjectError::PreconditionFailed(e.to_string()))?;
             }
         }
-        self.apply_authorized(request, commit, initialization_path.map(|path| (path, fresh)), true)
+        self.apply_authorized(request, commit, initialization_path.as_deref().map(|path| (path, fresh)), true)
     }
 
     /// Apply a contiguous run of distinct fresh creates. None leaves the run unchanged.
@@ -645,7 +659,12 @@ impl LogChunkStore {
             return Ok(None);
         }
         let mut prepared = std::mem::take(&mut self.completing_native_batch);
-        let result = self.prepare_fresh_sealed_transitions(requests, &mut prepared);
+        let mut paths = std::mem::take(&mut self.native_batch_paths);
+        if paths.len() < requests.len() {
+            paths.resize_with(requests.len(), PathBuf::new);
+        }
+        let result = self.prepare_fresh_sealed_transitions(requests, &mut prepared, &mut paths);
+        self.native_batch_paths = paths;
         if !matches!(result, Ok(Some(_))) {
             prepared.clear();
         }
@@ -657,13 +676,13 @@ impl LogChunkStore {
         &mut self,
         requests: &[&LogOpRequest],
         prepared: &mut Vec<((u64, u64), OwnerState)>,
+        paths: &mut [PathBuf],
     ) -> Result<Option<PendingFreshBatch>, ObjectError> {
         use super::log_op::FLAG_CREATE_SEALED;
 
         let io_error = |error: std::io::Error| ObjectError::Corruption(error.to_string());
         prepared.reserve(requests.len());
-        let mut paths: [PathBuf; MAX_GROUP_REQUESTS] = std::array::from_fn(|_| PathBuf::new());
-        for (request, path_slot) in requests.iter().zip(&mut paths) {
+        for (request, path) in requests.iter().zip(paths.iter_mut()) {
             if request.version != 5
                 || request.op != OP_APPEND
                 || request.flags != FLAG_CREATE_SEALED
@@ -677,7 +696,7 @@ impl LogChunkStore {
             {
                 return Ok(None);
             }
-            let path = self.path(key.0, key.1);
+            self.write_path(path, key.0, key.1);
             let Ok(authority) = self.native_authority() else {
                 return Ok(None);
             };
@@ -697,12 +716,11 @@ impl LogChunkStore {
                 return Ok(None);
             };
             prepared.push((key, owner));
-            *path_slot = path;
         }
         self.native_authority()?.commit_distinct(prepared).map_err(io_error)?;
 
         let mut replies = std::mem::take(&mut self.completing_native_replies);
-        replies.extend(requests.iter().zip(paths).map(|(request, path)| {
+        replies.extend(requests.iter().zip(paths.iter()).map(|(request, path)| {
             self.apply_authorized(request, false, Some((path, true)), false)
         }));
         let mut reply = replies.iter();
@@ -746,8 +764,12 @@ impl LogChunkStore {
     }
 
     #[cfg(test)]
-    pub(super) fn native_batch_buffer_capacities(&self) -> (usize, usize) {
-        (self.completing_native_batch.capacity(), self.completing_native_replies.capacity())
+    pub(super) fn native_batch_buffer_capacities(&self) -> (usize, usize, usize) {
+        (
+            self.completing_native_batch.capacity(),
+            self.completing_native_replies.capacity(),
+            self.native_batch_paths.iter().map(PathBuf::capacity).sum(),
+        )
     }
 
     fn check_native_batch_key(&self, key: (u64, u64)) -> Result<(), ObjectError> {
@@ -763,7 +785,7 @@ impl LogChunkStore {
         &mut self,
         request: &LogOpRequest,
         commit: bool,
-        initialization: Option<(PathBuf, bool)>,
+        initialization: Option<(&Path, bool)>,
         complete_owner: bool,
     ) -> Result<LogOpReply, ObjectError> {
         let key = (request.volume, request.chunk);
@@ -800,7 +822,7 @@ impl LogChunkStore {
         request: &LogOpRequest,
         commit: bool,
         dirtied: &mut bool,
-        initialization: Option<(PathBuf, bool)>,
+        initialization: Option<(&Path, bool)>,
         sync_initialized_file_parent: bool,
     ) -> Result<LogOpReply, ObjectError> {
         let key = (request.volume, request.chunk);

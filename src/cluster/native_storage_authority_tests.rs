@@ -177,12 +177,14 @@ fn native_batch_fences_pending_chunks_while_committed_probes_can_run() {
     assert!(store.apply(&create(12)).unwrap().sealed);
 
     let warmed_capacities = store.native_batch_buffer_capacities();
-    assert!(warmed_capacities.0 >= 2 && warmed_capacities.1 >= 2);
+    assert!(warmed_capacities.0 >= 2 && warmed_capacities.1 >= 2 && warmed_capacities.2 > 0);
     let next = create(14);
     assert!(store.prepare_fresh_sealed_batch(&[&next, &next]).unwrap().is_none());
     assert_eq!(store.native_batch_buffer_capacities(), warmed_capacities);
     assert!(store.apply_fresh_sealed_batch(&[&next, &create(15)]).unwrap()
         .unwrap().into_iter().all(|reply| reply.unwrap().sealed));
+    assert!(store.apply(&probe(14)).unwrap().sealed);
+    assert!(store.apply(&probe(15)).unwrap().sealed);
     assert_eq!(store.native_batch_buffer_capacities(), warmed_capacities);
 }
 
