@@ -512,7 +512,11 @@ fn apply_jobs<'a>(
                 let requests = &requests[..count];
                 if let Some(reservation) = store.prepare_fresh_batch_reservations(requests).map_err(fail)? {
                     drop(guard);
+                    #[cfg(test)]
+                    let reservation_start = trace_durability_start();
                     let synced = reservation.sync();
+                    #[cfg(test)]
+                    let reservation_time = reservation_start.map(|start| start.elapsed());
                     guard = replica.lock().map_err(|_| {
                         ObjectError::Corruption("replica state lock is poisoned".into())
                     }).map_err(fail)?;
@@ -522,8 +526,17 @@ fn apply_jobs<'a>(
                     let synced = if batch.needs_directory_sync() {
                         let directory = guard.log_chunks.as_ref().unwrap().fresh_batch_directory();
                         drop(guard);
-                        let synced = batch.sync_files().and_then(|()| sync_directory(&directory)
+                        #[cfg(test)]
+                        let files_start = reservation_time.map(|_| std::time::Instant::now());
+                        let synced = batch.sync_files();
+                        #[cfg(test)]
+                        let files_time = files_start.map(|start| start.elapsed());
+                        #[cfg(test)]
+                        let directory_start = reservation_time.map(|_| std::time::Instant::now());
+                        let synced = synced.and_then(|()| sync_directory(&directory)
                             .map_err(|error| ObjectError::Corruption(error.to_string())));
+                        #[cfg(test)]
+                        let directory_time = directory_start.map(|start| start.elapsed());
                         guard = replica.lock().map_err(|_| {
                             ObjectError::Corruption("replica state lock is poisoned".into())
                         }).map_err(fail)?;
@@ -536,7 +549,22 @@ fn apply_jobs<'a>(
                         let ready = guard.log_chunks.as_mut().unwrap().prepare_fresh_batch_ready_sync(&batch)
                             .map_err(fail)?;
                         drop(guard);
+                        #[cfg(test)]
+                        let ready_start = reservation_time.map(|_| std::time::Instant::now());
                         let synced = sync_ready(ready);
+                        #[cfg(test)]
+                        if let Some(start) = ready_start {
+                            let reservation = reservation_time.unwrap().as_nanos();
+                            let files = files_time.unwrap().as_nanos();
+                            let directory = directory_time.unwrap().as_nanos();
+                            let ready = start.elapsed().as_nanos();
+                            for request in requests {
+                                let (volume, chunk) = (request.volume, request.chunk);
+                                eprintln!(
+                                    "NATIVE_FRESH_SYNC volume={volume} chunk={chunk} jobs={count} reservation_ns={reservation} files_ns={files} directory_ns={directory} ready_ns={ready}",
+                                );
+                            }
+                        }
                         guard = replica.lock().map_err(|_| {
                             ObjectError::Corruption("replica state lock is poisoned".into())
                         }).map_err(fail)?;
