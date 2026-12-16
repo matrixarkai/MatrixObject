@@ -165,6 +165,25 @@ with process write amplification of 40.391×, compared with 41.172× at 750 µs.
 These measurements do not establish a single-publisher benefit. Validate the
 setting with the production storage and workload before enabling it.
 
+A separate six-leg host-backed ext4 run started at 128 objects per leg.
+It used one release executable, segmented journals, eight publishers and
+four concurrent metadata clients. Each leg completed 512 timed publications.
+The table shows deltas against zero dwell in the same order.
+
+| Run order | Dwell | Block write amplification | Replica process write amplification | Publication p95 | Publication p99 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Forward | 500 µs | −0.29% | −3.31% | −12.92% | −19.91% |
+| Forward | 1,000 µs | −3.03% | −3.47% | −12.95% | −14.75% |
+| Reverse | 500 µs | −2.11% | −3.92% | −0.29% | −2.48% |
+| Reverse | 1,000 µs | −0.42% | −3.09% | +2.49% | +1.01% |
+
+All six legs recorded exactly 58,464 client allocation calls and 2,788,808
+requested heap bytes. Both dwell settings reduced block and replica process
+write amplification in both orders. The 1,000 µs tail improvement did not
+repeat in reverse order. Full host I/O stalls ranged from 23.04% to 28.07% of
+the sampled publication-adjacent windows. Mean loop-device write completion
+varied from 0.865 to 1.014 ms.
+
 To run the benchmark with four metadata clients, set
 `MATRIXOBJECT_NATIVE_CONCURRENT_PREFILL_OBJECTS=16384` and
 `MATRIXOBJECT_NATIVE_CONTROL_CLIENTS=4`. Run
