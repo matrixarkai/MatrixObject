@@ -413,8 +413,27 @@ impl NativeStorageAuthority {
             }
             self.registry.write_all(&buffer[..used])?;
         }
+        #[cfg(test)]
+        let registry_started = {
+            static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            TRACE.get_or_init(|| {
+                std::env::var_os("MATRIXOBJECT_TEST_TRACE_OWNERSHIP_PERSISTENCE").is_some()
+            }).then(std::time::Instant::now)
+        };
         self.registry.sync_all()?;
+        #[cfg(test)]
+        let anchor_started = registry_started.map(|_| std::time::Instant::now());
         Self::persist_anchor(&self.paths, &self.anchor)?;
+        #[cfg(test)]
+        if let Some((registry, anchor)) = registry_started.zip(anchor_started) {
+            let anchor_ns = anchor.elapsed().as_nanos();
+            let registry_ns = anchor.duration_since(registry).as_nanos();
+            let ((volume, chunk), owner) = transitions[0];
+            eprintln!(
+                "NATIVE_OWNERSHIP_PERSISTENCE volume={volume} chunk={chunk} state={} transitions={} registry_sync_ns={registry_ns} anchor_ns={anchor_ns}",
+                owner.state, transitions.len(),
+            );
+        }
         #[cfg(test)]
         {
             self.anchor_commits += 1;

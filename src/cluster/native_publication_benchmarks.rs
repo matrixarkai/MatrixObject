@@ -713,7 +713,7 @@ fn measure_concurrent_native_publication() {
             report_control(control, "concurrent", samples);
         }
         let baseline = std::env::var_os("MATRIXOBJECT_NATIVE_DATA_TEST_BIN").is_some();
-        let groups = cluster.ownership_groups_since(&ownership_offsets);
+        let groups = cluster.ownership_groups_since(&ownership_offsets, width);
         if std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_REPLICA_PROBE_LOCKS").is_some() {
             cluster.report_native_probe_locks(&ownership_offsets, width);
         }

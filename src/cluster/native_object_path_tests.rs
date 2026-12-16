@@ -522,14 +522,17 @@ impl Cluster {
         for node in &self.data {
             let log = std::fs::read_to_string(node.root.join("process.stderr")).unwrap();
             for line in log.lines() {
-                let Some(event) = line.strip_prefix("NATIVE_REPLICA_DURABILITY ") else {
+                let Some((label, event)) = line.split_once(' ') else {
                     continue;
                 };
+                if !matches!(label, "NATIVE_REPLICA_DURABILITY" | "NATIVE_OWNERSHIP_PERSISTENCE") {
+                    continue;
+                }
                 let mut fields = event.split_whitespace();
                 let volume = fields.next().unwrap().strip_prefix("volume=").unwrap().parse().unwrap();
                 let chunk = fields.next().unwrap().strip_prefix("chunk=").unwrap().parse().unwrap();
                 if tails.contains(&(volume, chunk)) {
-                    eprintln!("NATIVE_REPLICA_DURABILITY_TAIL corpus={corpus} node={} {event}", node.id);
+                    eprintln!("{label}_TAIL corpus={corpus} node={} {event}", node.id);
                 }
             }
         }
@@ -578,6 +581,7 @@ impl Cluster {
     pub(super) fn ownership_groups_since(
         &self,
         offsets: &[u64],
+        width: usize,
     ) -> std::collections::BTreeMap<usize, usize> {
         use std::io::{BufRead, BufReader, Seek, SeekFrom};
 
@@ -591,6 +595,9 @@ impl Cluster {
                 let line = line.unwrap();
                 if let Some(group) = line.strip_prefix("NATIVE_OWNERSHIP_GROUP ") {
                     *groups.entry(group.parse::<usize>().unwrap()).or_insert(0) += 1;
+                }
+                if let Some(fields) = line.strip_prefix("NATIVE_OWNERSHIP_PERSISTENCE ") {
+                    eprintln!("NATIVE_CONCURRENT_OWNERSHIP_PERSISTENCE clients={width} node={} {fields}", node.id);
                 }
             }
         }
