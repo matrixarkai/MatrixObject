@@ -68,16 +68,16 @@ fn an_unpublished_ownership_batch_recovers_to_the_previous_anchor() {
     let completions: Vec<_> = keys.iter().map(|&key| (key, ready)).collect();
 
     // Simulate a synchronized registry whose new anchor could not be installed.
-    std::fs::create_dir(&authority.paths.pending).unwrap();
+    std::fs::create_dir(&authority.files.paths.pending).unwrap();
     assert!(authority.commit_distinct(&completions).is_err());
-    assert!(authority.registry.metadata().unwrap().len() > committed_length);
+    assert!(authority.files.registry.metadata().unwrap().len() > committed_length);
     assert!(authority.incarnation().is_err());
     drop(authority);
     std::fs::remove_dir(directory.0.join(".native-authority/anchor.pending")).unwrap();
 
     let mut authority = NativeStorageAuthority::open(&directory.0).unwrap();
     assert_eq!(authority.anchor.sequence, keys.len() as u64);
-    assert_eq!(authority.registry.metadata().unwrap().len(), committed_length);
+    assert_eq!(authority.files.registry.metadata().unwrap().len(), committed_length);
     for &(volume, chunk) in &keys {
         assert!(authority.authorize(volume, chunk, 1, [7; 16]).is_err());
     }
@@ -89,6 +89,36 @@ fn an_unpublished_ownership_batch_recovers_to_the_previous_anchor() {
     for (volume, chunk) in keys {
         authority.authorize(volume, chunk, 1, [7; 16]).unwrap();
     }
+}
+
+#[test]
+fn ready_sync_failure_preserves_the_previous_recovery_anchor() {
+    let directory = Directory::new();
+    let mut authority = NativeStorageAuthority::open(&directory.0).unwrap();
+    let pending = OwnerState::from_wire(&owner()).unwrap();
+    authority.commit_distinct(&[((3, 11), pending), ((3, 12), pending)]).unwrap();
+    let root = authority.incarnation().unwrap();
+    let committed_length = authority.anchor.length;
+    let completed = [((3, 11), pending.ready())];
+    let ready = authority.prepare_ready_sync(&completed).unwrap();
+    assert_eq!(authority.incarnation().unwrap(), root);
+    assert!(authority.authorize(3, 11, 1, [7; 16]).is_err());
+    assert_eq!(authority.complete(3, 12).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+
+    std::fs::create_dir(&authority.files.paths.pending).unwrap();
+    let synced = ready.sync();
+    assert!(synced.is_err());
+    assert!(authority.finish_ownership_sync(&completed, synced).is_err());
+    assert!(authority.incarnation().is_err());
+    std::fs::remove_dir(&authority.files.paths.pending).unwrap();
+    drop(authority);
+
+    let mut recovered = NativeStorageAuthority::open(&directory.0).unwrap();
+    assert_eq!(recovered.anchor.length, committed_length);
+    assert_eq!(recovered.files.registry.metadata().unwrap().len(), committed_length);
+    assert!(recovered.authorize(3, 11, 1, [7; 16]).is_err());
+    recovered.complete(3, 11).unwrap();
+    recovered.authorize(3, 11, 1, [7; 16]).unwrap();
 }
 
 #[test]
@@ -162,8 +192,18 @@ fn native_batch_fences_pending_chunks_while_committed_probes_can_run() {
         .for_storage(root, [7; 16]);
     store.apply(&create(11)).unwrap();
 
-    let pending = store.prepare_fresh_sealed_batch(&[&create(12), &create(13)])
+    let requests = [create(12), create(13)];
+    let reservation = store.prepare_fresh_batch_reservations(&requests.each_ref())
         .unwrap()
+        .unwrap();
+    assert!(store.apply(&probe(11)).unwrap().sealed);
+    assert!(store.apply(&probe(12)).is_err());
+    assert!(store.apply(&create(12)).unwrap_err().to_string().contains("synchronizing"));
+    assert!(!directory.0.join("0000000000000003-000000000000000c.log").exists());
+    assert!(store.prepare_fresh_batch_reservations(&[&create(14), &create(15)])
+        .unwrap().is_none());
+
+    let pending = store.finish_fresh_batch_reservations(&requests.each_ref(), reservation.sync())
         .unwrap();
     assert!(store.apply(&probe(11)).unwrap().sealed);
     assert!(store.apply(&probe(12)).is_err());
@@ -186,6 +226,26 @@ fn native_batch_fences_pending_chunks_while_committed_probes_can_run() {
     assert!(store.apply(&probe(14)).unwrap().sealed);
     assert!(store.apply(&probe(15)).unwrap().sealed);
     assert_eq!(store.native_batch_buffer_capacities(), warmed_capacities);
+
+    let interrupted = [create(16), create(17)];
+    let reservation = store.prepare_fresh_batch_reservations(&interrupted.each_ref())
+        .unwrap()
+        .unwrap();
+    let pending = AnchorPaths::new(NativeStorageAuthority::path(&directory.0)).pending;
+    std::fs::create_dir(&pending).unwrap();
+    let synced = reservation.sync();
+    assert!(synced.is_err());
+    assert!(store.finish_fresh_batch_reservations(&interrupted.each_ref(), synced).is_err());
+    assert!(!directory.0.join("0000000000000003-0000000000000010.log").exists());
+    assert!(!directory.0.join("0000000000000003-0000000000000011.log").exists());
+    std::fs::remove_dir(&pending).unwrap();
+    drop(store);
+
+    let mut reopened = self::store(&directory.0);
+    assert_eq!(probe_storage(&mut reopened), root);
+    assert!(reopened.apply(&probe(15)).unwrap().sealed);
+    assert!(reopened.apply_fresh_sealed_batch(&interrupted.each_ref())
+        .unwrap().unwrap().all(|reply| reply.unwrap().sealed));
 }
 
 #[test]

@@ -111,11 +111,11 @@ fn queued_native_creates_share_reservation_and_completion_anchors() {
 }
 
 #[test]
-fn native_directory_sync_allows_committed_probes_and_fences_pending_creates() {
+fn native_batch_sync_allows_committed_probes_and_fences_pending_creates() {
     use crate::cluster::log_chunk_store::LogChunkStore;
     use crate::cluster::log_op::{LogOpRequest, FLAG_CREATE_SEALED};
 
-    for sync_fails in [false, true] {
+    for (sync_fails, ready_fails) in [(false, false), (true, false), (false, true)] {
         let fixture = Fixture::new();
         let mut guard = fixture.node.lock().unwrap();
         let mut store = LogChunkStore::open(fixture.path.parent().unwrap()).unwrap();
@@ -144,8 +144,21 @@ fn native_directory_sync_allows_committed_probes_and_fences_pending_creates() {
                 return Err(std::io::Error::other("injected directory sync failure"));
             }
             crate::log_chunk::sync_log_directory(path)
+        }, |ready| {
+            let mut guard = fixture.node.try_lock().expect("ready sync holds the replica lock");
+            let store = guard.log_chunks.as_mut().unwrap();
+            assert_eq!(store.apply(&LogOpRequest::storage_probe()).unwrap().storage_incarnation(), Some(root));
+            assert!(store.apply(&probe(11)).unwrap().sealed);
+            assert!(store.apply(&probe(12)).is_err());
+            assert!(store.apply(&create(12)).unwrap_err().to_string().contains("synchronizing"));
+            assert!(store.apply(&create(14)).unwrap_err().to_string().contains("ownership is syncing"));
+            drop(guard);
+            if ready_fails {
+                return Err(std::io::Error::other("injected ready sync failure"));
+            }
+            ready.sync()
         });
-        if sync_fails {
+        if sync_fails || ready_fails {
             assert!(result.is_err());
             assert!(health.failed());
             assert!(jobs.iter().all(|job| job.result.is_none()));
