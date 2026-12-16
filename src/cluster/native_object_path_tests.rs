@@ -296,6 +296,74 @@ pub(crate) struct Cluster {
     proxies: Vec<crate::cluster::chunk_log_tests::FaultProxy>,
 }
 impl Cluster {
+    fn fixture_root() -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "native-object-processes-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn save_benchmark_prefill(mut self, snapshot: &Path, objects: usize) {
+        assert!(self.proxies.is_empty() && self.data.len() == 3 && self.meta.len() == 3);
+        std::fs::create_dir(snapshot).expect("prefill snapshot directory must be new");
+        for node in self.meta.iter_mut().chain(&mut self.data) {
+            node.halt();
+        }
+        Self::copy_benchmark_prefill(&self.root, &snapshot.join("cluster"));
+        let endpoints = self.data.iter().map(|node| node.address.as_str()).collect::<Vec<_>>().join(",");
+        std::fs::write(snapshot.join("fixture"), format!("{objects}\n{endpoints}\n{}\n", self.meta[0].peers))
+            .expect("write prefill snapshot identity");
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn restore_benchmark_prefill(snapshot: &Path, objects: usize) -> Self {
+        let identity = std::fs::read_to_string(snapshot.join("fixture"))
+            .expect("prefill snapshot must have a completed fixture manifest");
+        let [count, data, peers]: [&str; 3] = identity.lines().collect::<Vec<_>>().try_into()
+            .expect("prefill snapshot must have a corpus size and two endpoint lists");
+        assert_eq!(count.parse::<usize>().unwrap(), objects, "prefill corpus size differs");
+        for list in [data, peers] {
+            let addresses: Vec<_> = list.split(',').map(|address| {
+                address.parse::<std::net::SocketAddr>().unwrap()
+            }).collect();
+            assert_eq!(addresses.len(), 3);
+            assert!(addresses.iter().all(|address| address.ip().is_loopback() && address.port() != 0));
+        }
+
+        let mut cluster = Self {
+            root: Self::fixture_root(),
+            data: Vec::new(),
+            meta: Vec::new(),
+            proxies: Vec::new(),
+        };
+        Self::copy_benchmark_prefill(&snapshot.join("cluster"), &cluster.root);
+        for (index, address) in data.split(',').enumerate() {
+            let id = index + 1;
+            cluster.data.push(ServerProcess::start(
+                &cluster.root.join(format!("data-{id}")), "data", id, address, "", "",
+            ));
+        }
+        for id in 1..=3 {
+            cluster.meta.push(ServerProcess::start(
+                &cluster.root.join(format!("meta-{id}")), "meta", id, "127.0.0.1:0", data, peers,
+            ));
+        }
+        cluster
+    }
+
+    #[cfg(target_os = "linux")]
+    fn copy_benchmark_prefill(source: &Path, destination: &Path) {
+        assert!(!destination.exists(), "prefill copy destination must be new");
+        let copied = Command::new("cp")
+            .args(["-a", "--"])
+            .arg(source)
+            .arg(destination)
+            .status()
+            .expect("run cp for the stopped prefill");
+        assert!(copied.success(), "copy stopped prefill to {}", destination.display());
+    }
     pub(crate) fn restart_owned_processes_for_tail_control(&mut self) {
         for process in &mut self.data { process.restart(); }
         for process in &mut self.meta { process.restart(); }
@@ -320,11 +388,7 @@ impl Cluster {
         gate: Option<(u32, std::sync::Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>)>,
         drop_reply_for: Option<u32>,
     ) -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "native-object-processes-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
+        let root = Self::fixture_root();
         std::fs::create_dir(&root).unwrap();
         let mut result = Self {
             root,
