@@ -478,7 +478,8 @@ MATRIXOBJECT_REPLICA_ADDR=127.0.0.1:17301 cargo run --release --bin chunkserver
 | variable | default | meaning |
 |---|---|---|
 | `MATRIXOBJECT_REPLICA_ADDR` | `127.0.0.1:17300` | address to bind; port `0` lets the kernel choose |
-| `MATRIXOBJECT_REPLICA_THREADS` | `4` | connections served at once |
+| `MATRIXOBJECT_REPLICA_THREADS` | `4` | request executors |
+| `MATRIXOBJECT_REPLICA_IO_THREADS` | request executor count | network I/O loops, from 1 through the request executor count |
 | `MATRIXOBJECT_REPLICA_MAX_PAYLOAD_BYTES` | `8388608` | largest payload one frame may declare |
 | `MATRIXOBJECT_REPLICA_JOURNAL` | *(unset)* | append-only replica journal file in an existing directory |
 | `MATRIXOBJECT_REPLICA_CAPACITY_BYTES` | `268435456` | total page payload bytes, including zero-filled space before write offsets; positive |
