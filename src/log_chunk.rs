@@ -1812,6 +1812,10 @@ impl LogChunk {
         let end = offset + data.len() as u64;
         let footer = (seal != SealAppend::None).then(|| self.seal_header(epoch, end, total_crc, false));
         self.write_record_with_boundaries(header, data, prefix, footer)?;
+        if footer.is_some() && self.extents.is_empty() {
+            // A chunk sealed by its first extent cannot grow this index.
+            self.extents.reserve_exact(1);
+        }
         self.extents.push(Extent::new(&header, data_pos, self.crc));
         if seal == SealAppend::None {
             self.data.extend_from_slice(data);
