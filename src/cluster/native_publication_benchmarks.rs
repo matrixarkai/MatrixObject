@@ -473,6 +473,8 @@ fn measure_concurrent_native_publication() {
     const PER_CLIENT: usize = 64;
     const PAYLOAD: [u8; 4096] = [63; 4096];
     let trace_publication = std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_CONCURRENT_PUBLICATION").is_some();
+    let trace_durability = std::env::var_os("MATRIXOBJECT_TEST_TRACE_REPLICA_DURABILITY").is_some();
+    assert!(!trace_durability || trace_publication, "durability correlation requires client publication tracing");
     let measure_allocations = std::env::var_os("MATRIXOBJECT_NATIVE_MEASURE_CONCURRENT_ALLOCATIONS").is_some();
     let starting_objects = std::env::var("MATRIXOBJECT_NATIVE_CONCURRENT_PREFILL_OBJECTS")
         .map(|value| value.parse::<usize>().expect("invalid concurrent publication prefill count"))
@@ -708,12 +710,17 @@ fn measure_concurrent_native_publication() {
                         let phases = trace_publication.then(|| {
                             let (begun, allocated, written) =
                                 (begun.unwrap(), allocated.unwrap(), written.unwrap());
+                            let chunk = trace_durability.then(|| {
+                                let extent = owned.extent.as_ref().unwrap();
+                                (extent.volume_id, extent.chunk_id)
+                            });
                             (
                                 [begun - start, allocated - begun, written - allocated, finished - written],
                                 allocation_phases.unwrap(),
                                 write_phases,
                                 replica_acks,
                                 publish_phases.unwrap(),
+                                chunk,
                             )
                         });
                         timings.push((finished - start, phases));
@@ -776,8 +783,9 @@ fn measure_concurrent_native_publication() {
         let percentile =
             |percent: usize| samples[(samples.len() * percent).div_ceil(100) - 1].0.as_nanos();
         if trace_publication {
+            let mut durability_tails = std::collections::BTreeSet::new();
             for (total, phases) in samples.iter().rev().take(5) {
-                let (publication, allocation, writing, replica_acks, publishing) = phases.unwrap();
+                let (publication, allocation, writing, replica_acks, publishing, chunk) = phases.unwrap();
                 let [begin, allocate, write, publish] = publication.map(|time| time.as_nanos());
                 let [route, connect, probe, extend] = allocation.map(|time| time.as_nanos());
                 let [write_route, initialize, write_probe, send_wait] = writing.map(|time| time.as_nanos());
@@ -787,6 +795,15 @@ fn measure_concurrent_native_publication() {
                     "NATIVE_CONCURRENT_TAIL clients={width} corpus={starting_objects} total_ns={} begin_ns={begin} allocate_ns={allocate} write_ns={write} publish_ns={publish} route_ns={route} connect_ns={connect} probe_ns={probe} extend_ns={extend} publish_route_ns={publish_route} verify_ns={verify} commit_ns={commit} write_route_ns={write_route} initialize_ns={initialize} write_probe_ns={write_probe} send_wait_ns={send_wait} ack0_ns={ack0} ack1_ns={ack1} ack2_ns={ack2}",
                     total.as_nanos(),
                 );
+                if let Some((volume, chunk)) = chunk {
+                    durability_tails.insert((u128::from(volume), u128::from(chunk)));
+                    eprintln!(
+                        "NATIVE_CONCURRENT_DURABILITY_TAIL clients={width} corpus={starting_objects} volume={volume} chunk={chunk} ack0_ns={ack0} ack1_ns={ack1} ack2_ns={ack2}",
+                    );
+                }
+            }
+            if trace_durability {
+                cluster.report_replica_durability_trace(starting_objects, &durability_tails);
             }
         }
         eprintln!(
