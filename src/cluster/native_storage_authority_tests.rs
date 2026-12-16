@@ -226,6 +226,26 @@ fn native_batch_fences_pending_chunks_while_committed_probes_can_run() {
     assert!(store.apply(&probe(14)).unwrap().sealed);
     assert!(store.apply(&probe(15)).unwrap().sealed);
     assert_eq!(store.native_batch_buffer_capacities(), warmed_capacities);
+
+    let interrupted = [create(16), create(17)];
+    let reservation = store.prepare_fresh_batch_reservations(&interrupted.each_ref())
+        .unwrap()
+        .unwrap();
+    let pending = AnchorPaths::new(NativeStorageAuthority::path(&directory.0)).pending;
+    std::fs::create_dir(&pending).unwrap();
+    let synced = reservation.sync();
+    assert!(synced.is_err());
+    assert!(store.finish_fresh_batch_reservations(&interrupted.each_ref(), synced).is_err());
+    assert!(!directory.0.join("0000000000000003-0000000000000010.log").exists());
+    assert!(!directory.0.join("0000000000000003-0000000000000011.log").exists());
+    std::fs::remove_dir(&pending).unwrap();
+    drop(store);
+
+    let mut reopened = self::store(&directory.0);
+    assert_eq!(probe_storage(&mut reopened), root);
+    assert!(reopened.apply(&probe(15)).unwrap().sealed);
+    assert!(reopened.apply_fresh_sealed_batch(&interrupted.each_ref())
+        .unwrap().unwrap().all(|reply| reply.unwrap().sealed));
 }
 
 #[test]
