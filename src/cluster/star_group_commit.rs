@@ -474,22 +474,23 @@ fn apply_jobs<'a>(
                         ObjectError::Corruption("replica state lock is poisoned".into())
                     }).map_err(fail)?;
                     check_replica_health(&mut guard).map_err(fail)?;
-                    let batch = guard.log_chunks.as_mut().unwrap()
+                    let mut batch = guard.log_chunks.as_mut().unwrap()
                         .finish_fresh_batch_reservations(requests, synced).map_err(fail)?;
                     let synced = if batch.needs_directory_sync() {
                         let directory = guard.log_chunks.as_ref().unwrap().fresh_batch_directory().to_path_buf();
                         drop(guard);
-                        let synced = sync_directory(&directory);
+                        let synced = batch.sync_files().and_then(|()| sync_directory(&directory)
+                            .map_err(|error| ObjectError::Corruption(error.to_string())));
                         guard = replica.lock().map_err(|_| {
                             ObjectError::Corruption("replica state lock is poisoned".into())
                         }).map_err(fail)?;
-                        let failure = synced.err().map(|error| ObjectError::Corruption(error.to_string()))
+                        let failure = synced.err()
                             .or_else(|| check_replica_health(&mut guard).err());
                         if let Some(error) = failure {
                             guard.log_chunks.as_mut().unwrap().abandon_fresh_sealed_batch();
                             return Err(fail(error));
                         }
-                        let ready = guard.log_chunks.as_mut().unwrap().prepare_fresh_batch_ready_sync()
+                        let ready = guard.log_chunks.as_mut().unwrap().prepare_fresh_batch_ready_sync(&batch)
                             .map_err(fail)?;
                         drop(guard);
                         let synced = sync_ready(ready);

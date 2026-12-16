@@ -203,13 +203,15 @@ fn native_batch_fences_pending_chunks_while_committed_probes_can_run() {
     assert!(store.prepare_fresh_batch_reservations(&[&create(14), &create(15)])
         .unwrap().is_none());
 
-    let pending = store.finish_fresh_batch_reservations(&requests.each_ref(), reservation.sync())
+    let mut pending = store.finish_fresh_batch_reservations(&requests.each_ref(), reservation.sync())
         .unwrap();
     assert!(store.apply(&probe(11)).unwrap().sealed);
     assert!(store.apply(&probe(12)).is_err());
     assert!(store.apply(&create(12)).unwrap_err().to_string().contains("synchronizing"));
     assert!(store.prepare_fresh_sealed_batch(&[&create(14), &create(15)]).unwrap().is_none());
 
+    assert!(store.prepare_fresh_batch_ready_sync(&pending).is_err());
+    pending.sync_files().unwrap();
     crate::log_chunk::sync_log_directory(&directory.0).unwrap();
     assert!(store.finish_fresh_sealed_batch(pending).unwrap()
         .into_iter().all(|reply| reply.unwrap().sealed));
