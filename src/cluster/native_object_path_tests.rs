@@ -544,6 +544,37 @@ impl Cluster {
     }
 
     #[cfg(target_os = "linux")]
+    pub(super) fn report_native_probe_locks(&self, offsets: &[u64], width: usize) {
+        use std::io::{Seek, SeekFrom};
+
+        assert_eq!(self.data.len(), offsets.len());
+        let mut phases = std::collections::BTreeMap::<String, Vec<(u64, u64)>>::new();
+        for (node, &offset) in self.data.iter().zip(offsets) {
+            let mut log = std::fs::File::open(node.root.join("process.stderr")).unwrap();
+            assert!(log.metadata().unwrap().len() >= offset, "replica log was truncated");
+            log.seek(SeekFrom::Start(offset)).unwrap();
+            for line in BufReader::new(log).lines() {
+                let line = line.unwrap();
+                let Some(fields) = line.strip_prefix("NATIVE_REPLICA_PROBE_LOCK phase=") else {
+                    continue;
+                };
+                let (phase, fields) = fields.split_once(" lock_ns=").unwrap();
+                let (lock, apply) = fields.split_once(" apply_ns=").unwrap();
+                phases.entry(phase.into()).or_default()
+                    .push((lock.parse().unwrap(), apply.parse().unwrap()));
+            }
+        }
+        for (phase, samples) in &mut phases {
+            samples.sort_unstable_by_key(|&(lock, apply)| lock + apply);
+            let (lock, apply) = samples[(samples.len() * 99).div_ceil(100) - 1];
+            eprintln!(
+                "NATIVE_CONCURRENT_REPLICA_PROBE clients={width} phase={phase} samples={} p99_total_ns={} lock_ns={lock} apply_ns={apply}",
+                samples.len(), lock + apply,
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     pub(super) fn ownership_groups_since(
         &self,
         offsets: &[u64],

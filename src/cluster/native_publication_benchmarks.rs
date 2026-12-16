@@ -714,6 +714,9 @@ fn measure_concurrent_native_publication() {
         }
         let baseline = std::env::var_os("MATRIXOBJECT_NATIVE_DATA_TEST_BIN").is_some();
         let groups = cluster.ownership_groups_since(&ownership_offsets);
+        if std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_REPLICA_PROBE_LOCKS").is_some() {
+            cluster.report_native_probe_locks(&ownership_offsets, width);
+        }
         samples.sort_unstable_by_key(|(total, _)| *total);
         let percentile =
             |percent: usize| samples[(samples.len() * percent).div_ceil(100) - 1].0.as_nanos();
