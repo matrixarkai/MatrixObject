@@ -2050,33 +2050,16 @@ fn native_allocation_and_publication_fan_out_before_waiting_for_replies() {
         let owned = client.allocate(&mut stage, "native-group", body.len() as u64).unwrap();
         if operation == OP_STORAGE {
             assert_eq!(*gate.0.lock().unwrap(), 3);
-            continue;
+            client.write_sealed_chunk(&stage, &owned, &body, [2; 16]).unwrap();
+            assert_eq!(*gate.0.lock().unwrap(), 3, "sealed write repeated the storage probes");
+        } else {
+            client.write_chunk(&stage, &owned, &body, [2; 16]).unwrap();
         }
-        client.write_chunk(&stage, &owned, &body, [2; 16]).unwrap();
         let published = client.publish(&stage, false).unwrap();
         assert_eq!(published.manifest.length, body.len() as u64);
         assert!(client.writer(&published).is_err());
         assert_eq!(*gate.0.lock().unwrap(), 3);
     }
-}
-
-#[test]
-fn native_sealed_write_reuses_allocation_storage_probes() {
-    use crate::cluster::log_op::OP_STORAGE;
-    use std::sync::{Arc, Condvar, Mutex};
-
-    let gate = Arc::new((Mutex::new(0), Condvar::new()));
-    let cluster = Cluster::with_operation_gate(Some((OP_STORAGE, Arc::clone(&gate))));
-    let mut client = cluster.client();
-    let body = [19; 4096];
-    let mut stage = client
-        .begin("bucket", "single-storage-probe", "writer", [1; 32],
-            body.len() as u64, None, 120_000)
-        .unwrap();
-    let owned = client.allocate(&mut stage, "native-group", body.len() as u64).unwrap();
-    client.write_sealed_chunk(&stage, &owned, &body, [2; 16]).unwrap();
-    assert_eq!(*gate.0.lock().unwrap(), 3);
-    assert_eq!(client.publish(&stage, false).unwrap().manifest.length, body.len() as u64);
 }
 
 #[test]
