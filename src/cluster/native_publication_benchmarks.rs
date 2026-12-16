@@ -496,9 +496,17 @@ fn measure_concurrent_native_publication() {
     let trace_control = control_clients != 0
         && std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_METADATA_READS").is_some();
     let clock = crate::cluster::consensus_checkpoint::checkpoint_clock_ns;
+    let save_prefill = std::env::var_os("MATRIXOBJECT_NATIVE_SAVE_PREFILL");
+    let restore_prefill = std::env::var_os("MATRIXOBJECT_NATIVE_RESTORE_PREFILL");
+    if save_prefill.is_some() || restore_prefill.is_some() {
+        assert!(save_prefill.is_none() || restore_prefill.is_none(), "select save or restore");
+        assert!(starting_objects > 0 && widths.len() == 1, "select a corpus and one publisher width");
+    }
     for &width in widths {
-        let cluster = Cluster::new();
-        if starting_objects != 0 {
+        let cluster = restore_prefill.as_deref().map_or_else(Cluster::new, |snapshot| {
+            Cluster::restore_benchmark_prefill(std::path::Path::new(snapshot), starting_objects)
+        });
+        if restore_prefill.is_none() && starting_objects != 0 {
             let completed = std::sync::atomic::AtomicUsize::new(0);
             let timeout = Cluster::benchmark_prefill_timeout();
             std::thread::scope(|scope| {
@@ -526,6 +534,21 @@ fn measure_concurrent_native_publication() {
                 }
             });
             assert_eq!(completed.into_inner(), starting_objects);
+        }
+        if let Some(snapshot) = save_prefill.as_deref() {
+            cluster.save_benchmark_prefill(std::path::Path::new(snapshot), starting_objects);
+            eprintln!("NATIVE_CONCURRENT_PREFILL_SAVED objects={starting_objects}");
+            return;
+        }
+        if restore_prefill.is_some() {
+            let mut client = cluster.client();
+            for index in [0, starting_objects - 1] {
+                let key = format!("prefill-{index:08}");
+                let pin = client.pin("bucket", &key, 120_000).unwrap();
+                assert_eq!(client.read_range(&pin, 0, PAYLOAD.len()).unwrap(), PAYLOAD);
+                client.close_pin(&pin).unwrap();
+            }
+            eprintln!("NATIVE_CONCURRENT_PREFILL clients={width} objects={starting_objects}");
         }
         let clients = (0..width).map(|_| cluster.client()).collect::<Vec<_>>();
         let mut controls: Vec<_> = (0..control_clients).map(|index| {
