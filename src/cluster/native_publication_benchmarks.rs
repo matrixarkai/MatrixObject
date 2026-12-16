@@ -588,6 +588,9 @@ fn measure_concurrent_native_publication() {
         let ownership_offsets = cluster.ownership_group_offsets();
         let block_sample = cluster.sample_block_writes();
         let before = cluster_write_bytes(&cluster);
+        if trace_publication {
+            eprintln!("NATIVE_CONCURRENT_PUBLICATION_START clients={width}");
+        }
         let started = Instant::now();
         let concurrent_start = trace_control.then(clock);
         let (mut samples, control_samples, allocations) = std::thread::scope(|scope| {
@@ -686,6 +689,9 @@ fn measure_concurrent_native_publication() {
         });
         let elapsed = started.elapsed();
         let after = cluster_write_bytes(&cluster);
+        if trace_publication {
+            eprintln!("NATIVE_CONCURRENT_PUBLICATION_END clients={width}");
+        }
         if measure_allocations {
             let (calls, bytes) = allocations;
             eprintln!(
