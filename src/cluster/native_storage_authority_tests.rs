@@ -248,6 +248,24 @@ fn native_batch_fences_pending_chunks_while_committed_probes_can_run() {
     assert!(reopened.apply(&probe(15)).unwrap().sealed);
     assert!(reopened.apply_fresh_sealed_batch(&interrupted.each_ref())
         .unwrap().unwrap().all(|reply| reply.unwrap().sealed));
+
+    let unsynced = [create(18), create(19)];
+    reopened.set_syncer(|_| Err(io::Error::other("injected fresh file sync failure")));
+    assert!(reopened.apply_fresh_sealed_batch_with_sync(&unsynced.each_ref(), |_| {
+        panic!("directory sync must wait for the files");
+    }).is_err());
+    assert!(reopened.apply(&probe(18)).is_err());
+    assert!(reopened.apply(&probe(19)).is_err());
+    drop(reopened);
+
+    let authority = NativeStorageAuthority::open(&directory.0).unwrap();
+    assert!(!authority.is_ready(3, 18) && !authority.is_ready(3, 19));
+    drop(authority);
+    let mut recovered = self::store(&directory.0);
+    for request in &unsynced {
+        let reply = recovered.apply(request).unwrap();
+        assert!(reply.sealed && reply.durable_length == 4);
+    }
 }
 
 #[test]
