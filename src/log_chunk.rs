@@ -833,7 +833,10 @@ impl LogChunk {
         end: u64,
         mut each: impl FnMut(&[u8]),
     ) -> Result<(), LogError> {
-        let mut piece = vec![0u8; REPLAY_PIECE.min((end - start) as usize).max(1)];
+        if start == end {
+            return Ok(());
+        }
+        let mut piece = vec![0u8; REPLAY_PIECE.min((end - start) as usize)];
         let mut at = start;
         let first = self
             .extents
