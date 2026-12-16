@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 use super::native_object_path_tests::{cluster_write_bytes, Cluster};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[test]
 fn publication_progresses_while_replica_repair_install_is_held() {
@@ -682,7 +682,16 @@ fn measure_concurrent_native_publication() {
                                 .unwrap(), None)
                         };
                         let allocated = trace_publication.then(Instant::now);
-                        client.write_sealed_chunk(&stage, &owned, &PAYLOAD, attempt).unwrap();
+                        // Member timings are available only for the combined create path.
+                        let mut replica_acks = [Duration::ZERO; 3];
+                        let write_phases = if trace_publication {
+                            client.measure_sealed_chunk_write(
+                                &stage, &owned, &PAYLOAD, attempt, true, Some(&mut replica_acks),
+                            ).unwrap()
+                        } else {
+                            client.write_sealed_chunk(&stage, &owned, &PAYLOAD, attempt).unwrap();
+                            [Duration::ZERO; 4]
+                        };
                         let written = trace_publication.then(Instant::now);
                         let (published, publish_phases) = if trace_publication {
                             let (published, phases) = client.measure_publish(&stage).unwrap();
@@ -702,6 +711,8 @@ fn measure_concurrent_native_publication() {
                             (
                                 [begun - start, allocated - begun, written - allocated, finished - written],
                                 allocation_phases.unwrap(),
+                                write_phases,
+                                replica_acks,
                                 publish_phases.unwrap(),
                             )
                         });
@@ -766,12 +777,14 @@ fn measure_concurrent_native_publication() {
             |percent: usize| samples[(samples.len() * percent).div_ceil(100) - 1].0.as_nanos();
         if trace_publication {
             for (total, phases) in samples.iter().rev().take(5) {
-                let (publication, allocation, publishing) = phases.unwrap();
+                let (publication, allocation, writing, replica_acks, publishing) = phases.unwrap();
                 let [begin, allocate, write, publish] = publication.map(|time| time.as_nanos());
                 let [route, connect, probe, extend] = allocation.map(|time| time.as_nanos());
+                let [write_route, initialize, write_probe, send_wait] = writing.map(|time| time.as_nanos());
+                let [ack0, ack1, ack2] = replica_acks.map(|time| time.as_nanos());
                 let [publish_route, verify, commit] = publishing.map(|time| time.as_nanos());
                 eprintln!(
-                    "NATIVE_CONCURRENT_TAIL clients={width} corpus={starting_objects} total_ns={} begin_ns={begin} allocate_ns={allocate} write_ns={write} publish_ns={publish} route_ns={route} connect_ns={connect} probe_ns={probe} extend_ns={extend} publish_route_ns={publish_route} verify_ns={verify} commit_ns={commit}",
+                    "NATIVE_CONCURRENT_TAIL clients={width} corpus={starting_objects} total_ns={} begin_ns={begin} allocate_ns={allocate} write_ns={write} publish_ns={publish} route_ns={route} connect_ns={connect} probe_ns={probe} extend_ns={extend} publish_route_ns={publish_route} verify_ns={verify} commit_ns={commit} write_route_ns={write_route} initialize_ns={initialize} write_probe_ns={write_probe} send_wait_ns={send_wait} ack0_ns={ack0} ack1_ns={ack1} ack2_ns={ack2}",
                     total.as_nanos(),
                 );
             }
