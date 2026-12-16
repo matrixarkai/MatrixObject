@@ -477,7 +477,7 @@ fn apply_jobs<'a>(
                     let mut batch = guard.log_chunks.as_mut().unwrap()
                         .finish_fresh_batch_reservations(requests, synced).map_err(fail)?;
                     let synced = if batch.needs_directory_sync() {
-                        let directory = guard.log_chunks.as_ref().unwrap().fresh_batch_directory().to_path_buf();
+                        let directory = guard.log_chunks.as_ref().unwrap().fresh_batch_directory();
                         drop(guard);
                         let synced = batch.sync_files().and_then(|()| sync_directory(&directory)
                             .map_err(|error| ObjectError::Corruption(error.to_string())));

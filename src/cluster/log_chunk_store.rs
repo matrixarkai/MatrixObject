@@ -32,7 +32,7 @@ pub const DEFAULT_RECORD_CACHE_BYTES: usize = 64 * 1024 * 1024;
 pub const TAIL_BUDGET_MESSAGE: &str = "too many log chunk tails are open on this replica; retry";
 
 pub struct LogChunkStore {
-    dir: PathBuf,
+    dir: Arc<Path>,
     chunks: BTreeMap<(u64, u64), LogChunk>,
     /// Recency indexes for sealed handles only, ordered by age and by chunk.
     used: BTreeMap<(u64, u64), u64>,
@@ -204,7 +204,7 @@ impl LogChunkStore {
     ) -> std::io::Result<Self> {
         create_log_directory(dir)?;
         Ok(Self {
-            dir: dir.to_path_buf(),
+            dir: Arc::from(dir),
             directory_lock: None,
             chunks: BTreeMap::new(),
             used: BTreeMap::new(),
@@ -663,8 +663,8 @@ impl LogChunkStore {
         self.finish_fresh_sealed_batch(batch).map(Some)
     }
 
-    pub(super) fn fresh_batch_directory(&self) -> &Path {
-        &self.dir
+    pub(super) fn fresh_batch_directory(&self) -> Arc<Path> {
+        Arc::clone(&self.dir)
     }
 
     #[cfg(test)]
