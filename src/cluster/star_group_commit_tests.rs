@@ -32,6 +32,7 @@ fn job(request: ReplicaRequest, wire_bytes: usize) -> (Job, Receiver<ResultReply
             wire_bytes,
             reply: ReplyTarget::Channel(reply),
             _offer: None,
+            offered_at: None,
         },
         receive,
     )
@@ -900,6 +901,7 @@ fn shared_sync_deferred_callback_waits_for_sync_and_observes_failure() {
             let _ = send.send(result);
         })),
         _offer: None,
+        offered_at: None,
     }];
     commit_jobs(&fixture.node, &mut jobs, MAX_PAYLOAD_BYTES, |_| {
         assert!(matches!(receive.try_recv(), Err(mpsc::TryRecvError::Empty)));

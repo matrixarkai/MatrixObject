@@ -16,6 +16,8 @@ struct Job {
     wire_bytes: usize,
     reply: ReplyTarget,
     _offer: Option<Offer>,
+    #[cfg(test)]
+    offered_at: Option<std::time::Instant>,
 }
 
 enum ReplyTarget {
@@ -179,6 +181,8 @@ impl Committer {
         {
             return Err(self.stopped("replica journal worker stopped"));
         }
+        #[cfg(test)]
+        let offered_at = fresh_create(&request).and_then(|_| trace_durability_start());
         // An idle request uses the executor already handling its frame. Once a
         // request is offered, new requests join that backlog rather than barging
         // ahead with repeated individual synchronizations.
@@ -202,7 +206,9 @@ impl Committer {
                         #[cfg(test)]
                         let timing = lock_started.and_then(|start| {
                             let op = fresh_create(&request)?;
-                            Some(((op.volume, op.chunk), start.elapsed(), std::time::Instant::now()))
+                            let apply = std::time::Instant::now();
+                            let pre_apply = apply.duration_since(offered_at.unwrap_or(start));
+                            Some(((op.volume, op.chunk), pre_apply, apply.duration_since(start), apply))
                         });
                         let before = guard
                             .journal
@@ -215,6 +221,8 @@ impl Committer {
                                 wire_bytes,
                                 reply: ReplyTarget::Inline,
                                 _offer: None,
+                                #[cfg(test)]
+                                offered_at: None,
                             };
                             let health = Arc::clone(&guard.health);
                             guard = apply_jobs(
@@ -248,9 +256,9 @@ impl Committer {
                         let sync_started = timing.as_ref().map(|_| std::time::Instant::now());
                         let synced = finish_log_syncs(&self.replica, handles);
                         #[cfg(test)]
-                        if let Some(((chunk, lock, apply), sync)) = timing.zip(sync_started) {
+                        if let Some(((chunk, pre_apply, lock, apply), sync)) = timing.zip(sync_started) {
                             trace_replica_durability(
-                                chunk, 1, lock, sync.duration_since(apply), sync.elapsed(),
+                                chunk, 1, pre_apply, lock, sync.duration_since(apply), sync.elapsed(),
                                 synced.is_ok() && result.is_ok(),
                             );
                         }
@@ -277,6 +285,8 @@ impl Committer {
                 wire_bytes,
                 reply: ReplyTarget::Channel(reply),
                 _offer: None,
+                #[cfg(test)]
+                offered_at,
             })
             .map_err(|_| self.stopped("replica journal worker stopped"))?;
         receive.recv().map_err(|_| {
@@ -309,12 +319,16 @@ impl Committer {
             reply(Err(self.stopped("replica journal worker stopped")));
             return;
         }
+        #[cfg(test)]
+        let offered_at = fresh_create(&request).and_then(|_| trace_durability_start());
         let job = Job {
             request: Some(request),
             result: None,
             wire_bytes,
             reply: ReplyTarget::Deferred(Box::new(reply)),
             _offer: Some(Offer::new(&self.offered_requests)),
+            #[cfg(test)]
+            offered_at,
         };
         if let Err(error) = self.sender.as_ref().unwrap().send(job) {
             error
@@ -469,14 +483,15 @@ fn trace_durability_start() -> Option<std::time::Instant> {
 fn trace_replica_durability(
     (volume, chunk): (u64, u64),
     jobs: usize,
+    pre_apply: std::time::Duration,
     lock: std::time::Duration,
     apply: std::time::Duration,
     sync: std::time::Duration,
     success: bool,
 ) {
     eprintln!(
-        "NATIVE_REPLICA_DURABILITY volume={volume} chunk={chunk} jobs={jobs} lock_ns={} locked_apply_ns={} deferred_sync_ns={} success={success}",
-        lock.as_nanos(), apply.as_nanos(), sync.as_nanos(),
+        "NATIVE_REPLICA_DURABILITY volume={volume} chunk={chunk} jobs={jobs} lock_ns={} locked_apply_ns={} deferred_sync_ns={} success={success} pre_apply_ns={}",
+        lock.as_nanos(), apply.as_nanos(), sync.as_nanos(), pre_apply.as_nanos(),
     );
 }
 
@@ -625,12 +640,16 @@ fn commit_jobs_with_ready(
             ready(jobs);
             #[cfg(test)]
             if let Some(lock) = lock_elapsed {
+                let apply = std::time::Instant::now();
                 let chunks: Vec<_> = jobs.iter()
-                    .filter_map(|job| job.request.as_ref().and_then(fresh_create))
-                    .map(|op| (op.volume, op.chunk))
+                    .filter_map(|job| {
+                        let op = job.request.as_ref().and_then(fresh_create)?;
+                        let pre_apply = job.offered_at.map_or(lock, |offered| apply.duration_since(offered));
+                        Some(((op.volume, op.chunk), pre_apply))
+                    })
                     .collect();
                 if !chunks.is_empty() {
-                    timing = Some((chunks, jobs.len(), lock, std::time::Instant::now()));
+                    timing = Some((chunks, jobs.len(), lock, apply));
                 }
             }
             let before = guard
@@ -680,8 +699,8 @@ fn commit_jobs_with_ready(
     }
     #[cfg(test)]
     if let Some((chunks, jobs, lock, apply, sync, success)) = trace {
-        for chunk in chunks {
-            trace_replica_durability(chunk, jobs, lock, apply, sync, success);
+        for (chunk, pre_apply) in chunks {
+            trace_replica_durability(chunk, jobs, pre_apply, lock, apply, sync, success);
         }
     }
 }
