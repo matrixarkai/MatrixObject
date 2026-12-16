@@ -715,13 +715,18 @@ impl NativeObjectClient {
         if let Some((timings, route)) = timings {
             *timings = [route, probing.unwrap() - connecting.unwrap(), probe_time.unwrap(), committing.unwrap().elapsed()];
         }
-        let owned = reply
-            .chunks
-            .into_iter()
-            .next()
+        let mut allocated = reply.chunks;
+        let owned = allocated
+            .first()
+            .cloned()
             .ok_or_else(|| invalid("native extension omitted its allocation"))?;
+        allocated.truncate(1);
+        if stage.chunks.is_empty() {
+            stage.chunks = allocated;
+        } else {
+            stage.chunks.append(&mut allocated);
+        }
         stage.revision = reply.stage_revision;
-        stage.chunks.push(owned.clone());
         self.admitted_write_route = Some(AdmittedWriteRoute {
             stage_id: stage.start.stage_id,
             allocation_id: owned.allocation_id,
