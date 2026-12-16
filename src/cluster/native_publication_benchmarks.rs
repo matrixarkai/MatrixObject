@@ -498,6 +498,14 @@ fn measure_concurrent_native_publication() {
     let clock = crate::cluster::consensus_checkpoint::checkpoint_clock_ns;
     let save_prefill = std::env::var_os("MATRIXOBJECT_NATIVE_SAVE_PREFILL");
     let restore_prefill = std::env::var_os("MATRIXOBJECT_NATIVE_RESTORE_PREFILL");
+    let settle_seconds = std::env::var("MATRIXOBJECT_NATIVE_PREFILL_SETTLE_SECONDS")
+        .map(|value| value.parse::<u64>().expect("invalid publication prefill settling time"))
+        .unwrap_or(0);
+    if settle_seconds > 0 {
+        assert!(settle_seconds <= 300, "prefill settling time supports up to 300 seconds");
+        assert!(starting_objects > 0 && save_prefill.is_none() && restore_prefill.is_none(),
+            "prefill settling requires a fresh corpus");
+    }
     if save_prefill.is_some() || restore_prefill.is_some() {
         assert!(save_prefill.is_none() || restore_prefill.is_none(), "select save or restore");
         assert!(starting_objects > 0 && widths.len() == 1, "select a corpus and one publisher width");
@@ -549,6 +557,11 @@ fn measure_concurrent_native_publication() {
                 client.close_pin(&pin).unwrap();
             }
             eprintln!("NATIVE_CONCURRENT_PREFILL clients={width} objects={starting_objects}");
+        }
+        if settle_seconds > 0 {
+            eprintln!("NATIVE_CONCURRENT_PREFILL_SETTLE_START clients={width} seconds={settle_seconds}");
+            std::thread::sleep(std::time::Duration::from_secs(settle_seconds));
+            eprintln!("NATIVE_CONCURRENT_PREFILL_SETTLE_END clients={width} seconds={settle_seconds}");
         }
         let clients = (0..width).map(|_| cluster.client()).collect::<Vec<_>>();
         let mut controls: Vec<_> = (0..control_clients).map(|index| {
