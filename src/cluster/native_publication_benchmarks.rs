@@ -176,7 +176,7 @@ fn measure_native_publication_during_repair() {
     let fixtures = std::array::from_fn::<_, 2, _>(|cohort| {
         let corpus = sizes[cohort];
         let cluster = &clusters[cohort];
-        let mut client = cluster.benchmark_prefill_client(prefill_timeout);
+        let mut client = cluster.benchmark_client_with_replica_timeout(prefill_timeout);
         for index in 0..corpus {
             publish(&mut client, index, false);
             if extended && (index + 1) % 1024 == 0 {
@@ -475,6 +475,13 @@ fn measure_concurrent_native_publication() {
     let trace_publication = std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_CONCURRENT_PUBLICATION").is_some();
     let trace_durability = std::env::var_os("MATRIXOBJECT_TEST_TRACE_REPLICA_DURABILITY").is_some();
     assert!(!trace_durability || trace_publication, "durability correlation requires client publication tracing");
+    let publisher_timeout = std::env::var("MATRIXOBJECT_NATIVE_PUBLISHER_REPLICA_TIMEOUT_MS")
+        .ok().map(|value| {
+            let millis: u64 = value.parse().expect("invalid benchmark publisher replica timeout");
+            assert!(millis > 0 && millis <= 120_000, "publisher replica timeout must be in 1..=120000 ms");
+            eprintln!("NATIVE_CONCURRENT_PUBLISHER_REPLICA_TIMEOUT ms={millis}");
+            Duration::from_millis(millis)
+        });
     let measure_allocations = std::env::var_os("MATRIXOBJECT_NATIVE_MEASURE_CONCURRENT_ALLOCATIONS").is_some();
     let starting_objects = std::env::var("MATRIXOBJECT_NATIVE_CONCURRENT_PREFILL_OBJECTS")
         .map(|value| value.parse::<usize>().expect("invalid concurrent publication prefill count"))
@@ -522,7 +529,7 @@ fn measure_concurrent_native_publication() {
             std::thread::scope(|scope| {
                 for writer in 0..prefill_clients {
                     let completed = &completed;
-                    let mut prefill = cluster.benchmark_prefill_client(timeout);
+                    let mut prefill = cluster.benchmark_client_with_replica_timeout(timeout);
                     scope.spawn(move || {
                         for index in (writer..starting_objects).step_by(prefill_clients) {
                             let key = format!("prefill-{index:08}");
@@ -565,7 +572,9 @@ fn measure_concurrent_native_publication() {
             std::thread::sleep(std::time::Duration::from_secs(settle_seconds));
             eprintln!("NATIVE_CONCURRENT_PREFILL_SETTLE_END clients={width} seconds={settle_seconds}");
         }
-        let clients = (0..width).map(|_| cluster.client()).collect::<Vec<_>>();
+        let clients = (0..width)
+            .map(|_| cluster.benchmark_client_with_replica_timeout(publisher_timeout))
+            .collect::<Vec<_>>();
         let mut controls: Vec<_> = (0..control_clients).map(|index| {
             (cluster.client(), format!("control-object-{index}"))
         }).collect();
