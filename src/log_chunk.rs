@@ -578,6 +578,13 @@ pub struct LogChunk {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum SealAppend {
+    None,
+    Sync,
+    Deferred,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LogChunkOpenMode {
     Create,
     CreateNew,
@@ -1506,12 +1513,35 @@ impl LogChunk {
         data: &[u8],
         attempt: [u8; 16],
     ) -> Result<(), LogError> {
+        self.write_initialized_seal(epoch, initialization, data, attempt, SealAppend::Sync)
+    }
+
+    pub(crate) fn prepare_fresh_publication_seal(
+        &mut self,
+        epoch: u64,
+        initialization: [u8; 16],
+        data: &[u8],
+        attempt: [u8; 16],
+    ) -> Result<(), LogError> {
+        self.write_initialized_seal(epoch, initialization, data, attempt, SealAppend::Deferred)
+    }
+
+    fn write_initialized_seal(
+        &mut self,
+        epoch: u64,
+        initialization: [u8; 16],
+        data: &[u8],
+        attempt: [u8; 16],
+        seal: SealAppend,
+    ) -> Result<(), LogError> {
         if data.is_empty() || data.len() > MAX_RECORD_DATA || data.len() as u64 > self.max_length {
             return Err(LogError::Bounds("initial publication record size"));
         }
         if let Some(header) = self.publication_initialization_header(epoch, initialization)? {
-            self.apply_new(epoch, data, Some(attempt), Some(data.len() as u64), true, Some(header))?;
+            self.apply_new(epoch, data, Some(attempt), Some(data.len() as u64), seal, Some(header))?;
             self.initialization_tag = Some(initialization);
+        } else if seal == SealAppend::Deferred {
+            return Err(LogError::Bounds("deferred publication seal requires a fresh file"));
         } else {
             self.append_and_seal_publication(epoch, 0, data, attempt)?;
         }
@@ -1669,7 +1699,7 @@ impl LogChunk {
         if !self.data.matches(offset as usize, &data[..overlap]) {
             return Err(LogError::Overlap);
         }
-        self.apply_new(epoch, &data[overlap..], attempt_tag, published_length, false, None)?;
+        self.apply_new(epoch, &data[overlap..], attempt_tag, published_length, SealAppend::None, None)?;
         self.drain_pending(epoch)?;
         Ok(self.length())
     }
@@ -1747,7 +1777,7 @@ impl LogChunk {
                     &data[overlap..],
                     pending.attempt_tag,
                     pending.published_length,
-                    false,
+                    SealAppend::None,
                     None,
                 )?;
             }
@@ -1760,7 +1790,7 @@ impl LogChunk {
         data: &[u8],
         attempt_tag: Option<[u8; 16]>,
         published_length: Option<u64>,
-        seal: bool,
+        seal: SealAppend,
         prefix: Option<Header>,
     ) -> Result<(), LogError> {
         let offset = self.length();
@@ -1780,10 +1810,10 @@ impl LogChunk {
         let data_pos = self.file_len
             + (prefix.as_ref().map_or(0, Header::encoded_len) + header.encoded_len()) as u64;
         let end = offset + data.len() as u64;
-        let footer = seal.then(|| self.seal_header(epoch, end, total_crc, false));
+        let footer = (seal != SealAppend::None).then(|| self.seal_header(epoch, end, total_crc, false));
         self.write_record_with_boundaries(header, data, prefix, footer)?;
         self.extents.push(Extent::new(&header, data_pos, self.crc));
-        if !seal {
+        if seal == SealAppend::None {
             self.data.extend_from_slice(data);
         }
         self.length = end;
@@ -1791,8 +1821,10 @@ impl LogChunk {
         self.publication_mode |= published_length.is_some();
         self.crc = total_crc;
         self.epoch = epoch;
-        if seal {
-            self.finish_seal(epoch, None)?;
+        match seal {
+            SealAppend::None => {}
+            SealAppend::Sync => { self.finish_seal(epoch, None)?; }
+            SealAppend::Deferred => { self.note_sealed(epoch, None); }
         }
         Ok(())
     }
@@ -1900,7 +1932,7 @@ impl LogChunk {
             if end > self.max_length {
                 return Err(LogError::Bounds("chunk full"));
             }
-            self.apply_new(epoch, data, Some(attempt), Some(end), true, None)?;
+            self.apply_new(epoch, data, Some(attempt), Some(end), SealAppend::Sync, None)?;
         } else {
             self.append_published(epoch, offset, data, attempt, end)?;
             self.seal_publication(epoch, false)?;
@@ -1951,6 +1983,10 @@ impl LogChunk {
     fn finish_seal(&mut self, epoch: u64, digest: Option<[u8; 32]>) -> Result<Sealed, LogError> {
         self.sync()?;
         self.durable_length = self.length();
+        Ok(self.note_sealed(epoch, digest))
+    }
+
+    fn note_sealed(&mut self, epoch: u64, digest: Option<[u8; 32]>) -> Sealed {
         self.epoch = epoch;
         let sealed = Sealed {
             length: self.length(),
@@ -1960,7 +1996,7 @@ impl LogChunk {
         self.sealed = Some(sealed.clone());
         // nothing more can change: the bytes now live only in the file
         self.data = ResidentData::default();
-        Ok(sealed)
+        sealed
     }
 }
 

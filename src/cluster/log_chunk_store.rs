@@ -56,6 +56,7 @@ pub struct LogChunkStore {
     completing_native_batch: Vec<((u64, u64), OwnerState)>,
     completing_native_replies: Vec<Result<LogOpReply, ObjectError>>,
     native_batch_paths: Vec<PathBuf>,
+    native_batch_syncs: Vec<PendingSync>,
     publication_payload_limit: usize,
     // Release ownership after all cached chunk handles.
     directory_lock: Option<Arc<File>>,
@@ -73,12 +74,19 @@ pub struct PendingSync {
 }
 
 pub(super) struct PendingFreshBatch {
-    needs_directory_sync: bool,
+    files: Vec<PendingSync>,
+    files_synced: bool,
 }
 
 impl PendingFreshBatch {
     pub(super) fn needs_directory_sync(&self) -> bool {
-        self.needs_directory_sync
+        !self.files.is_empty()
+    }
+
+    pub(super) fn sync_files(&mut self) -> Result<(), ObjectError> {
+        sync_pending(&self.files)?;
+        self.files_synced = true;
+        Ok(())
     }
 }
 
@@ -214,6 +222,7 @@ impl LogChunkStore {
             completing_native_batch: Vec::new(),
             completing_native_replies: Vec::new(),
             native_batch_paths: Vec::new(),
+            native_batch_syncs: Vec::new(),
             publication_payload_limit: super::log_op::MAX_OP_DATA + 256,
         })
     }
@@ -284,7 +293,10 @@ impl LogChunkStore {
         let victim = self
             .sealed_by_age
             .iter()
-            .find(|(_, key)| Some(*key) != keep && self.dirty.binary_search(key).is_err())
+            .find(|(_, key)| {
+                Some(*key) != keep && self.dirty.binary_search(key).is_err()
+                    && !self.completing_native_batch.iter().any(|(pending, _)| pending == key)
+            })
             .copied();
         let Some((age, key)) = victim else {
             return false;
@@ -637,14 +649,15 @@ impl LogChunkStore {
         requests: &[&LogOpRequest],
         sync_directory: impl FnOnce(&Path) -> std::io::Result<()>,
     ) -> Result<Option<std::vec::Drain<'_, Result<LogOpReply, ObjectError>>>, ObjectError> {
-        let Some(batch) = self.prepare_fresh_sealed_batch(requests)? else {
+        let Some(mut batch) = self.prepare_fresh_sealed_batch(requests)? else {
             return Ok(None);
         };
         if batch.needs_directory_sync() {
-            // Each file is durable. Publish the shared directory before any owner is ready.
-            if let Err(error) = sync_directory(&self.dir) {
+            let synced = batch.sync_files().and_then(|()| sync_directory(&self.dir)
+                .map_err(|error| ObjectError::Corruption(error.to_string())));
+            if let Err(error) = synced {
                 self.abandon_fresh_sealed_batch();
-                return Err(ObjectError::Corruption(error.to_string()));
+                return Err(error);
             }
         }
         self.finish_fresh_sealed_batch(batch).map(Some)
@@ -771,12 +784,31 @@ impl LogChunkStore {
         });
         self.native_batch_paths = paths;
         self.completing_native_replies = replies;
-        let needs_directory_sync = !prepared.is_empty();
+        let mut files = std::mem::take(&mut self.native_batch_syncs);
+        for &(key, _) in &prepared {
+            let chunk = self.chunks.get(&key).expect("a staged sealed chunk is open");
+            let (file, length) = chunk.shared_sync_handle();
+            files.push(PendingSync {
+                key,
+                file,
+                length,
+                position: chunk.file_position(),
+                syncer: self.syncer,
+                _directory_lock: Arc::clone(self.directory_lock.as_ref().expect("staged chunk owns its directory")),
+            });
+        }
         self.completing_native_batch = prepared;
-        Ok(PendingFreshBatch { needs_directory_sync })
+        Ok(PendingFreshBatch { files, files_synced: false })
     }
 
-    pub(super) fn prepare_fresh_batch_ready_sync(&mut self) -> Result<PendingOwnershipSync, ObjectError> {
+    pub(super) fn prepare_fresh_batch_ready_sync(
+        &mut self,
+        batch: &PendingFreshBatch,
+    ) -> Result<PendingOwnershipSync, ObjectError> {
+        if !batch.files_synced {
+            return Err(ObjectError::Corruption("fresh chunk files have not been synchronized".into()));
+        }
+        self.note_synced(&batch.files);
         let prepared = std::mem::take(&mut self.completing_native_batch);
         let result = self.native_authority().and_then(|authority| {
             authority.prepare_ready_sync(&prepared)
@@ -792,14 +824,14 @@ impl LogChunkStore {
         batch: PendingFreshBatch,
     ) -> Result<std::vec::Drain<'_, Result<LogOpReply, ObjectError>>, ObjectError> {
         let synced = batch.needs_directory_sync().then(|| {
-            self.prepare_fresh_batch_ready_sync().map(PendingOwnershipSync::sync)
+            self.prepare_fresh_batch_ready_sync(&batch).map(PendingOwnershipSync::sync)
         }).transpose()?;
         self.finish_fresh_batch_ready_sync(batch, synced)
     }
 
     pub(super) fn finish_fresh_batch_ready_sync(
         &mut self,
-        _batch: PendingFreshBatch,
+        mut batch: PendingFreshBatch,
         synced: Option<std::io::Result<()>>,
     ) -> Result<std::vec::Drain<'_, Result<LogOpReply, ObjectError>>, ObjectError> {
         let mut prepared = std::mem::take(&mut self.completing_native_batch);
@@ -814,7 +846,11 @@ impl LogChunkStore {
             eprintln!("NATIVE_OWNERSHIP_GROUP {}", prepared.len());
         }
         prepared.clear();
+
         self.completing_native_batch = prepared;
+        batch.files.clear();
+        self.native_batch_syncs = batch.files;
+        self.trim_sealed(None);
         if let Err(error) = result {
             self.completing_native_replies.clear();
             return Err(error);
@@ -868,12 +904,14 @@ impl LogChunkStore {
             let root=authority.incarnation().map_err(|e| ObjectError::Corruption(e.to_string()))?;
             reply.storage_hi=u64::from_le_bytes(root[..8].try_into().unwrap());reply.storage_lo=u64::from_le_bytes(root[8..].try_into().unwrap());
         }
-        if request.seals_chunk() {
+        if request.seals_chunk() && complete_owner {
             self.trim_sealed(None);
         }
         if dirtied {
-            if let Err(index) = self.dirty.binary_search(&key) {
-                self.dirty.insert(index, key);
+            if complete_owner {
+                if let Err(index) = self.dirty.binary_search(&key) {
+                    self.dirty.insert(index, key);
+                }
             }
         } else if request.op == OP_INITIALIZE || request.seals_chunk() || (commit && request.is_mutation()) {
             self.commits += 1;
@@ -935,7 +973,8 @@ impl LogChunkStore {
                 let seal = if sync_initialized_file_parent {
                     LogChunk::initialize_and_seal_publication
                 } else {
-                    LogChunk::initialize_and_seal_publication_file
+                    *dirtied = true;
+                    LogChunk::prepare_fresh_publication_seal
                 };
                 seal(chunk, request.epoch,
                     request.initialization_tag().expect("validated initialization"), &request.data,
