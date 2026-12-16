@@ -145,6 +145,39 @@ fn fresh_sealed_batch_commits_distinct_owners_and_preserves_retry_checks() {
     assert!(reopened.apply(&fourth).unwrap().sealed);
 }
 #[test]
+fn native_batch_fences_pending_chunks_while_committed_probes_can_run() {
+    use super::super::log_op::{LogOpRequest, FLAG_CREATE_SEALED};
+
+    let directory = Directory::new();
+    let mut store = store(&directory.0);
+    let root = probe_storage(&mut store);
+    let create = |chunk| {
+        let mut request = LogOpRequest::append_published(
+            3, chunk, 1, 9, 0, b"data".to_vec(), [3; 16], 4, [7; 16],
+        ).for_storage(root, [7; 16]);
+        request.flags = FLAG_CREATE_SEALED;
+        request
+    };
+    let probe = |chunk| LogOpRequest::publication_probe(3, chunk, 1)
+        .for_storage(root, [7; 16]);
+    store.apply(&create(11)).unwrap();
+
+    let pending = store.prepare_fresh_sealed_batch(&[&create(12), &create(13)])
+        .unwrap()
+        .unwrap();
+    assert!(store.apply(&probe(11)).unwrap().sealed);
+    assert!(store.apply(&probe(12)).is_err());
+    assert!(store.apply(&create(12)).unwrap_err().to_string().contains("synchronizing"));
+    assert!(store.prepare_fresh_sealed_batch(&[&create(14), &create(15)]).unwrap().is_none());
+
+    crate::log_chunk::sync_log_directory(&directory.0).unwrap();
+    assert!(store.finish_fresh_sealed_batch(pending).unwrap()
+        .into_iter().all(|reply| reply.unwrap().sealed));
+    assert!(store.apply(&probe(12)).unwrap().sealed);
+    assert!(store.apply(&create(12)).unwrap().sealed);
+}
+
+#[test]
 fn ready_and_retired_namespaces_cannot_be_recreated_or_reassigned() {
     let d = Directory::new();
     let mut a = NativeStorageAuthority::open(&d.0).unwrap();
