@@ -59,12 +59,35 @@ struct Reply {
 }
 struct Job {
     code: u8,
+    #[cfg(test)]
+    probe_dispatch: Option<(&'static str, Instant)>,
     peer_fingerprint: Option<[u8; 32]>,
     payload: Vec<u8>,
     charge: Charge,
     reply: SyncSender<Option<Reply>>,
     budget: Budget,
     wake: Option<readiness::Notify>,
+}
+
+#[cfg(test)]
+fn trace_native_probe_dispatch(code: u8, payload: &[u8]) -> Option<(&'static str, Instant)> {
+    use super::log_op::{LogOpRequest, OP_STORAGE, OP_TAIL};
+    use super::wire::RequestCode;
+    use prost::Message;
+
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED.get_or_init(|| {
+        std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_REPLICA_PROBE_DISPATCH").is_some()
+    }) || RequestCode::from_u8(code) != Some(RequestCode::LogOp) || payload.len() > 256
+    {
+        return None;
+    }
+    let request = LogOpRequest::decode(payload).ok()?;
+    match (request.version, request.op) {
+        (5, OP_STORAGE) => Some(("storage", Instant::now())),
+        (5, OP_TAIL) => Some(("tail", Instant::now())),
+        _ => None,
+    }
 }
 /// A response may finish after its request executor is available again.
 pub(super) enum Response {
@@ -313,6 +336,8 @@ impl Connection {
         let (reply, rx) = mpsc::sync_channel(1);
         let job = Job {
             code: self.header[1],
+            #[cfg(test)]
+            probe_dispatch: trace_native_probe_dispatch(self.header[1], &self.payload),
             peer_fingerprint: self.peer_fingerprint,
             payload: std::mem::take(&mut self.payload),
             charge: self
@@ -429,7 +454,16 @@ fn accept_loop_with_peer_context(
                 if worker_stop.is_stopped() {
                     break;
                 }
+                #[cfg(test)]
+                let started = job.probe_dispatch.map(|_| Instant::now());
                 let response = respond(job.code, job.payload, job.peer_fingerprint);
+                #[cfg(test)]
+                if let Some(((phase, queued), started)) = job.probe_dispatch.zip(started) {
+                    eprintln!(
+                        "NATIVE_REPLICA_PROBE_DISPATCH phase={phase} queue_ns={} service_ns={}",
+                        (started - queued).as_nanos(), started.elapsed().as_nanos(),
+                    );
+                }
                 let completion = Completion {
                     charge: Some(job.charge),
                     reply: Some(job.reply),
