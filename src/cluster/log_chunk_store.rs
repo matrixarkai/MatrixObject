@@ -54,6 +54,7 @@ pub struct LogChunkStore {
     native_authority: Option<super::native_storage_authority::NativeStorageAuthority>,
     // Pending keys fence mutations during directory sync. Keep the transition buffer between batches.
     completing_native_batch: Vec<((u64, u64), OwnerState)>,
+    completing_native_replies: Vec<Result<LogOpReply, ObjectError>>,
     publication_payload_limit: usize,
     // Release ownership after all cached chunk handles.
     directory_lock: Option<Arc<File>>,
@@ -72,7 +73,6 @@ pub struct PendingSync {
 
 pub(super) struct PendingFreshBatch {
     needs_directory_sync: bool,
-    replies: Vec<Result<LogOpReply, ObjectError>>,
 }
 
 impl PendingFreshBatch {
@@ -211,6 +211,7 @@ impl LogChunkStore {
             native_authority_present: super::native_storage_authority::NativeStorageAuthority::path(dir).try_exists()?,
             native_authority: None,
             completing_native_batch: Vec::new(),
+            completing_native_replies: Vec::new(),
             publication_payload_limit: super::log_op::MAX_OP_DATA + 256,
         })
     }
@@ -606,7 +607,7 @@ impl LogChunkStore {
     pub(super) fn apply_fresh_sealed_batch(
         &mut self,
         requests: &[&LogOpRequest],
-    ) -> Result<Option<Vec<Result<LogOpReply, ObjectError>>>, ObjectError> {
+    ) -> Result<Option<std::vec::Drain<'_, Result<LogOpReply, ObjectError>>>, ObjectError> {
         self.apply_fresh_sealed_batch_with_sync(requests, crate::log_chunk::sync_log_directory)
     }
 
@@ -615,7 +616,7 @@ impl LogChunkStore {
         &mut self,
         requests: &[&LogOpRequest],
         sync_directory: impl FnOnce(&Path) -> std::io::Result<()>,
-    ) -> Result<Option<Vec<Result<LogOpReply, ObjectError>>>, ObjectError> {
+    ) -> Result<Option<std::vec::Drain<'_, Result<LogOpReply, ObjectError>>>, ObjectError> {
         let Some(batch) = self.prepare_fresh_sealed_batch(requests)? else {
             return Ok(None);
         };
@@ -639,7 +640,7 @@ impl LogChunkStore {
     ) -> Result<Option<PendingFreshBatch>, ObjectError> {
         if !(2..=MAX_GROUP_REQUESTS).contains(&requests.len())
             || !self.publication_writes || !self.native_authority_present
-            || !self.completing_native_batch.is_empty()
+            || !self.completing_native_replies.is_empty()
         {
             return Ok(None);
         }
@@ -700,9 +701,10 @@ impl LogChunkStore {
         }
         self.native_authority()?.commit_distinct(prepared).map_err(io_error)?;
 
-        let replies: Vec<_> = requests.iter().zip(paths).map(|(request, path)| {
+        let mut replies = std::mem::take(&mut self.completing_native_replies);
+        replies.extend(requests.iter().zip(paths).map(|(request, path)| {
             self.apply_authorized(request, false, Some((path, true)), false)
-        }).collect();
+        }));
         let mut reply = replies.iter();
         prepared.retain_mut(|(_, owner)| {
             if reply.next().unwrap().is_ok() {
@@ -712,13 +714,14 @@ impl LogChunkStore {
                 false
             }
         });
-        Ok(Some(PendingFreshBatch { needs_directory_sync: !prepared.is_empty(), replies }))
+        self.completing_native_replies = replies;
+        Ok(Some(PendingFreshBatch { needs_directory_sync: !prepared.is_empty() }))
     }
 
     pub(super) fn finish_fresh_sealed_batch(
         &mut self,
-        batch: PendingFreshBatch,
-    ) -> Result<Vec<Result<LogOpReply, ObjectError>>, ObjectError> {
+        _batch: PendingFreshBatch,
+    ) -> Result<std::vec::Drain<'_, Result<LogOpReply, ObjectError>>, ObjectError> {
         let mut prepared = std::mem::take(&mut self.completing_native_batch);
         let result = self.native_authority().and_then(|authority| {
             authority.commit_distinct(&prepared)
@@ -730,17 +733,21 @@ impl LogChunkStore {
         }
         prepared.clear();
         self.completing_native_batch = prepared;
-        result?;
-        Ok(batch.replies)
+        if let Err(error) = result {
+            self.completing_native_replies.clear();
+            return Err(error);
+        }
+        Ok(self.completing_native_replies.drain(..))
     }
 
     pub(super) fn abandon_fresh_sealed_batch(&mut self) {
         self.completing_native_batch.clear();
+        self.completing_native_replies.clear();
     }
 
     #[cfg(test)]
-    pub(super) fn native_batch_buffer_capacity(&self) -> usize {
-        self.completing_native_batch.capacity()
+    pub(super) fn native_batch_buffer_capacities(&self) -> (usize, usize) {
+        (self.completing_native_batch.capacity(), self.completing_native_replies.capacity())
     }
 
     fn check_native_batch_key(&self, key: (u64, u64)) -> Result<(), ObjectError> {
