@@ -19,12 +19,14 @@ struct Job {
 }
 
 enum ReplyTarget {
+    Inline,
     Channel(SyncSender<ResultReply>),
     Deferred(Box<dyn FnOnce(ResultReply) + Send>),
 }
 impl ReplyTarget {
     fn finish(self, result: ResultReply) {
         match self {
+            Self::Inline => unreachable!("inline replies are returned to the current executor"),
             Self::Channel(reply) => {
                 let _ = reply.send(result);
             }
@@ -35,6 +37,8 @@ impl ReplyTarget {
 
 pub(super) struct Committer {
     replica: Arc<Mutex<NodeReplica>>,
+    // Keep mutations ordered when a fresh create releases the replica lock.
+    writer: Arc<Mutex<()>>,
     offered_requests: Arc<AtomicUsize>,
     sender: Option<SyncSender<Job>>,
     worker: Option<JoinHandle<()>>,
@@ -134,6 +138,8 @@ impl Committer {
         // Deferred jobs retain the originating connection's bounded input charge.
         let (sender, receiver) = mpsc::sync_channel(if deferred { MAX_GROUP_REQUESTS } else { 0 });
         let worker_replica = Arc::clone(&replica);
+        let writer = Arc::new(Mutex::new(()));
+        let worker_writer = Arc::clone(&writer);
         let offered_requests = Arc::new(AtomicUsize::new(0));
         let worker_offers = Arc::clone(&offered_requests);
         let configured_dwell = std::env::var_os("MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US");
@@ -144,11 +150,12 @@ impl Committer {
         let worker = std::thread::Builder::new()
             .name("star-journal-sync".into())
             .spawn(move || run(
-                receiver, worker_replica, max_payload_bytes,
+                receiver, worker_replica, worker_writer, max_payload_bytes,
                 worker_offers, ownership_dwell,
             ))?;
         Ok(Arc::new(Self {
             replica,
+            writer,
             offered_requests,
             sender: Some(sender),
             worker: Some(worker),
@@ -175,7 +182,18 @@ impl Committer {
         // An idle request uses the executor already handling its frame. Once a
         // request is offered, new requests join that backlog rather than barging
         // ahead with repeated individual synchronizations.
-        if self.offered_requests.load(Ordering::Acquire) == 0 {
+        let writer = if self.offered_requests.load(Ordering::Acquire) == 0 {
+            match self.writer.try_lock() {
+                Ok(writer) => Some(writer),
+                Err(TryLockError::WouldBlock) => None,
+                Err(TryLockError::Poisoned(_)) => {
+                    return Err(self.stopped("replica mutation lock is poisoned"));
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(writer) = writer {
             #[cfg(test)]
             let lock_started = trace_durability_start();
             match self.replica.try_lock() {
@@ -190,7 +208,24 @@ impl Committer {
                             .journal
                             .as_ref()
                             .map(|journal| journal.logical_length());
-                        let result = apply_queued(&mut guard, request, self.max_payload_bytes);
+                        let result = if fresh_create(&request).is_some() {
+                            let mut job = Job {
+                                request: Some(request),
+                                result: None,
+                                wire_bytes,
+                                reply: ReplyTarget::Inline,
+                                _offer: None,
+                            };
+                            let health = Arc::clone(&guard.health);
+                            guard = apply_jobs(
+                                &self.replica, guard, std::slice::from_mut(&mut job),
+                                self.max_payload_bytes, &health, crate::log_chunk::sync_log_directory,
+                                crate::cluster::native_storage_authority::PendingOwnershipSync::sync,
+                            )?;
+                            job.result.unwrap()
+                        } else {
+                            apply_queued(&mut guard, request, self.max_payload_bytes)
+                        };
                         finish_mutations(&mut guard, before, finish_deferred_journal)?;
                         let mut first = None;
                         let mut pending = Vec::new();
@@ -207,6 +242,7 @@ impl Committer {
                             })?;
                         }
                         drop(guard);
+                        drop(writer);
                         let handles = if pending.is_empty() { first.as_slice() } else { &pending };
                         #[cfg(test)]
                         let sync_started = timing.as_ref().map(|_| std::time::Instant::now());
@@ -350,6 +386,7 @@ fn parse_ownership_dwell(value: Option<&std::ffi::OsStr>) -> std::io::Result<std
 fn run(
     receiver: Receiver<Job>,
     replica: Arc<Mutex<NodeReplica>>,
+    writer: Arc<Mutex<()>>,
     max_payload_bytes: usize,
     offered_requests: Arc<AtomicUsize>,
     ownership_dwell: std::time::Duration,
@@ -371,6 +408,12 @@ fn run(
             std::thread::sleep(ownership_dwell);
         }
         jobs.push(first);
+        let Ok(_writer) = writer.lock() else {
+            if let Ok(guard) = replica.lock() {
+                guard.health.fail();
+            }
+            return;
+        };
         commit_jobs_with_ready(
             &replica,
             &mut jobs,
