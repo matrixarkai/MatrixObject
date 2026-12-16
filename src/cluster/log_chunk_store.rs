@@ -9,7 +9,7 @@ use super::log_op::{
     LogOpReply, LogOpRequest, FLAG_SEAL_SHA256, OP_APPEND, OP_IDENTITY, OP_READ, OP_SEAL, OP_TAIL, OP_TRUNCATE, OP_INITIALIZE, OP_FENCE, OP_STORAGE,
 };
 use super::native_storage_authority::OwnerState;
-use crate::log_chunk::{sync_log_directory, LogChunk, LogChunkOpenMode, LogError, RecordCache};
+use crate::log_chunk::{LogChunk, LogChunkOpenMode, LogError, RecordCache};
 use crate::ObjectError;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
@@ -606,7 +606,7 @@ impl LogChunkStore {
         &mut self,
         requests: &[&LogOpRequest],
     ) -> Result<Option<Vec<Result<LogOpReply, ObjectError>>>, ObjectError> {
-        self.apply_fresh_sealed_batch_with_sync(requests, sync_log_directory)
+        self.apply_fresh_sealed_batch_with_sync(requests, crate::log_chunk::sync_log_directory)
     }
 
     #[cfg(test)]
