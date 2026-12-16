@@ -682,7 +682,7 @@ impl LogChunkStore {
         &mut self,
         requests: &[&LogOpRequest],
     ) -> Result<Option<PendingOwnershipSync>, ObjectError> {
-        if !(2..=MAX_GROUP_REQUESTS).contains(&requests.len())
+        if !(1..=MAX_GROUP_REQUESTS).contains(&requests.len())
             || !self.publication_writes || !self.native_authority_present
             || !self.completing_native_replies.is_empty()
             || !self.completing_native_batch.is_empty()
@@ -842,7 +842,7 @@ impl LogChunkStore {
             }.map_err(|error| ObjectError::Corruption(error.to_string()))
         });
         #[cfg(test)]
-        if result.is_ok() && std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_BATCHES").is_some() {
+        if result.is_ok() && prepared.len() > 1 && std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_BATCHES").is_some() {
             eprintln!("NATIVE_OWNERSHIP_GROUP {}", prepared.len());
         }
         prepared.clear();

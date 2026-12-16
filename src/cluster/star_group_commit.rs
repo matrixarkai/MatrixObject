@@ -457,7 +457,7 @@ fn apply_jobs<'a>(
     while !jobs.is_empty() {
         let count = jobs.iter().map_while(|job| fresh_create(job.request.as_ref().unwrap())).count();
         let (run, rest) = jobs.split_at_mut(count.max(1));
-        if ownership_batching && count > 1 && !guard.health.maintenance() {
+        if ownership_batching && count > 0 && !guard.health.maintenance() {
             check_replica_health(&mut guard).map_err(fail)?;
             if let Some(store) = guard.log_chunks.as_mut() {
                 let mut fresh_requests = run.iter()
