@@ -8,6 +8,7 @@
 use super::log_op::{
     LogOpReply, LogOpRequest, FLAG_SEAL_SHA256, OP_APPEND, OP_IDENTITY, OP_READ, OP_SEAL, OP_TAIL, OP_TRUNCATE, OP_INITIALIZE, OP_FENCE, OP_STORAGE,
 };
+use super::native_storage_authority::OwnerState;
 use crate::log_chunk::{sync_log_directory, LogChunk, LogChunkOpenMode, LogError, RecordCache};
 use crate::ObjectError;
 use std::collections::{BTreeMap, BTreeSet};
@@ -51,6 +52,7 @@ pub struct LogChunkStore {
     publication_writes: bool,
     native_authority_present: bool,
     native_authority: Option<super::native_storage_authority::NativeStorageAuthority>,
+    completing_native_batch: Vec<(u64, u64)>,
     publication_payload_limit: usize,
     // Release ownership after all cached chunk handles.
     directory_lock: Option<Arc<File>>,
@@ -65,6 +67,17 @@ pub struct PendingSync {
     syncer: fn(&File) -> std::io::Result<()>,
     // A dropped pending file must stop owning bytes before ownership is released.
     _directory_lock: Arc<File>,
+}
+
+pub(super) struct PendingFreshBatch {
+    ready: Vec<((u64, u64), OwnerState)>,
+    replies: Vec<Result<LogOpReply, ObjectError>>,
+}
+
+impl PendingFreshBatch {
+    pub(super) fn needs_directory_sync(&self) -> bool {
+        !self.ready.is_empty()
+    }
 }
 
 fn sync_data(file: &File) -> std::io::Result<()> {
@@ -196,6 +209,7 @@ impl LogChunkStore {
             publication_writes: false,
             native_authority_present: super::native_storage_authority::NativeStorageAuthority::path(dir).try_exists()?,
             native_authority: None,
+            completing_native_batch: Vec::new(),
             publication_payload_limit: super::log_op::MAX_OP_DATA + 256,
         })
     }
@@ -305,6 +319,7 @@ impl LogChunkStore {
         incarnation: [u8; 16],
         owner: &super::native_storage_authority::StorageOwner,
     ) -> Result<(), ObjectError> {
+        self.check_native_batch_key((owner.volume, owner.chunk))?;
         if !self.native_authority_present {
             return Err(ObjectError::PreconditionFailed(
                 "native storage authority is not initialized".into(),
@@ -531,6 +546,9 @@ impl LogChunkStore {
         commit: bool,
     ) -> Result<LogOpReply, ObjectError> {
         request.validate()?;
+        if request.is_mutation() {
+            self.check_native_batch_key((request.volume, request.chunk))?;
+        }
         if request.op == super::log_op::OP_RETIREMENT_STATUS {
             #[cfg(feature = "metadata-consensus")]
             {
@@ -583,6 +601,7 @@ impl LogChunkStore {
     }
 
     /// Apply a contiguous run of distinct fresh creates. None leaves the run unchanged.
+    #[cfg(test)]
     pub(super) fn apply_fresh_sealed_batch(
         &mut self,
         requests: &[&LogOpRequest],
@@ -590,15 +609,38 @@ impl LogChunkStore {
         self.apply_fresh_sealed_batch_with_sync(requests, sync_log_directory)
     }
 
+    #[cfg(test)]
     pub(super) fn apply_fresh_sealed_batch_with_sync(
         &mut self,
         requests: &[&LogOpRequest],
         sync_directory: impl FnOnce(&Path) -> std::io::Result<()>,
     ) -> Result<Option<Vec<Result<LogOpReply, ObjectError>>>, ObjectError> {
+        let Some(batch) = self.prepare_fresh_sealed_batch(requests)? else {
+            return Ok(None);
+        };
+        if batch.needs_directory_sync() {
+            // Each file is durable. Publish the shared directory before any owner is ready.
+            if let Err(error) = sync_directory(&self.dir) {
+                self.abandon_fresh_sealed_batch();
+                return Err(ObjectError::Corruption(error.to_string()));
+            }
+        }
+        self.finish_fresh_sealed_batch(batch).map(Some)
+    }
+
+    pub(super) fn fresh_batch_directory(&self) -> &Path {
+        &self.dir
+    }
+
+    pub(super) fn prepare_fresh_sealed_batch(
+        &mut self,
+        requests: &[&LogOpRequest],
+    ) -> Result<Option<PendingFreshBatch>, ObjectError> {
         use super::log_op::FLAG_CREATE_SEALED;
 
         if !(2..=MAX_GROUP_REQUESTS).contains(&requests.len())
             || !self.publication_writes || !self.native_authority_present
+            || !self.completing_native_batch.is_empty()
         {
             return Ok(None);
         }
@@ -655,16 +697,38 @@ impl LogChunkStore {
                 false
             }
         });
-        if !prepared.is_empty() {
-            // Each file is durable. Publish the shared directory before any owner is ready.
-            sync_directory(&self.dir).map_err(io_error)?;
-        }
-        self.native_authority()?.commit_distinct(&prepared).map_err(io_error)?;
+        self.completing_native_batch.extend(prepared.iter().map(|(key, _)| *key));
+        Ok(Some(PendingFreshBatch { ready: prepared, replies }))
+    }
+
+    pub(super) fn finish_fresh_sealed_batch(
+        &mut self,
+        batch: PendingFreshBatch,
+    ) -> Result<Vec<Result<LogOpReply, ObjectError>>, ObjectError> {
+        let result = self.native_authority().and_then(|authority| {
+            authority.commit_distinct(&batch.ready)
+                .map_err(|error| ObjectError::Corruption(error.to_string()))
+        });
+        self.abandon_fresh_sealed_batch();
+        result?;
         #[cfg(test)]
         if std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_BATCHES").is_some() {
-            eprintln!("NATIVE_OWNERSHIP_GROUP {}", prepared.len());
+            eprintln!("NATIVE_OWNERSHIP_GROUP {}", batch.ready.len());
         }
-        Ok(Some(replies))
+        Ok(batch.replies)
+    }
+
+    pub(super) fn abandon_fresh_sealed_batch(&mut self) {
+        self.completing_native_batch.clear();
+    }
+
+    fn check_native_batch_key(&self, key: (u64, u64)) -> Result<(), ObjectError> {
+        if self.completing_native_batch.contains(&key) {
+            return Err(ObjectError::PreconditionFailed(
+                "native storage creation is synchronizing; retry".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn apply_authorized(

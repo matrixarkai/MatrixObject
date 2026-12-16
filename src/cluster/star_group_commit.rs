@@ -437,11 +437,18 @@ fn trace_replica_durability(
     );
 }
 
-fn apply_jobs(
-    guard: &mut NodeReplica,
+fn apply_jobs<'a>(
+    replica: &'a Mutex<NodeReplica>,
+    mut guard: std::sync::MutexGuard<'a, NodeReplica>,
     mut jobs: &mut [Job],
     max_payload: usize,
-) -> Result<(), ObjectError> {
+    health: &ReplicaHealth,
+    sync_directory: impl Fn(&std::path::Path) -> std::io::Result<()>,
+) -> Result<std::sync::MutexGuard<'a, NodeReplica>, ObjectError> {
+    let fail = |error| {
+        health.fail();
+        error
+    };
     #[cfg(test)]
     let ownership_batching = std::env::var_os("MATRIXOBJECT_TEST_DISABLE_OWNERSHIP_BATCHING").is_none();
     #[cfg(not(test))]
@@ -450,7 +457,7 @@ fn apply_jobs(
         let count = jobs.iter().map_while(|job| fresh_create(job.request.as_ref().unwrap())).count();
         let (run, rest) = jobs.split_at_mut(count.max(1));
         if ownership_batching && count > 1 && !guard.health.maintenance() {
-            check_replica_health(guard)?;
+            check_replica_health(&mut guard).map_err(fail)?;
             if let Some(store) = guard.log_chunks.as_mut() {
                 let mut fresh_requests = run.iter()
                     .map(|job| fresh_create(job.request.as_ref().unwrap()).unwrap());
@@ -458,7 +465,23 @@ fn apply_jobs(
                 for (slot, request) in requests[1..count].iter_mut().zip(fresh_requests) {
                     *slot = request;
                 }
-                if let Some(replies) = store.apply_fresh_sealed_batch(&requests[..count])? {
+                if let Some(batch) = store.prepare_fresh_sealed_batch(&requests[..count]).map_err(fail)? {
+                    if batch.needs_directory_sync() {
+                        let directory = store.fresh_batch_directory().to_path_buf();
+                        drop(guard);
+                        let synced = sync_directory(&directory);
+                        guard = replica.lock().map_err(|_| {
+                            ObjectError::Corruption("replica state lock is poisoned".into())
+                        }).map_err(fail)?;
+                        let failure = synced.err().map(|error| ObjectError::Corruption(error.to_string()))
+                            .or_else(|| check_replica_health(&mut guard).err());
+                        if let Some(error) = failure {
+                            guard.log_chunks.as_mut().unwrap().abandon_fresh_sealed_batch();
+                            return Err(fail(error));
+                        }
+                    }
+                    let replies = guard.log_chunks.as_mut().unwrap()
+                        .finish_fresh_sealed_batch(batch).map_err(fail)?;
                     for (job, reply) in run.iter_mut().zip(replies) {
                         job.result = Some(reply.and_then(|reply| {
                             crate::cluster::message::check_reply_size(
@@ -473,11 +496,11 @@ fn apply_jobs(
             }
         }
         for job in run {
-            job.result = Some(apply_queued(guard, job.request.take().unwrap(), max_payload));
+            job.result = Some(apply_queued(&mut guard, job.request.take().unwrap(), max_payload));
         }
         jobs = rest;
     }
-    Ok(())
+    Ok(guard)
 }
 
 #[cfg(all(test, unix))]
@@ -503,7 +526,7 @@ fn commit_jobs_with_ready(
     #[cfg(test)]
     let mut timing = None;
     let mut failure = match replica.lock() {
-        Ok(mut guard) => {
+        Ok(guard) => {
             #[cfg(test)]
             let lock_elapsed = requested_at.map(|start| start.elapsed());
             ready(jobs);
@@ -521,15 +544,21 @@ fn commit_jobs_with_ready(
                 .journal
                 .as_ref()
                 .map(|journal| journal.logical_length());
-            let outcome = apply_jobs(&mut guard, jobs, max_payload_bytes)
-                .and_then(|()| finish_mutations(&mut guard, before, sync))
-                .and_then(|()| take_log_syncs(&mut guard, sync_handles));
+            let health = Arc::clone(&guard.health);
+            let outcome = apply_jobs(
+                replica, guard, jobs, max_payload_bytes, &health, crate::log_chunk::sync_log_directory,
+            )
+                .and_then(|mut guard| {
+                    let result = finish_mutations(&mut guard, before, sync)
+                        .and_then(|()| take_log_syncs(&mut guard, sync_handles));
+                    if result.is_err() {
+                        guard.health.fail();
+                    }
+                    result
+                });
             match outcome {
                 Ok(()) => None,
-                Err(error) => {
-                    guard.health.fail();
-                    Some(error.to_string())
-                }
+                Err(error) => Some(error.to_string()),
             }
         }
         Err(_) => Some("replica state lock is poisoned".to_string()),
@@ -546,9 +575,8 @@ fn commit_jobs_with_ready(
         (chunks, jobs, lock, sync.duration_since(apply), sync.elapsed(), failure.is_none())
     });
     sync_handles.clear();
-    // Keep the service lock across mutation and durable sync. Direct readers and
-    // repair cannot observe this group's state before its persistence completes.
-    // Even an independent refusal is conservatively uncertain on group failure.
+    // Fresh creates remain fenced until ownership is durable. Even an independent
+    // refusal is conservatively uncertain on group failure.
     for mut job in jobs.drain(..) {
         let result = match &failure {
             Some(message) => Err(ObjectError::Corruption(message.clone())),

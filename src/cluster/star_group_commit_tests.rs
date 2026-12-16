@@ -110,6 +110,55 @@ fn queued_native_creates_share_reservation_and_completion_anchors() {
     ));
 }
 
+#[test]
+fn native_directory_sync_allows_committed_probes_and_fences_pending_creates() {
+    use crate::cluster::log_chunk_store::LogChunkStore;
+    use crate::cluster::log_op::{LogOpRequest, FLAG_CREATE_SEALED};
+
+    for sync_fails in [false, true] {
+        let fixture = Fixture::new();
+        let mut guard = fixture.node.lock().unwrap();
+        let mut store = LogChunkStore::open(fixture.path.parent().unwrap()).unwrap();
+        store.set_publication_writes(true);
+        let root = store.apply(&LogOpRequest::storage_probe()).unwrap().storage_incarnation().unwrap();
+        let create = |chunk| {
+            let mut request = LogOpRequest::append_published(
+                3, chunk, 1, 9, 0, b"data".to_vec(), [3; 16], 4, [7; 16],
+            ).for_storage(root, [7; 16]);
+            request.flags = FLAG_CREATE_SEALED;
+            request
+        };
+        let probe = |chunk| LogOpRequest::publication_probe(3, chunk, 1)
+            .for_storage(root, [7; 16]);
+        store.apply(&create(11)).unwrap();
+        guard.log_chunks = Some(store);
+        let health = Arc::clone(&guard.health);
+        let mut jobs = [12, 13].map(|chunk| job(ReplicaRequest::LogOp(create(chunk)), 256).0);
+        let result = apply_jobs(&fixture.node, guard, &mut jobs, MAX_PAYLOAD_BYTES, &health, |path| {
+            let mut guard = fixture.node.try_lock().expect("directory sync holds the replica lock");
+            let store = guard.log_chunks.as_mut().unwrap();
+            assert!(store.apply(&probe(11)).unwrap().sealed);
+            assert!(store.apply(&probe(12)).is_err());
+            assert!(store.apply(&create(12)).unwrap_err().to_string().contains("synchronizing"));
+            if sync_fails {
+                return Err(std::io::Error::other("injected directory sync failure"));
+            }
+            crate::log_chunk::sync_log_directory(path)
+        });
+        if sync_fails {
+            assert!(result.is_err());
+            assert!(health.failed());
+            assert!(jobs.iter().all(|job| job.result.is_none()));
+        } else {
+            let mut guard = result.unwrap();
+            assert!(jobs.iter().all(|job| matches!(
+                &job.result, Some(Ok(ReplicaReply::LogOp(reply))) if reply.sealed
+            )));
+            assert!(guard.log_chunks.as_mut().unwrap().apply(&probe(12)).unwrap().sealed);
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "release-mode filesystem comparison for ownership batching"]
