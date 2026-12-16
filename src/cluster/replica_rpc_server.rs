@@ -1132,6 +1132,21 @@ fn apply(
     request: ReplicaRequest,
     max_payload_bytes: usize,
 ) -> Result<ReplicaReply, ObjectError> {
+    #[cfg(test)]
+    let probe = match &request {
+        ReplicaRequest::LogOp(op) if op.version == 5 => {
+            static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let enabled = *ENABLED.get_or_init(|| {
+                std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_REPLICA_PROBE_LOCKS").is_some()
+            });
+            match op.op {
+                super::log_op::OP_STORAGE if enabled => Some(("storage", std::time::Instant::now())),
+                super::log_op::OP_TAIL if enabled => Some(("tail", std::time::Instant::now())),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
     let mut guard = replica.lock().map_err(|_| {
         // A poisoned lock means a previous request panicked while holding the replica, so
         // its state may be half-applied. Refusing is the only honest answer: continuing
@@ -1142,6 +1157,8 @@ fn apply(
                 .to_string(),
         )
     })?;
+    #[cfg(test)]
+    let acquired = probe.map(|_| std::time::Instant::now());
     if guard.resident.is_some() {
         if let Some(captured) = cold_reads::capture(&mut guard, &request, max_payload_bytes)? {
             drop(guard);
@@ -1153,6 +1170,15 @@ fn apply(
         // A refused cold mutation may have admitted a durable working page.
         // Restore the residency bound before returning the refusal.
         finish_deferred_journal(&mut guard)?;
+    }
+    #[cfg(test)]
+    if let Some(((phase, requested), acquired)) = probe.zip(acquired) {
+        let elapsed = acquired.elapsed();
+        drop(guard);
+        eprintln!(
+            "NATIVE_REPLICA_PROBE_LOCK phase={phase} lock_ns={} apply_ns={}",
+            (acquired - requested).as_nanos(), elapsed.as_nanos(),
+        );
     }
     result
 }
