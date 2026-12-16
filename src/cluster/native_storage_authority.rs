@@ -140,18 +140,18 @@ pub(super) struct NativeStorageAuthority {
     entry_buffer: Entry,
     owners: HashMap<(u64, u64), OwnerState>,
     poisoned: bool,
-    ready_sync_in_flight: bool,
+    ownership_sync_in_flight: bool,
     #[cfg(test)]
     pub(super) anchor_commits: usize,
 }
 
-pub(super) struct PendingReadySync {
+pub(super) struct PendingOwnershipSync {
     files: Arc<OwnershipFiles>,
     anchor: [u8; MAX_ANCHOR],
     anchor_len: usize,
 }
 
-impl PendingReadySync {
+impl PendingOwnershipSync {
     pub(super) fn sync(self) -> io::Result<()> {
         self.files.registry.sync_all()?;
         NativeStorageAuthority::persist_anchor_frame(&self.files.paths, &self.anchor[..self.anchor_len])
@@ -325,7 +325,7 @@ impl NativeStorageAuthority {
             },
             owners,
             poisoned: false,
-            ready_sync_in_flight: false,
+            ownership_sync_in_flight: false,
             #[cfg(test)]
             anchor_commits: 0,
         })
@@ -445,27 +445,44 @@ impl NativeStorageAuthority {
     pub(super) fn prepare_ready_sync(
         &mut self,
         transitions: &[((u64, u64), OwnerState)],
-    ) -> io::Result<PendingReadySync> {
+    ) -> io::Result<PendingOwnershipSync> {
         if transitions.is_empty() || transitions.iter().any(|(_, owner)| owner.state != READY) {
             return Err(invalid("expected a nonempty batch of ready transitions"));
         }
-        self.append_distinct(transitions)?;
-        let (anchor, anchor_len) = Self::encode_anchor(&self.anchor)?;
-        self.ready_sync_in_flight = true;
-        // The committed owner map is still valid for reads. A second writer must wait.
-        self.poisoned = false;
-        Ok(PendingReadySync { files: Arc::clone(&self.files), anchor, anchor_len })
+        self.prepare_ownership_sync(transitions)
     }
 
-    pub(super) fn finish_ready_sync(
+    pub(super) fn prepare_reservation_sync(
+        &mut self,
+        transitions: &[((u64, u64), OwnerState)],
+    ) -> io::Result<PendingOwnershipSync> {
+        if transitions.is_empty() || transitions.iter().any(|(_, owner)| owner.state != PENDING) {
+            return Err(invalid("expected a nonempty batch of reservations"));
+        }
+        self.prepare_ownership_sync(transitions)
+    }
+
+    fn prepare_ownership_sync(
+        &mut self,
+        transitions: &[((u64, u64), OwnerState)],
+    ) -> io::Result<PendingOwnershipSync> {
+        self.append_distinct(transitions)?;
+        let (anchor, anchor_len) = Self::encode_anchor(&self.anchor)?;
+        self.ownership_sync_in_flight = true;
+        // The committed owner map is still valid for reads. A second writer must wait.
+        self.poisoned = false;
+        Ok(PendingOwnershipSync { files: Arc::clone(&self.files), anchor, anchor_len })
+    }
+
+    pub(super) fn finish_ownership_sync(
         &mut self,
         transitions: &[((u64, u64), OwnerState)],
         synced: io::Result<()>,
     ) -> io::Result<()> {
-        if !self.ready_sync_in_flight {
-            return Err(invalid("no ready ownership sync is in flight"));
+        if !self.ownership_sync_in_flight {
+            return Err(invalid("no ownership sync is in flight"));
         }
-        self.ready_sync_in_flight = false;
+        self.ownership_sync_in_flight = false;
         self.poisoned = true;
         synced?;
         self.publish_distinct(transitions);
@@ -474,8 +491,8 @@ impl NativeStorageAuthority {
 
     fn append_distinct(&mut self, transitions: &[((u64, u64), OwnerState)]) -> io::Result<bool> {
         self.healthy()?;
-        if self.ready_sync_in_flight {
-            return Err(io::Error::new(io::ErrorKind::WouldBlock, "ready ownership is syncing"));
+        if self.ownership_sync_in_flight {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "ownership is syncing"));
         }
         if transitions.is_empty() {
             return Ok(false);

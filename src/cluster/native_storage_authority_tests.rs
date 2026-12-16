@@ -108,7 +108,7 @@ fn ready_sync_failure_preserves_the_previous_recovery_anchor() {
     std::fs::create_dir(&authority.files.paths.pending).unwrap();
     let synced = ready.sync();
     assert!(synced.is_err());
-    assert!(authority.finish_ready_sync(&completed, synced).is_err());
+    assert!(authority.finish_ownership_sync(&completed, synced).is_err());
     assert!(authority.incarnation().is_err());
     std::fs::remove_dir(&authority.files.paths.pending).unwrap();
     drop(authority);
@@ -192,8 +192,18 @@ fn native_batch_fences_pending_chunks_while_committed_probes_can_run() {
         .for_storage(root, [7; 16]);
     store.apply(&create(11)).unwrap();
 
-    let pending = store.prepare_fresh_sealed_batch(&[&create(12), &create(13)])
+    let requests = [create(12), create(13)];
+    let reservation = store.prepare_fresh_batch_reservations(&requests.each_ref())
         .unwrap()
+        .unwrap();
+    assert!(store.apply(&probe(11)).unwrap().sealed);
+    assert!(store.apply(&probe(12)).is_err());
+    assert!(store.apply(&create(12)).unwrap_err().to_string().contains("synchronizing"));
+    assert!(!directory.0.join("0000000000000003-000000000000000c.log").exists());
+    assert!(store.prepare_fresh_batch_reservations(&[&create(14), &create(15)])
+        .unwrap().is_none());
+
+    let pending = store.finish_fresh_batch_reservations(&requests.each_ref(), reservation.sync())
         .unwrap();
     assert!(store.apply(&probe(11)).unwrap().sealed);
     assert!(store.apply(&probe(12)).is_err());

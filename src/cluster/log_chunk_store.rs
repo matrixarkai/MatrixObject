@@ -8,7 +8,7 @@
 use super::log_op::{
     LogOpReply, LogOpRequest, FLAG_SEAL_SHA256, OP_APPEND, OP_IDENTITY, OP_READ, OP_SEAL, OP_TAIL, OP_TRUNCATE, OP_INITIALIZE, OP_FENCE, OP_STORAGE,
 };
-use super::native_storage_authority::{OwnerState, PendingReadySync};
+use super::native_storage_authority::{OwnerState, PendingOwnershipSync};
 use crate::log_chunk::{LogChunk, LogChunkOpenMode, LogError, RecordCache};
 use crate::ObjectError;
 use std::collections::{BTreeMap, BTreeSet};
@@ -654,13 +654,25 @@ impl LogChunkStore {
         &self.dir
     }
 
+    #[cfg(test)]
     pub(super) fn prepare_fresh_sealed_batch(
         &mut self,
         requests: &[&LogOpRequest],
     ) -> Result<Option<PendingFreshBatch>, ObjectError> {
+        let Some(sync) = self.prepare_fresh_batch_reservations(requests)? else {
+            return Ok(None);
+        };
+        self.finish_fresh_batch_reservations(requests, sync.sync()).map(Some)
+    }
+
+    pub(super) fn prepare_fresh_batch_reservations(
+        &mut self,
+        requests: &[&LogOpRequest],
+    ) -> Result<Option<PendingOwnershipSync>, ObjectError> {
         if !(2..=MAX_GROUP_REQUESTS).contains(&requests.len())
             || !self.publication_writes || !self.native_authority_present
             || !self.completing_native_replies.is_empty()
+            || !self.completing_native_batch.is_empty()
         {
             return Ok(None);
         }
@@ -683,10 +695,9 @@ impl LogChunkStore {
         requests: &[&LogOpRequest],
         prepared: &mut Vec<((u64, u64), OwnerState)>,
         paths: &mut [PathBuf],
-    ) -> Result<Option<PendingFreshBatch>, ObjectError> {
+    ) -> Result<Option<PendingOwnershipSync>, ObjectError> {
         use super::log_op::FLAG_CREATE_SEALED;
 
-        let io_error = |error: std::io::Error| ObjectError::Corruption(error.to_string());
         prepared.reserve(requests.len());
         for (request, path) in requests.iter().zip(paths.iter_mut()) {
             if request.version != 5
@@ -723,8 +734,28 @@ impl LogChunkStore {
             };
             prepared.push((key, owner));
         }
-        self.native_authority()?.commit_distinct(prepared).map_err(io_error)?;
+        self.native_authority()?.prepare_reservation_sync(prepared)
+            .map(Some)
+            .map_err(|error| ObjectError::Corruption(error.to_string()))
+    }
 
+    pub(super) fn finish_fresh_batch_reservations(
+        &mut self,
+        requests: &[&LogOpRequest],
+        synced: std::io::Result<()>,
+    ) -> Result<PendingFreshBatch, ObjectError> {
+        let mut prepared = std::mem::take(&mut self.completing_native_batch);
+        let result = self.native_authority().and_then(|authority| {
+            authority.finish_ownership_sync(&prepared, synced)
+                .map_err(|error| ObjectError::Corruption(error.to_string()))
+        });
+        if let Err(error) = result {
+            prepared.clear();
+            self.completing_native_batch = prepared;
+            return Err(error);
+        }
+
+        let paths = std::mem::take(&mut self.native_batch_paths);
         let mut replies = std::mem::take(&mut self.completing_native_replies);
         replies.extend(requests.iter().zip(paths.iter()).map(|(request, path)| {
             self.apply_authorized(request, false, Some((path, true)), false)
@@ -738,11 +769,14 @@ impl LogChunkStore {
                 false
             }
         });
+        self.native_batch_paths = paths;
         self.completing_native_replies = replies;
-        Ok(Some(PendingFreshBatch { needs_directory_sync: !prepared.is_empty() }))
+        let needs_directory_sync = !prepared.is_empty();
+        self.completing_native_batch = prepared;
+        Ok(PendingFreshBatch { needs_directory_sync })
     }
 
-    pub(super) fn prepare_fresh_batch_ready_sync(&mut self) -> Result<PendingReadySync, ObjectError> {
+    pub(super) fn prepare_fresh_batch_ready_sync(&mut self) -> Result<PendingOwnershipSync, ObjectError> {
         let prepared = std::mem::take(&mut self.completing_native_batch);
         let result = self.native_authority().and_then(|authority| {
             authority.prepare_ready_sync(&prepared)
@@ -758,7 +792,7 @@ impl LogChunkStore {
         batch: PendingFreshBatch,
     ) -> Result<std::vec::Drain<'_, Result<LogOpReply, ObjectError>>, ObjectError> {
         let synced = batch.needs_directory_sync().then(|| {
-            self.prepare_fresh_batch_ready_sync().map(PendingReadySync::sync)
+            self.prepare_fresh_batch_ready_sync().map(PendingOwnershipSync::sync)
         }).transpose()?;
         self.finish_fresh_batch_ready_sync(batch, synced)
     }
@@ -771,7 +805,7 @@ impl LogChunkStore {
         let mut prepared = std::mem::take(&mut self.completing_native_batch);
         let result = self.native_authority().and_then(|authority| {
             match synced {
-                Some(synced) => authority.finish_ready_sync(&prepared, synced),
+                Some(synced) => authority.finish_ownership_sync(&prepared, synced),
                 None => authority.commit_distinct(&prepared),
             }.map_err(|error| ObjectError::Corruption(error.to_string()))
         });

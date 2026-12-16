@@ -444,7 +444,7 @@ fn apply_jobs<'a>(
     max_payload: usize,
     health: &ReplicaHealth,
     sync_directory: impl Fn(&std::path::Path) -> std::io::Result<()>,
-    sync_ready: impl Fn(crate::cluster::native_storage_authority::PendingReadySync) -> std::io::Result<()>,
+    sync_ready: impl Fn(crate::cluster::native_storage_authority::PendingOwnershipSync) -> std::io::Result<()>,
 ) -> Result<std::sync::MutexGuard<'a, NodeReplica>, ObjectError> {
     let fail = |error| {
         health.fail();
@@ -466,9 +466,18 @@ fn apply_jobs<'a>(
                 for (slot, request) in requests[1..count].iter_mut().zip(fresh_requests) {
                     *slot = request;
                 }
-                if let Some(batch) = store.prepare_fresh_sealed_batch(&requests[..count]).map_err(fail)? {
+                let requests = &requests[..count];
+                if let Some(reservation) = store.prepare_fresh_batch_reservations(requests).map_err(fail)? {
+                    drop(guard);
+                    let synced = reservation.sync();
+                    guard = replica.lock().map_err(|_| {
+                        ObjectError::Corruption("replica state lock is poisoned".into())
+                    }).map_err(fail)?;
+                    check_replica_health(&mut guard).map_err(fail)?;
+                    let batch = guard.log_chunks.as_mut().unwrap()
+                        .finish_fresh_batch_reservations(requests, synced).map_err(fail)?;
                     let synced = if batch.needs_directory_sync() {
-                        let directory = store.fresh_batch_directory().to_path_buf();
+                        let directory = guard.log_chunks.as_ref().unwrap().fresh_batch_directory().to_path_buf();
                         drop(guard);
                         let synced = sync_directory(&directory);
                         guard = replica.lock().map_err(|_| {
@@ -559,7 +568,7 @@ fn commit_jobs_with_ready(
             let health = Arc::clone(&guard.health);
             let outcome = apply_jobs(
                 replica, guard, jobs, max_payload_bytes, &health, crate::log_chunk::sync_log_directory,
-                crate::cluster::native_storage_authority::PendingReadySync::sync,
+                crate::cluster::native_storage_authority::PendingOwnershipSync::sync,
             )
                 .and_then(|mut guard| {
                     let result = finish_mutations(&mut guard, before, sync)
