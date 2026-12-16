@@ -90,13 +90,26 @@ fn native_object_process_node() {
             // Allow the larger repair fixture to seed 256 KiB pages before timing.
             options.capacity_bytes = 1 << 30;
         }
+        let fixed_io_threads = std::env::var("MATRIXOBJECT_NATIVE_REPLICA_EXECUTORS")
+            .ok()
+            .map(|value| {
+                let executors = value.parse().expect("invalid replica executor count");
+                assert!((1..=16).contains(&executors), "expected 1–16 replica executors");
+                let io_threads = options.worker_threads.min(executors);
+                options.worker_threads = executors;
+                eprintln!("NATIVE_REPLICA_EXECUTORS executors={executors} io_threads={io_threads}");
+                io_threads
+            });
         let journal = root.join("journal");
-        let server = if std::env::var_os("MATRIXOBJECT_NATIVE_SEGMENTED_JOURNAL").is_some() {
+        let mut server = if std::env::var_os("MATRIXOBJECT_NATIVE_SEGMENTED_JOURNAL").is_some() {
             ReplicaNodeServer::bind_with_segmented_journal(&address, options, &journal)
         } else {
             ReplicaNodeServer::bind_with_journal(&address, options, &journal)
         }
         .unwrap();
+        if let Some(io_threads) = fixed_io_threads {
+            server.set_io_threads(io_threads).unwrap();
+        }
         println!("NATIVE_READY {}", server.local_addr().unwrap());
         std::io::stdout().flush().unwrap();
         server.serve().unwrap();
