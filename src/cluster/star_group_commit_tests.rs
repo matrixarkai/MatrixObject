@@ -59,6 +59,45 @@ fn base(fixture: &Fixture) {
 }
 
 #[test]
+fn idle_fresh_create_syncs_on_the_request_executor() {
+    use crate::cluster::log_chunk_store::LogChunkStore;
+    use crate::cluster::log_op::{LogOpRequest, FLAG_CREATE_SEALED};
+    use std::sync::atomic::AtomicBool;
+
+    static EXECUTOR: std::sync::OnceLock<std::thread::ThreadId> = std::sync::OnceLock::new();
+    static COMMITTER: std::sync::OnceLock<std::sync::Weak<Committer>> = std::sync::OnceLock::new();
+    static SYNCED: AtomicBool = AtomicBool::new(false);
+    let fixture = Fixture::new();
+    let root = {
+        let mut guard = fixture.node.lock().unwrap();
+        let mut store = LogChunkStore::open(fixture.path.parent().unwrap()).unwrap();
+        store.set_publication_writes(true);
+        let root = store.apply(&LogOpRequest::storage_probe()).unwrap().storage_incarnation().unwrap();
+        store.set_syncer(|file| {
+            assert_eq!(EXECUTOR.get(), Some(&std::thread::current().id()));
+            let committer = COMMITTER.get().unwrap().upgrade().unwrap();
+            assert!(matches!(committer.writer.try_lock(), Err(TryLockError::WouldBlock)));
+            assert!(committer.replica.try_lock().is_ok());
+            file.sync_data()?;
+            SYNCED.store(true, Ordering::Release);
+            Ok(())
+        });
+        guard.log_chunks = Some(store);
+        root
+    };
+    let mut request = LogOpRequest::append_published(
+        3, 11, 1, 9, 0, b"data".to_vec(), [3; 16], 4, [7; 16],
+    ).for_storage(root, [7; 16]);
+    request.flags = FLAG_CREATE_SEALED;
+    EXECUTOR.set(std::thread::current().id()).unwrap();
+    let committer = Committer::start(Arc::clone(&fixture.node), MAX_PAYLOAD_BYTES).unwrap();
+    assert!(COMMITTER.set(Arc::downgrade(&committer)).is_ok());
+    assert!(matches!(committer.request(ReplicaRequest::LogOp(request), 256).unwrap(),
+        ReplicaReply::LogOp(reply) if reply.sealed && reply.durable_length == 4));
+    assert!(SYNCED.load(Ordering::Acquire));
+}
+
+#[test]
 fn queued_native_creates_share_reservation_and_completion_anchors() {
     use crate::cluster::log_chunk_store::LogChunkStore;
     use crate::cluster::log_op::{LogOpRequest, FLAG_CREATE_SEALED};
@@ -440,7 +479,7 @@ fn shared_sync_groups_bound_request_count_and_payload_bytes() {
             replies.push(reply);
         }
         drop(send);
-        run(receive, Arc::clone(&fixture.node), limit, Arc::default(), std::time::Duration::ZERO);
+        run(receive, Arc::clone(&fixture.node), Arc::default(), limit, Arc::default(), std::time::Duration::ZERO);
         for reply in replies {
             assert!(reply.recv_timeout(Duration::from_secs(5)).unwrap().is_ok());
         }
@@ -501,7 +540,7 @@ fn shared_sync_counts_mutations_inside_each_request_batch() {
         replies.push(reply);
     }
     drop(send);
-    run(receive, Arc::clone(&fixture.node), MAX_PAYLOAD_BYTES, Arc::default(), std::time::Duration::ZERO);
+    run(receive, Arc::clone(&fixture.node), Arc::default(), MAX_PAYLOAD_BYTES, Arc::default(), std::time::Duration::ZERO);
     for reply in replies {
         assert!(reply.recv_timeout(Duration::from_secs(5)).unwrap().is_ok());
     }
@@ -675,7 +714,7 @@ fn shared_sync_includes_requests_offered_while_waiting_for_replica_lock() {
     let worker = std::thread::spawn(move || {
         let tid = std::fs::read_link("/proc/thread-self").unwrap();
         started.send(tid.file_name().unwrap().to_owned()).unwrap();
-        run(receive, node, MAX_PAYLOAD_BYTES, Arc::default(), std::time::Duration::ZERO);
+        run(receive, node, Arc::default(), MAX_PAYLOAD_BYTES, Arc::default(), std::time::Duration::ZERO);
     });
     let tid = thread_id.recv_timeout(Duration::from_secs(5)).unwrap();
     let wait_path = std::path::Path::new("/proc/self/task")
