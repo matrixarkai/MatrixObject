@@ -602,7 +602,7 @@ impl Cluster {
                 let Some((label, event)) = line.split_once(' ') else {
                     continue;
                 };
-                if !matches!(label, "NATIVE_REPLICA_DURABILITY" | "NATIVE_OWNERSHIP_PERSISTENCE") {
+                if !matches!(label, "NATIVE_REPLICA_DURABILITY" | "NATIVE_OWNERSHIP_PERSISTENCE" | "NATIVE_FRESH_SYNC") {
                     continue;
                 }
                 let mut fields = event.split_whitespace();
