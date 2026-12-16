@@ -68,16 +68,16 @@ fn an_unpublished_ownership_batch_recovers_to_the_previous_anchor() {
     let completions: Vec<_> = keys.iter().map(|&key| (key, ready)).collect();
 
     // Simulate a synchronized registry whose new anchor could not be installed.
-    std::fs::create_dir(&authority.paths.pending).unwrap();
+    std::fs::create_dir(&authority.files.paths.pending).unwrap();
     assert!(authority.commit_distinct(&completions).is_err());
-    assert!(authority.registry.metadata().unwrap().len() > committed_length);
+    assert!(authority.files.registry.metadata().unwrap().len() > committed_length);
     assert!(authority.incarnation().is_err());
     drop(authority);
     std::fs::remove_dir(directory.0.join(".native-authority/anchor.pending")).unwrap();
 
     let mut authority = NativeStorageAuthority::open(&directory.0).unwrap();
     assert_eq!(authority.anchor.sequence, keys.len() as u64);
-    assert_eq!(authority.registry.metadata().unwrap().len(), committed_length);
+    assert_eq!(authority.files.registry.metadata().unwrap().len(), committed_length);
     for &(volume, chunk) in &keys {
         assert!(authority.authorize(volume, chunk, 1, [7; 16]).is_err());
     }
@@ -89,6 +89,36 @@ fn an_unpublished_ownership_batch_recovers_to_the_previous_anchor() {
     for (volume, chunk) in keys {
         authority.authorize(volume, chunk, 1, [7; 16]).unwrap();
     }
+}
+
+#[test]
+fn ready_sync_failure_preserves_the_previous_recovery_anchor() {
+    let directory = Directory::new();
+    let mut authority = NativeStorageAuthority::open(&directory.0).unwrap();
+    let pending = OwnerState::from_wire(&owner()).unwrap();
+    authority.commit_distinct(&[((3, 11), pending), ((3, 12), pending)]).unwrap();
+    let root = authority.incarnation().unwrap();
+    let committed_length = authority.anchor.length;
+    let completed = [((3, 11), pending.ready())];
+    let ready = authority.prepare_ready_sync(&completed).unwrap();
+    assert_eq!(authority.incarnation().unwrap(), root);
+    assert!(authority.authorize(3, 11, 1, [7; 16]).is_err());
+    assert_eq!(authority.complete(3, 12).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+
+    std::fs::create_dir(&authority.files.paths.pending).unwrap();
+    let synced = ready.sync();
+    assert!(synced.is_err());
+    assert!(authority.finish_ready_sync(&completed, synced).is_err());
+    assert!(authority.incarnation().is_err());
+    std::fs::remove_dir(&authority.files.paths.pending).unwrap();
+    drop(authority);
+
+    let mut recovered = NativeStorageAuthority::open(&directory.0).unwrap();
+    assert_eq!(recovered.anchor.length, committed_length);
+    assert_eq!(recovered.files.registry.metadata().unwrap().len(), committed_length);
+    assert!(recovered.authorize(3, 11, 1, [7; 16]).is_err());
+    recovered.complete(3, 11).unwrap();
+    recovered.authorize(3, 11, 1, [7; 16]).unwrap();
 }
 
 #[test]

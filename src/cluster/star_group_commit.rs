@@ -444,6 +444,7 @@ fn apply_jobs<'a>(
     max_payload: usize,
     health: &ReplicaHealth,
     sync_directory: impl Fn(&std::path::Path) -> std::io::Result<()>,
+    sync_ready: impl Fn(crate::cluster::native_storage_authority::PendingReadySync) -> std::io::Result<()>,
 ) -> Result<std::sync::MutexGuard<'a, NodeReplica>, ObjectError> {
     let fail = |error| {
         health.fail();
@@ -466,7 +467,7 @@ fn apply_jobs<'a>(
                     *slot = request;
                 }
                 if let Some(batch) = store.prepare_fresh_sealed_batch(&requests[..count]).map_err(fail)? {
-                    if batch.needs_directory_sync() {
+                    let synced = if batch.needs_directory_sync() {
                         let directory = store.fresh_batch_directory().to_path_buf();
                         drop(guard);
                         let synced = sync_directory(&directory);
@@ -479,9 +480,19 @@ fn apply_jobs<'a>(
                             guard.log_chunks.as_mut().unwrap().abandon_fresh_sealed_batch();
                             return Err(fail(error));
                         }
-                    }
+                        let ready = guard.log_chunks.as_mut().unwrap().prepare_fresh_batch_ready_sync()
+                            .map_err(fail)?;
+                        drop(guard);
+                        let synced = sync_ready(ready);
+                        guard = replica.lock().map_err(|_| {
+                            ObjectError::Corruption("replica state lock is poisoned".into())
+                        }).map_err(fail)?;
+                        Some(synced)
+                    } else {
+                        None
+                    };
                     let replies = guard.log_chunks.as_mut().unwrap()
-                        .finish_fresh_sealed_batch(batch).map_err(fail)?;
+                        .finish_fresh_batch_ready_sync(batch, synced).map_err(fail)?;
                     for (job, reply) in run.iter_mut().zip(replies) {
                         job.result = Some(reply.and_then(|reply| {
                             crate::cluster::message::check_reply_size(
@@ -490,6 +501,7 @@ fn apply_jobs<'a>(
                             Ok(ReplicaReply::LogOp(reply))
                         }));
                     }
+                    check_replica_health(&mut guard).map_err(fail)?;
                     jobs = rest;
                     continue;
                 }
@@ -547,6 +559,7 @@ fn commit_jobs_with_ready(
             let health = Arc::clone(&guard.health);
             let outcome = apply_jobs(
                 replica, guard, jobs, max_payload_bytes, &health, crate::log_chunk::sync_log_directory,
+                crate::cluster::native_storage_authority::PendingReadySync::sync,
             )
                 .and_then(|mut guard| {
                     let result = finish_mutations(&mut guard, before, sync)

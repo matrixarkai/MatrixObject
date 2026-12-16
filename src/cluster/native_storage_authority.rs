@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 const REGISTRY_MAGIC: &[u8] = b"MOSRSOWNER1";
 const ANCHOR_MAGIC: &[u8] = b"MOSRSANCHOR1";
 const MAX_RECORD: usize = 512;
@@ -128,16 +129,35 @@ impl AnchorPaths {
     }
 }
 
-pub(super) struct NativeStorageAuthority {
+struct OwnershipFiles {
     paths: AnchorPaths,
     registry: File,
+}
+
+pub(super) struct NativeStorageAuthority {
+    files: Arc<OwnershipFiles>,
     anchor: Anchor,
     entry_buffer: Entry,
     owners: HashMap<(u64, u64), OwnerState>,
     poisoned: bool,
+    ready_sync_in_flight: bool,
     #[cfg(test)]
     pub(super) anchor_commits: usize,
 }
+
+pub(super) struct PendingReadySync {
+    files: Arc<OwnershipFiles>,
+    anchor: [u8; MAX_ANCHOR],
+    anchor_len: usize,
+}
+
+impl PendingReadySync {
+    pub(super) fn sync(self) -> io::Result<()> {
+        self.files.registry.sync_all()?;
+        NativeStorageAuthority::persist_anchor_frame(&self.files.paths, &self.anchor[..self.anchor_len])
+    }
+}
+
 impl NativeStorageAuthority {
     pub(super) fn path(root: &Path) -> PathBuf {
         root.join(".native-authority")
@@ -292,8 +312,7 @@ impl NativeStorageAuthority {
         }
         registry.seek(SeekFrom::Start(position))?;
         Ok(Self {
-            paths,
-            registry,
+            files: Arc::new(OwnershipFiles { paths, registry }),
             anchor,
             entry_buffer: Entry {
                 version: 1,
@@ -306,6 +325,7 @@ impl NativeStorageAuthority {
             },
             owners,
             poisoned: false,
+            ready_sync_in_flight: false,
             #[cfg(test)]
             anchor_commits: 0,
         })
@@ -334,6 +354,11 @@ impl NativeStorageAuthority {
         Ok(anchor)
     }
     fn persist_anchor(paths: &AnchorPaths, anchor: &Anchor) -> io::Result<()> {
+        let (bytes, len) = Self::encode_anchor(anchor)?;
+        Self::persist_anchor_frame(paths, &bytes[..len])
+    }
+
+    fn encode_anchor(anchor: &Anchor) -> io::Result<([u8; MAX_ANCHOR], usize)> {
         let payload_start = ANCHOR_MAGIC.len();
         let payload_end = payload_start + anchor.encoded_len();
         if payload_end > MAX_ANCHOR - 32 {
@@ -346,12 +371,16 @@ impl NativeStorageAuthority {
             .map_err(|_| invalid("storage anchor encoding failed"))?;
         let checksum = digest(&bytes[..payload_end]);
         bytes[payload_end..payload_end + 32].copy_from_slice(&checksum);
+        Ok((bytes, payload_end + 32))
+    }
+
+    fn persist_anchor_frame(paths: &AnchorPaths, bytes: &[u8]) -> io::Result<()> {
         let mut file = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .open(&paths.pending)?;
-        file.write_all(&bytes[..payload_end + 32])?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
         std::fs::rename(&paths.pending, &paths.published)?;
@@ -385,9 +414,71 @@ impl NativeStorageAuthority {
     }
 
     pub(super) fn commit_distinct(&mut self, transitions: &[((u64, u64), OwnerState)]) -> io::Result<()> {
-        self.healthy()?;
-        if transitions.is_empty() {
+        if !self.append_distinct(transitions)? {
             return Ok(());
+        }
+        #[cfg(test)]
+        let registry_started = {
+            static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            TRACE.get_or_init(|| {
+                std::env::var_os("MATRIXOBJECT_TEST_TRACE_OWNERSHIP_PERSISTENCE").is_some()
+            }).then(std::time::Instant::now)
+        };
+        self.files.registry.sync_all()?;
+        #[cfg(test)]
+        let anchor_started = registry_started.map(|_| std::time::Instant::now());
+        Self::persist_anchor(&self.files.paths, &self.anchor)?;
+        #[cfg(test)]
+        if let Some((registry, anchor)) = registry_started.zip(anchor_started) {
+            let anchor_ns = anchor.elapsed().as_nanos();
+            let registry_ns = anchor.duration_since(registry).as_nanos();
+            let ((volume, chunk), owner) = transitions[0];
+            eprintln!(
+                "NATIVE_OWNERSHIP_PERSISTENCE volume={volume} chunk={chunk} state={} transitions={} registry_sync_ns={registry_ns} anchor_ns={anchor_ns}",
+                owner.state, transitions.len(),
+            );
+        }
+        self.publish_distinct(transitions);
+        Ok(())
+    }
+
+    pub(super) fn prepare_ready_sync(
+        &mut self,
+        transitions: &[((u64, u64), OwnerState)],
+    ) -> io::Result<PendingReadySync> {
+        if transitions.is_empty() || transitions.iter().any(|(_, owner)| owner.state != READY) {
+            return Err(invalid("expected a nonempty batch of ready transitions"));
+        }
+        self.append_distinct(transitions)?;
+        let (anchor, anchor_len) = Self::encode_anchor(&self.anchor)?;
+        self.ready_sync_in_flight = true;
+        // The committed owner map is still valid for reads. A second writer must wait.
+        self.poisoned = false;
+        Ok(PendingReadySync { files: Arc::clone(&self.files), anchor, anchor_len })
+    }
+
+    pub(super) fn finish_ready_sync(
+        &mut self,
+        transitions: &[((u64, u64), OwnerState)],
+        synced: io::Result<()>,
+    ) -> io::Result<()> {
+        if !self.ready_sync_in_flight {
+            return Err(invalid("no ready ownership sync is in flight"));
+        }
+        self.ready_sync_in_flight = false;
+        self.poisoned = true;
+        synced?;
+        self.publish_distinct(transitions);
+        Ok(())
+    }
+
+    fn append_distinct(&mut self, transitions: &[((u64, u64), OwnerState)]) -> io::Result<bool> {
+        self.healthy()?;
+        if self.ready_sync_in_flight {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "ready ownership is syncing"));
+        }
+        if transitions.is_empty() {
+            return Ok(false);
         }
         for (index, (key, owner)) in transitions.iter().enumerate() {
             if transitions[..index].iter().any(|(previous, _)| previous == key) {
@@ -400,47 +491,29 @@ impl NativeStorageAuthority {
         if let [(key, owner)] = transitions {
             let mut record = [0; MAX_RECORD_FRAME];
             let len = self.encode_transition(*key, *owner, &mut record)?;
-            self.registry.write_all(&record[..len])?;
+            (&self.files.registry).write_all(&record[..len])?;
         } else {
             let mut buffer = [0; REGISTRY_WRITE_BUFFER];
             let mut used = 0;
             for &(key, owner) in transitions {
                 if buffer.len() - used < MAX_RECORD_FRAME {
-                    self.registry.write_all(&buffer[..used])?;
+                    (&self.files.registry).write_all(&buffer[..used])?;
                     used = 0;
                 }
                 used += self.encode_transition(key, owner, &mut buffer[used..])?;
             }
-            self.registry.write_all(&buffer[..used])?;
+            (&self.files.registry).write_all(&buffer[..used])?;
         }
-        #[cfg(test)]
-        let registry_started = {
-            static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            TRACE.get_or_init(|| {
-                std::env::var_os("MATRIXOBJECT_TEST_TRACE_OWNERSHIP_PERSISTENCE").is_some()
-            }).then(std::time::Instant::now)
-        };
-        self.registry.sync_all()?;
-        #[cfg(test)]
-        let anchor_started = registry_started.map(|_| std::time::Instant::now());
-        Self::persist_anchor(&self.paths, &self.anchor)?;
-        #[cfg(test)]
-        if let Some((registry, anchor)) = registry_started.zip(anchor_started) {
-            let anchor_ns = anchor.elapsed().as_nanos();
-            let registry_ns = anchor.duration_since(registry).as_nanos();
-            let ((volume, chunk), owner) = transitions[0];
-            eprintln!(
-                "NATIVE_OWNERSHIP_PERSISTENCE volume={volume} chunk={chunk} state={} transitions={} registry_sync_ns={registry_ns} anchor_ns={anchor_ns}",
-                owner.state, transitions.len(),
-            );
-        }
+        Ok(true)
+    }
+
+    fn publish_distinct(&mut self, transitions: &[((u64, u64), OwnerState)]) {
         #[cfg(test)]
         {
             self.anchor_commits += 1;
         }
         self.owners.extend(transitions.iter().copied());
         self.poisoned = false;
-        Ok(())
     }
 
     fn encode_transition(

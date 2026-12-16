@@ -8,7 +8,7 @@
 use super::log_op::{
     LogOpReply, LogOpRequest, FLAG_SEAL_SHA256, OP_APPEND, OP_IDENTITY, OP_READ, OP_SEAL, OP_TAIL, OP_TRUNCATE, OP_INITIALIZE, OP_FENCE, OP_STORAGE,
 };
-use super::native_storage_authority::OwnerState;
+use super::native_storage_authority::{OwnerState, PendingReadySync};
 use crate::log_chunk::{LogChunk, LogChunkOpenMode, LogError, RecordCache};
 use crate::ObjectError;
 use std::collections::{BTreeMap, BTreeSet};
@@ -341,7 +341,13 @@ impl LogChunkStore {
         let exists = path.try_exists().map_err(io_error)?;
         self.native_authority()?
             .retire(incarnation, owner, exists)
-            .map_err(io_error)?;
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::WouldBlock {
+                    ObjectError::PreconditionFailed(error.to_string())
+                } else {
+                    io_error(error)
+                }
+            })?;
 
         let key = (owner.volume, owner.chunk);
         self.chunks.remove(&key);
@@ -736,14 +742,38 @@ impl LogChunkStore {
         Ok(Some(PendingFreshBatch { needs_directory_sync: !prepared.is_empty() }))
     }
 
+    pub(super) fn prepare_fresh_batch_ready_sync(&mut self) -> Result<PendingReadySync, ObjectError> {
+        let prepared = std::mem::take(&mut self.completing_native_batch);
+        let result = self.native_authority().and_then(|authority| {
+            authority.prepare_ready_sync(&prepared)
+                .map_err(|error| ObjectError::Corruption(error.to_string()))
+        });
+        self.completing_native_batch = prepared;
+        result
+    }
+
+    #[cfg(test)]
     pub(super) fn finish_fresh_sealed_batch(
         &mut self,
+        batch: PendingFreshBatch,
+    ) -> Result<std::vec::Drain<'_, Result<LogOpReply, ObjectError>>, ObjectError> {
+        let synced = batch.needs_directory_sync().then(|| {
+            self.prepare_fresh_batch_ready_sync().map(PendingReadySync::sync)
+        }).transpose()?;
+        self.finish_fresh_batch_ready_sync(batch, synced)
+    }
+
+    pub(super) fn finish_fresh_batch_ready_sync(
+        &mut self,
         _batch: PendingFreshBatch,
+        synced: Option<std::io::Result<()>>,
     ) -> Result<std::vec::Drain<'_, Result<LogOpReply, ObjectError>>, ObjectError> {
         let mut prepared = std::mem::take(&mut self.completing_native_batch);
         let result = self.native_authority().and_then(|authority| {
-            authority.commit_distinct(&prepared)
-                .map_err(|error| ObjectError::Corruption(error.to_string()))
+            match synced {
+                Some(synced) => authority.finish_ready_sync(&prepared, synced),
+                None => authority.commit_distinct(&prepared),
+            }.map_err(|error| ObjectError::Corruption(error.to_string()))
         });
         #[cfg(test)]
         if result.is_ok() && std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_BATCHES").is_some() {
