@@ -115,7 +115,10 @@ fn native_batch_sync_allows_committed_probes_and_fences_pending_creates() {
     use crate::cluster::log_chunk_store::LogChunkStore;
     use crate::cluster::log_op::{LogOpRequest, FLAG_CREATE_SEALED};
 
-    for (sync_fails, ready_fails) in [(false, false), (true, false), (false, true)] {
+    for (count, sync_fails, ready_fails) in [
+        (1, false, false), (1, true, false), (1, false, true),
+        (2, false, false), (2, true, false), (2, false, true),
+    ] {
         let fixture = Fixture::new();
         let mut guard = fixture.node.lock().unwrap();
         let mut store = LogChunkStore::open(fixture.path.parent().unwrap()).unwrap();
@@ -134,7 +137,8 @@ fn native_batch_sync_allows_committed_probes_and_fences_pending_creates() {
         guard.log_chunks = Some(store);
         let health = Arc::clone(&guard.health);
         let mut jobs = [12, 13].map(|chunk| job(ReplicaRequest::LogOp(create(chunk)), 256).0);
-        let result = apply_jobs(&fixture.node, guard, &mut jobs, MAX_PAYLOAD_BYTES, &health, |path| {
+        let jobs = &mut jobs[..count];
+        let result = apply_jobs(&fixture.node, guard, jobs, MAX_PAYLOAD_BYTES, &health, |path| {
             let mut guard = fixture.node.try_lock().expect("directory sync holds the replica lock");
             let store = guard.log_chunks.as_mut().unwrap();
             assert!(store.apply(&probe(11)).unwrap().sealed);
