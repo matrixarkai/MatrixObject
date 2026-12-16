@@ -616,12 +616,20 @@ impl Cluster {
 
         assert_eq!(self.data.len(), offsets.len());
         let mut phases = std::collections::BTreeMap::<String, Vec<(u64, u64)>>::new();
+        let mut dispatch = std::collections::BTreeMap::<String, Vec<(u64, u64)>>::new();
         for (node, &offset) in self.data.iter().zip(offsets) {
             let mut log = std::fs::File::open(node.root.join("process.stderr")).unwrap();
             assert!(log.metadata().unwrap().len() >= offset, "replica log was truncated");
             log.seek(SeekFrom::Start(offset)).unwrap();
             for line in BufReader::new(log).lines() {
                 let line = line.unwrap();
+                if let Some(fields) = line.strip_prefix("NATIVE_REPLICA_PROBE_DISPATCH phase=") {
+                    let (phase, fields) = fields.split_once(" queue_ns=").unwrap();
+                    let (queue, service) = fields.split_once(" service_ns=").unwrap();
+                    dispatch.entry(phase.into()).or_default()
+                        .push((queue.parse().unwrap(), service.parse().unwrap()));
+                    continue;
+                }
                 let Some(fields) = line.strip_prefix("NATIVE_REPLICA_PROBE_LOCK phase=") else {
                     continue;
                 };
@@ -637,6 +645,14 @@ impl Cluster {
             eprintln!(
                 "NATIVE_CONCURRENT_REPLICA_PROBE clients={width} phase={phase} samples={} p99_total_ns={} lock_ns={lock} apply_ns={apply}",
                 samples.len(), lock + apply,
+            );
+        }
+        for (phase, samples) in &mut dispatch {
+            samples.sort_unstable_by_key(|&(queue, service)| queue + service);
+            let (queue, service) = samples[(samples.len() * 99).div_ceil(100) - 1];
+            eprintln!(
+                "NATIVE_CONCURRENT_PROBE_DISPATCH clients={width} phase={phase} samples={} p99_total_ns={} queue_ns={queue} service_ns={service}",
+                samples.len(), queue + service,
             );
         }
     }
