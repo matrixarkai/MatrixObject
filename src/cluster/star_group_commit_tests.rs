@@ -59,15 +59,19 @@ fn base(fixture: &Fixture) {
 }
 
 #[test]
-fn idle_fresh_create_syncs_on_the_request_executor() {
+fn idle_fresh_create_releases_state_but_keeps_the_mutation_turn() {
     use crate::cluster::log_chunk_store::LogChunkStore;
     use crate::cluster::log_op::{LogOpRequest, FLAG_CREATE_SEALED};
-    use std::sync::atomic::AtomicBool;
-
     static EXECUTOR: std::sync::OnceLock<std::thread::ThreadId> = std::sync::OnceLock::new();
-    static COMMITTER: std::sync::OnceLock<std::sync::Weak<Committer>> = std::sync::OnceLock::new();
-    static SYNCED: AtomicBool = AtomicBool::new(false);
+    static PAUSE: std::sync::OnceLock<(SyncSender<()>, Mutex<Receiver<()>>)> =
+        std::sync::OnceLock::new();
+
+    let timeout = Duration::from_secs(5);
+    let (entered, wait_for_sync) = mpsc::sync_channel(1);
+    let (resume, wait_to_resume) = mpsc::sync_channel(1);
+    assert!(PAUSE.set((entered, Mutex::new(wait_to_resume))).is_ok());
     let fixture = Fixture::new();
+    base(&fixture);
     let root = {
         let mut guard = fixture.node.lock().unwrap();
         let mut store = LogChunkStore::open(fixture.path.parent().unwrap()).unwrap();
@@ -75,12 +79,10 @@ fn idle_fresh_create_syncs_on_the_request_executor() {
         let root = store.apply(&LogOpRequest::storage_probe()).unwrap().storage_incarnation().unwrap();
         store.set_syncer(|file| {
             assert_eq!(EXECUTOR.get(), Some(&std::thread::current().id()));
-            let committer = COMMITTER.get().unwrap().upgrade().unwrap();
-            assert!(matches!(committer.writer.try_lock(), Err(TryLockError::WouldBlock)));
-            assert!(committer.replica.try_lock().is_ok());
-            file.sync_data()?;
-            SYNCED.store(true, Ordering::Release);
-            Ok(())
+            let (entered, wait_to_resume) = PAUSE.get().unwrap();
+            entered.send(()).unwrap();
+            wait_to_resume.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+            file.sync_data()
         });
         guard.log_chunks = Some(store);
         root
@@ -89,12 +91,34 @@ fn idle_fresh_create_syncs_on_the_request_executor() {
         3, 11, 1, 9, 0, b"data".to_vec(), [3; 16], 4, [7; 16],
     ).for_storage(root, [7; 16]);
     request.flags = FLAG_CREATE_SEALED;
-    EXECUTOR.set(std::thread::current().id()).unwrap();
     let committer = Committer::start(Arc::clone(&fixture.node), MAX_PAYLOAD_BYTES).unwrap();
-    assert!(COMMITTER.set(Arc::downgrade(&committer)).is_ok());
-    assert!(matches!(committer.request(ReplicaRequest::LogOp(request), 256).unwrap(),
-        ReplicaReply::LogOp(reply) if reply.sealed && reply.durable_length == 4));
-    assert!(SYNCED.load(Ordering::Acquire));
+    std::thread::scope(|scope| {
+        let direct = scope.spawn(|| {
+            EXECUTOR.set(std::thread::current().id()).unwrap();
+            committer.request(ReplicaRequest::LogOp(request), 256)
+        });
+        wait_for_sync.recv_timeout(timeout).unwrap();
+        assert!(matches!(committer.writer.try_lock(), Err(TryLockError::WouldBlock)));
+        {
+            let mut guard = fixture.node.try_lock().expect("file sync holds the replica state lock");
+            let store = guard.log_chunks.as_mut().unwrap();
+            assert_eq!(
+                store.apply(&LogOpRequest::storage_probe()).unwrap().storage_incarnation(),
+                Some(root),
+            );
+            let pending = LogOpRequest::publication_probe(3, 11, 1).for_storage(root, [7; 16]);
+            assert!(store.apply(&pending).is_err());
+        }
+        let (reply, queued) = mpsc::sync_channel(1);
+        committer.submit(write(0, 4, b"next", 1), 256, move |result| {
+            reply.send(result).unwrap();
+        });
+        assert!(matches!(queued.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        resume.send(()).unwrap();
+        assert!(matches!(direct.join().unwrap().unwrap(),
+            ReplicaReply::LogOp(reply) if reply.sealed && reply.durable_length == 4));
+        assert!(matches!(queued.recv_timeout(timeout).unwrap(), Ok(ReplicaReply::Applied)));
+    });
 }
 
 #[test]
