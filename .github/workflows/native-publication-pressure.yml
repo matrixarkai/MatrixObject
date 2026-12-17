@@ -22,7 +22,7 @@ on:
         description: Maximum coalescing wait after a queued fresh create
         default: '0'
         type: choice
-        options: ['0', '75', '500']
+        options: ['0', '25', '75', '500']
       drain_restore:
         description: Flush restored snapshot before replica startup and compare against undrained restore
         default: true
