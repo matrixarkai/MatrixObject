@@ -141,7 +141,7 @@ leg() {
     kill -0 "$pressure_pid"
     grep -q 'NATIVE_CONCURRENT_PUBLICATION_START ' "$logs/$label.log"
     grep -q 'NATIVE_CONCURRENT_PUBLICATION_END ' "$logs/$label.log"
-    test "$(grep -c 'NATIVE_REPLICA_PHASE .*samples=512 ' "$logs/$label.log")" -eq 18
+    test "$(grep -c 'NATIVE_REPLICA_PHASE .*samples=512 ' "$logs/$label.log")" -eq 24
     printf '%s ' "$label" | tee -a "$logs/summary.log"
     grep -E "NATIVE_CONCURRENT baseline=false clients=8 objects=512 .*starting_objects=$objects$" \
         "$logs/$label.log" | tee -a "$logs/summary.log"

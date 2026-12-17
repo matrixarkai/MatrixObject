@@ -563,13 +563,23 @@ fn apply_jobs<'a>(
                             .map_err(|error| ObjectError::Corruption(error.to_string())));
                         #[cfg(test)]
                         let directory_time = directory_start.map(|start| start.elapsed());
+                        #[cfg(test)]
+                        let registry_wait_start = reservation_time
+                            .filter(|_| registry_worker.is_some())
+                            .map(|_| std::time::Instant::now());
                         let registry_synced = registry_worker.map_or(Ok(()), |worker| {
                             early_ready.as_mut().unwrap().finish_registry_sync(worker)
                                 .map_err(|error| ObjectError::Corruption(error.to_string()))
                         });
+                        #[cfg(test)]
+                        let registry_wait = registry_wait_start.map_or(0, |start| start.elapsed().as_nanos());
+                        #[cfg(test)]
+                        let ready_lock_start = reservation_time.map(|_| std::time::Instant::now());
                         guard = replica.lock().map_err(|_| {
                             ObjectError::Corruption("replica state lock is poisoned".into())
                         }).map_err(fail)?;
+                        #[cfg(test)]
+                        let ready_lock = ready_lock_start.map_or(0, |start| start.elapsed().as_nanos());
                         let failure = synced.and(registry_synced).err()
                             .or_else(|| check_replica_health(&mut guard).err());
                         if let Some(error) = failure {
@@ -595,7 +605,7 @@ fn apply_jobs<'a>(
                             for request in requests {
                                 let (volume, chunk) = (request.volume, request.chunk);
                                 eprintln!(
-                                    "NATIVE_FRESH_SYNC volume={volume} chunk={chunk} jobs={count} reservation_ns={reservation} files_ns={files} directory_ns={directory} ready_ns={ready}",
+                                    "NATIVE_FRESH_SYNC volume={volume} chunk={chunk} jobs={count} reservation_ns={reservation} files_ns={files} directory_ns={directory} registry_wait_ns={registry_wait} ready_lock_ns={ready_lock} ready_ns={ready}",
                                 );
                             }
                         }
