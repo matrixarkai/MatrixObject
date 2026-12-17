@@ -389,6 +389,57 @@ impl Extent {
     }
 }
 
+// Keep a single extent in the chunk handle without a separate allocation.
+#[derive(Default)]
+enum ExtentIndex {
+    #[default]
+    Empty,
+    Single(Extent),
+    Multiple(Vec<Extent>),
+}
+
+impl ExtentIndex {
+    fn push(&mut self, extent: Extent) {
+        match self {
+            Self::Empty => *self = Self::Single(extent),
+            Self::Single(first) => {
+                let mut extents = Vec::with_capacity(4);
+                extents.extend([*first, extent]);
+                *self = Self::Multiple(extents);
+            }
+            Self::Multiple(extents) => extents.push(extent),
+        }
+    }
+
+    fn truncate(&mut self, retained: usize) {
+        match self {
+            Self::Single(_) if retained == 0 => *self = Self::Empty,
+            Self::Multiple(extents) => extents.truncate(retained),
+            _ => {}
+        }
+    }
+
+    fn last_mut(&mut self) -> Option<&mut Extent> {
+        match self {
+            Self::Empty => None,
+            Self::Single(extent) => Some(extent),
+            Self::Multiple(extents) => extents.last_mut(),
+        }
+    }
+}
+
+impl std::ops::Deref for ExtentIndex {
+    type Target = [Extent];
+
+    fn deref(&self) -> &[Extent] {
+        match self {
+            Self::Empty => &[],
+            Self::Single(extent) => std::slice::from_ref(extent),
+            Self::Multiple(extents) => extents,
+        }
+    }
+}
+
 type RecordKey = (Arc<Path>, u64);
 
 struct CachedRecord {
@@ -554,7 +605,7 @@ pub struct LogChunk {
     /// chunk holds none and is read from its file.
     data: ResidentData,
     /// Every byte `[0, length)` is described by the extents, in order, with nothing missing between them.
-    extents: Vec<Extent>,
+    extents: ExtentIndex,
     length: u64,
     published_length: u64,
     /// Sticky across truncation: old append APIs cannot downgrade a publication-aware file.
@@ -632,7 +683,7 @@ impl LogChunk {
             generation,
             max_length,
             data: ResidentData::default(),
-            extents: Vec::new(),
+            extents: ExtentIndex::default(),
             length: 0,
             published_length: 0,
             publication_mode: false,
@@ -1815,10 +1866,6 @@ impl LogChunk {
         let end = offset + data.len() as u64;
         let footer = (seal != SealAppend::None).then(|| self.seal_header(epoch, end, total_crc, false));
         self.write_record_with_boundaries(header, data, prefix, footer)?;
-        if footer.is_some() && self.extents.is_empty() {
-            // A chunk sealed by its first extent cannot grow this index.
-            self.extents.reserve_exact(1);
-        }
         self.extents.push(Extent::new(&header, data_pos, self.crc));
         if seal == SealAppend::None {
             self.data.extend_from_slice(data);
