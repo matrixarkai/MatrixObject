@@ -93,6 +93,35 @@ struct Entry {
     #[prost(bytes = "vec", tag = "4")]
     chunk_outcome: Vec<u8>,
 }
+
+// Committed entries contain a version and at most one outcome field. Check
+// the canonical envelope in place so replay can borrow the outcome payload.
+fn committed_entry(frame: &[u8]) -> Option<(u8, &[u8])> {
+    let [0x08, version, rest @ ..] = frame else {
+        return None;
+    };
+    let tag = match version {
+        1 if rest.is_empty() => return Some((1, rest)),
+        1 => 0x12,
+        2 => 0x1a,
+        3 => 0x22,
+        _ => return None,
+    };
+    let (&actual, length_and_body) = rest.split_first()?;
+    if tag != actual {
+        return None;
+    }
+    let mut body = length_and_body;
+    let length = prost::encoding::decode_varint(&mut body).ok()?;
+    let length_prefix = length_and_body.len() - body.len();
+    if length == 0 || length != body.len() as u64
+        || length_prefix != prost::encoding::encoded_len_varint(length)
+    {
+        return None;
+    }
+    Some((*version, body))
+}
+
 struct Request {
     request: MetaRequest,
     reply: RequestReply,
@@ -941,36 +970,24 @@ fn apply_committed(
     limit: usize,
     pending: &mut VecDeque<Pending>,
     id: LogId,
-    bytes: &[u8],
+    frame: &[u8],
 ) -> Result<(), RaftError> {
-    if !bytes.is_empty() {
-        let entry = Entry::decode(bytes).map_err(|e| RaftError::Storage(e.to_string()))?;
-        let valid_kind = match entry.version {
-            1 => entry.catalog_outcome.is_empty() && entry.chunk_outcome.is_empty(),
-            2 => entry.outcome.is_empty() && !entry.catalog_outcome.is_empty() && entry.chunk_outcome.is_empty(),
-            3 => entry.outcome.is_empty() && entry.catalog_outcome.is_empty() && !entry.chunk_outcome.is_empty(),
-            _ => false,
-        };
-        if !valid_kind || entry.encode_to_vec() != bytes {
-            return Err(RaftError::Storage(
-                "invalid metadata consensus entry".into(),
-            ));
-        }
-        if !entry.catalog_outcome.is_empty() {
-            super::chunk_catalog_outcome::ChunkCatalogOutcome::from_payload(&entry.catalog_outcome)
+    if !frame.is_empty() {
+        let (version, body) = committed_entry(frame)
+            .ok_or_else(|| RaftError::Storage("invalid metadata consensus entry".into()))?;
+        match version {
+            1 if body.is_empty() => {}
+            1 => PlacementOutcome::from_payload(body)
+                .and_then(|outcome| outcome.apply(service))
+                .map_err(storage)?,
+            2 => super::chunk_catalog_outcome::ChunkCatalogOutcome::from_payload(body)
                 .and_then(|outcome| outcome.apply(service, groups))
-                .map_err(storage)?;
-        }
-        if !entry.chunk_outcome.is_empty() {
+                .map_err(storage)?,
             // The leader proved this applies when it prepared it, so a failure here is a defect.
-            crate::chunk_catalog::ChunkOutcome::from_bytes(&entry.chunk_outcome)
+            3 => crate::chunk_catalog::ChunkOutcome::from_bytes(body)
                 .and_then(|outcome| super::chunk_manifest_command::apply_owned(service, outcome))
-                .map_err(storage)?;
-        }
-        if !entry.outcome.is_empty() {
-            PlacementOutcome::from_payload(&entry.outcome)
-                .and_then(|o| o.apply(service))
-                .map_err(|e| RaftError::Storage(e.to_string()))?;
+                .map_err(storage)?,
+            _ => unreachable!("entry envelope accepted an unknown version"),
         }
     }
     if pending.front().is_some_and(|p| p.id == id) {
@@ -2143,6 +2160,42 @@ mod tests {
     use crate::cluster::{ChunkGroupCatalog, ChunkGroupConfig, ChunkGroupIdentity};
     use crate::{ObjectId, ObjectPlacement, PlacementNode};
     use std::sync::mpsc::Receiver;
+
+    #[test]
+    fn committed_metadata_entry_borrows_only_canonical_outcomes() {
+        for length in [1, 127, 128, 16_384] {
+            let body = vec![0x55; length];
+            for version in 1..=3 {
+                let mut entry = Entry { version, ..Default::default() };
+                match version {
+                    1 => entry.outcome = body.clone(),
+                    2 => entry.catalog_outcome = body.clone(),
+                    3 => entry.chunk_outcome = body.clone(),
+                    _ => unreachable!(),
+                }
+                let frame = entry.encode_to_vec();
+                let (actual_version, payload) = committed_entry(&frame).unwrap();
+                assert_eq!(actual_version as u32, version);
+                assert_eq!(payload, body.as_slice());
+                assert_eq!(payload.as_ptr(), frame[frame.len() - length..].as_ptr());
+            }
+        }
+        assert_eq!(committed_entry(&[0x08, 1]), Some((1, &[][..])));
+        for malformed in [
+            &[0x08, 0x81, 0][..],
+            &[0x08, 4],
+            &[0x08, 2],
+            &[0x08, 1, 0x12, 0],
+            &[0x08, 2, 0x12, 1, 7],
+            &[0x08, 1, 0x12, 0x81, 0, 7],
+            &[0x08, 1, 0x12, 2, 7],
+            &[0x08, 1, 0x12, 1, 7, 0x1a, 1, 7],
+            &[0x12, 1, 7, 0x08, 1],
+        ] {
+            assert!(committed_entry(malformed).is_none(), "{malformed:?}");
+        }
+    }
+
     fn fixture(count: usize, objects: usize) -> (MatrixMetaService, ChunkGroupCatalog) {
         let groups = ChunkGroupCatalog::new(
             (0..count)
