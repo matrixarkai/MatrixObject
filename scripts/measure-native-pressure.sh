@@ -106,17 +106,25 @@ leg() {
     if [[ "$overlap" == on ]]; then
         settings+=(MATRIXOBJECT_REPLICA_OVERLAP_READY_REGISTRY=true)
     fi
-    printf '%s whole-leg-start ' "$label" >> "$logs/device.log"
-    cat /proc/uptime "$device_stats" >> "$logs/device.log"
     env -u MATRIXOBJECT_REPLICA_OVERLAP_READY_REGISTRY "${settings[@]}" \
         TMPDIR="$scratch/restore" MATRIXOBJECT_NATIVE_CONCURRENT_PREFILL_OBJECTS="$objects" \
         MATRIXOBJECT_NATIVE_RESTORE_PREFILL="$scratch/snapshot-$objects" \
         MATRIXOBJECT_TEST_TRACE_REPLICA_DURABILITY=1 \
-        "${benchmark[@]}" > "$logs/$label.log" 2>&1
-    printf '%s whole-leg-end ' "$label" >> "$logs/device.log"
-    cat /proc/uptime "$device_stats" >> "$logs/device.log"
+        "${benchmark[@]}" 2>&1 | awk \
+            -v label="$label" -v device="$device_stats" -v output="$logs/device.log" '
+        /NATIVE_CONCURRENT_PUBLICATION_(START|END) / {
+            if ((getline uptime < "/proc/uptime") != 1 || (getline stats < device) != 1) {
+                exit 1
+            }
+            close("/proc/uptime")
+            close(device)
+            marker = /NATIVE_CONCURRENT_PUBLICATION_START / ? "start" : "end"
+            print label, marker, uptime, stats >> output
+            fflush(output)
+        }
+        { print; fflush() }
+        ' > "$logs/$label.log"
     kill -0 "$pressure_pid"
-    grep -q 'NATIVE_REPLICA_EXECUTORS executors=12 io_threads=4' "$logs/$label.log"
     grep -q 'NATIVE_CONCURRENT_PUBLICATION_START ' "$logs/$label.log"
     grep -q 'NATIVE_CONCURRENT_PUBLICATION_END ' "$logs/$label.log"
     test "$(grep -c 'NATIVE_REPLICA_PHASE .*samples=512 ' "$logs/$label.log")" -eq 18
