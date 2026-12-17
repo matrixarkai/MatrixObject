@@ -146,6 +146,26 @@ impl ObjectPlane for ChunkPlane {
         self.client.verify_current_chunk_append_range(receipt, bucket, key, offset, length, &options)
     }
 
+    fn verify_append_observations(
+        &mut self,
+        bucket: &str,
+        key: &str,
+        ranges: &[matrixobject_client::AppendObservationRange<'_>],
+    ) -> Result<bool, ObjectError> {
+        if ranges.is_empty() || ranges.len() > crate::cluster::OriginalAppendRange::MAX_GROUP_SIZE {
+            return Err(ObjectError::InvalidArgument("invalid original append range count".into()));
+        }
+        let Some(typed) = ranges.iter().map(|range| {
+            range.observation.downcast_ref::<crate::cluster::OriginalAppendRange>()
+                .map(|original| (original, range.offset, range.length))
+        }).collect::<Option<Vec<_>>>() else {
+            // Older or opaque receipt types still use the existing caller fallback.
+            return Ok(false);
+        };
+        let options = self.write_options();
+        self.client.verify_original_append_ranges(bucket, key, &typed, &options)
+    }
+
     fn read_manifest(&mut self, bucket: &str, key: &str) -> Result<ObjectManifest, ObjectError> {
         self.client.read_chunk_manifest(bucket, key).map(|manifest| head(&manifest))
     }

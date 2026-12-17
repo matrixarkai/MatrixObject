@@ -16,7 +16,9 @@ pub mod wire;
 
 pub use client::{AppendReceipt, AppendResolutions, ClientError, S3Client, MAX_KEY_BYTES};
 pub use tcp::{TcpOptions, TcpTransport};
-pub use transport::{AppendObservation, Reply, Transport, TransportError, WireStats};
+pub use transport::{
+    AppendObservation, AppendObservationRange, Reply, Transport, TransportError, WireStats,
+};
 
 #[cfg(test)]
 mod client_tests;

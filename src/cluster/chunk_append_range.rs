@@ -35,6 +35,9 @@ pub struct OriginalAppendRange {
 }
 
 impl OriginalAppendRange {
+    /// Maximum number of original observations checked under one pair of manifest reads.
+    pub const MAX_GROUP_SIZE: usize = 16;
+
     pub fn start_offset(&self) -> u64 { self.wire.start }
     pub fn end_offset(&self) -> u64 { self.wire.end }
     pub fn bytes_written(&self) -> u64 { self.wire.end - self.wire.start }
@@ -126,25 +129,36 @@ impl OriginalAppendRange {
     }
 }
 
-impl RemoteMetaClient {
-    fn current_keeps_append_range(&mut self, original: &OriginalAppendRange) -> Result<bool, ObjectError> {
-        let wire = &original.wire;
-        let current = match self.read_chunk_manifest(&wire.bucket, &wire.key) {
-            Ok(current) => current,
-            Err(ObjectError::NotFound(_)) => return Ok(false),
-            Err(error) => return Err(error),
-        };
-        current.validate()?;
+impl OriginalAppendRange {
+    fn matches_manifest(&self, current: &crate::chunk_manifest::ChunkManifest) -> bool {
+        let wire = &self.wire;
         if current.deleted || current.format_version != wire.format_version
             || current.bucket != wire.bucket || current.key != wire.key
             || current.kind != wire.kind || current.page_bytes != wire.page_bytes
             || current.generation < wire.generation || current.length < wire.end
         {
-            return Ok(false);
+            return false;
         }
         let first = current.extents.partition_point(|extent| extent.object_offset < wire.start);
-        let Some(end) = first.checked_add(wire.extents.len()) else { return Ok(false); };
-        Ok(current.extents.get(first..end) == Some(wire.extents.as_slice()))
+        let Some(end) = first.checked_add(wire.extents.len()) else { return false; };
+        current.extents.get(first..end) == Some(wire.extents.as_slice())
+    }
+}
+
+impl RemoteMetaClient {
+    fn append_proof_manifest(&mut self, bucket: &str, key: &str) -> Result<Option<crate::chunk_manifest::ChunkManifest>, ObjectError> {
+        let current = match self.read_chunk_manifest(bucket, key) {
+            Ok(current) => current,
+            Err(ObjectError::NotFound(_)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        current.validate()?;
+        Ok(Some(current))
+    }
+
+    fn current_keeps_append_range(&mut self, original: &OriginalAppendRange) -> Result<bool, ObjectError> {
+        Ok(self.append_proof_manifest(&original.wire.bucket, &original.wire.key)?
+            .is_some_and(|current| original.matches_manifest(&current)))
     }
 
     pub fn verify_original_append_range(
@@ -157,5 +171,34 @@ impl RemoteMetaClient {
         if !self.current_keeps_append_range(original)? { return Ok(false); }
         self.verify_chunk_object_range(&window, offset - original.wire.start, length, options)?;
         self.current_keeps_append_range(original)
+    }
+
+    /// Verify a bounded set of observations of one object, joining their checks
+    /// between two observations of the current catalog. The caller still owns
+    /// source retention; a false result grants no partial proof.
+    pub fn verify_original_append_ranges(
+        &mut self, bucket: &str, key: &str,
+        ranges: &[(&OriginalAppendRange, u64, u64)], options: &ObjectWriteOptions,
+    ) -> Result<bool, ObjectError> {
+        self.check_operation_deadline()?;
+        if ranges.is_empty() || ranges.len() > OriginalAppendRange::MAX_GROUP_SIZE {
+            return Err(OriginalAppendRange::invalid("invalid original append range count"));
+        }
+        let windows = ranges.iter().map(|&(original, offset, length)| {
+            original.check_range(bucket, key, offset, length)?;
+            Ok((original.window()?, offset - original.wire.start, length))
+        }).collect::<Result<Vec<_>, ObjectError>>()?;
+        let Some(before) = self.append_proof_manifest(bucket, key)? else { return Ok(false); };
+        if !ranges.iter().all(|(original, _, _)| original.matches_manifest(&before)) {
+            return Ok(false);
+        }
+        drop(before);
+        for (window, offset, length) in windows {
+            self.check_operation_deadline()?;
+            self.verify_chunk_object_range(&window, offset, length, options)?;
+        }
+        self.check_operation_deadline()?;
+        let Some(after) = self.append_proof_manifest(bucket, key)? else { return Ok(false); };
+        Ok(ranges.iter().all(|(original, _, _)| original.matches_manifest(&after)))
     }
 }

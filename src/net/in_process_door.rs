@@ -67,6 +67,16 @@ impl Transport for InProcessDoor {
             .map_err(|error| TransportError(error.to_string()))
     }
 
+    fn verify_append_observations(
+        &self,
+        bucket: &str,
+        key: &str,
+        ranges: &[matrixobject_client::AppendObservationRange<'_>],
+    ) -> Result<bool, TransportError> {
+        self.handler.verify_append_observations(bucket, key, ranges)
+            .map_err(|error| TransportError(error.to_string()))
+    }
+
     fn send(
         &self,
         method: &str,

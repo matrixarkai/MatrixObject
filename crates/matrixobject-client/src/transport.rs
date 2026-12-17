@@ -24,6 +24,14 @@ pub struct Reply {
 /// integrity, retention, or disposal authority. It is never serialized on a wire.
 pub type AppendObservation = Box<dyn Any + Send + Sync>;
 
+/// A borrowed range of evidence from an accepted append.
+#[derive(Clone, Copy)]
+pub struct AppendObservationRange<'a> {
+    pub observation: &'a (dyn Any + Send + Sync),
+    pub offset: u64,
+    pub length: u64,
+}
+
 impl Reply {
     /// The first header named `name`, matched without regard to case.
     pub fn header(&self, name: &str) -> Option<&str> {
@@ -82,6 +90,17 @@ pub trait Transport: Send + Sync + fmt::Debug {
         Ok(false)
     }
 
+    /// Verify a group for one object. Unsupported transports return false;
+    /// no result may certify only a subset of the requested group.
+    fn verify_append_observations(
+        &self,
+        _bucket: &str,
+        _key: &str,
+        _ranges: &[AppendObservationRange<'_>],
+    ) -> Result<bool, TransportError> {
+        Ok(false)
+    }
+
     fn send(
         &self,
         method: &str,
@@ -117,6 +136,15 @@ impl<T: Transport + ?Sized> Transport for Arc<T> {
         length: u64,
     ) -> Result<bool, TransportError> {
         (**self).verify_append_observation(observation, bucket, key, offset, length)
+    }
+
+    fn verify_append_observations(
+        &self,
+        bucket: &str,
+        key: &str,
+        ranges: &[AppendObservationRange<'_>],
+    ) -> Result<bool, TransportError> {
+        (**self).verify_append_observations(bucket, key, ranges)
     }
 
     fn send(
