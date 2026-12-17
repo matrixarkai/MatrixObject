@@ -429,6 +429,12 @@ fn run(
             Some(job) => job,
             None => return,
         };
+        #[cfg(test)]
+        let queue_trace = first.offered_at.and_then(|offered| {
+            let op = first.request.as_ref().and_then(fresh_create)?;
+            let dequeued = std::time::Instant::now();
+            Some(((op.volume, op.chunk), dequeued.duration_since(offered), dequeued))
+        });
         // Time already spent in the queue counts toward the batching wait.
         let buffered = first.coalescing_deadline.and_then(|deadline| {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -438,13 +444,22 @@ fn run(
                 receiver.recv_timeout(remaining).ok()
             }
         });
+        #[cfg(test)]
+        let queue_trace = queue_trace.map(|(chunk, queued, dequeued)| {
+            let locking = std::time::Instant::now();
+            (chunk, queued, locking.duration_since(dequeued), locking)
+        });
         jobs.push(first);
-        let Ok(_writer) = writer.lock() else {
+        let Ok(writer_guard) = writer.lock() else {
             if let Ok(guard) = replica.lock() {
                 guard.health.fail();
             }
             return;
         };
+        #[cfg(test)]
+        let queue_trace = queue_trace.map(|(chunk, queued, dwell, locking)| {
+            (chunk, queued, dwell, locking.elapsed())
+        });
         commit_jobs_with_ready(
             &replica,
             &mut jobs,
@@ -457,6 +472,14 @@ fn run(
             },
             finish_deferred_journal,
         );
+        drop(writer_guard);
+        #[cfg(test)]
+        if let Some(((volume, chunk), queued, dwell, writer_wait)) = queue_trace {
+            eprintln!(
+                "NATIVE_REPLICA_QUEUE volume={volume} chunk={chunk} queued_ns={} batching_ns={} writer_wait_ns={}",
+                queued.as_nanos(), dwell.as_nanos(), writer_wait.as_nanos(),
+            );
+        }
     }
 }
 

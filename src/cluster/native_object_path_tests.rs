@@ -631,7 +631,7 @@ impl Cluster {
                 let Some((label, event)) = line.split_once(' ') else {
                     continue;
                 };
-                if !matches!(label, "NATIVE_REPLICA_DURABILITY" | "NATIVE_OWNERSHIP_PERSISTENCE" | "NATIVE_FRESH_SYNC") {
+                if !matches!(label, "NATIVE_REPLICA_DURABILITY" | "NATIVE_OWNERSHIP_PERSISTENCE" | "NATIVE_FRESH_SYNC" | "NATIVE_REPLICA_QUEUE") {
                     continue;
                 }
                 let mut fields = event.split_whitespace();
@@ -644,6 +644,7 @@ impl Cluster {
                     let names: &[&str] = match label {
                         "NATIVE_REPLICA_DURABILITY" if fields.clone().any(|field| field == "success=true") =>
                             &["pre_apply_ns", "deferred_sync_ns"],
+                        "NATIVE_REPLICA_QUEUE" => &["queued_ns", "batching_ns", "writer_wait_ns"],
                         "NATIVE_FRESH_SYNC" =>
                             &["reservation_ns", "files_ns", "directory_ns", "registry_wait_ns", "ready_lock_ns", "ready_ns"],
                         _ => &[],
@@ -658,8 +659,12 @@ impl Cluster {
             for (phase, mut samples) in phases {
                 samples.sort_unstable();
                 let percentile = |p: usize| samples[(samples.len() * p).div_ceil(100) - 1];
+                let label = match phase {
+                    "queued_ns" | "batching_ns" | "writer_wait_ns" => "NATIVE_REPLICA_QUEUE_PHASE",
+                    _ => "NATIVE_REPLICA_PHASE",
+                };
                 eprintln!(
-                    "NATIVE_REPLICA_PHASE corpus={corpus} node={} phase={phase} samples={} p50_ns={} p95_ns={}",
+                    "{label} corpus={corpus} node={} phase={phase} samples={} p50_ns={} p95_ns={}",
                     node.id, samples.len(), percentile(50), percentile(95),
                 );
             }
