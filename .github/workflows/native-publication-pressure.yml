@@ -1,0 +1,50 @@
+name: Native publication disk pressure
+on:
+  workflow_dispatch:
+    inputs:
+      syncs_per_second:
+        description: Target background sync operations per second
+        default: '150'
+        type: choice
+        options: ['150', '200']
+
+permissions:
+  contents: read
+
+jobs:
+  matched-pressure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    env:
+      PRESSURE_RATE: ${{ inputs.syncs_per_second }}
+      MATRIXOBJECT_NATIVE_REPLICA_EXECUTORS: '12'
+      MATRIXOBJECT_NATIVE_CONCURRENT_PUBLISHERS: '8'
+      MATRIXOBJECT_NATIVE_CONCURRENT_PREFILL_CLIENTS: '8'
+      MATRIXOBJECT_NATIVE_CONTROL_CLIENTS: '4'
+      MATRIXOBJECT_NATIVE_SEGMENTED_JOURNAL: '1'
+      MATRIXOBJECT_NATIVE_TRACE_CONCURRENT_PUBLICATION: '1'
+      MATRIXOBJECT_NATIVE_MEASURE_CONCURRENT_ALLOCATIONS: '1'
+      MATRIXOBJECT_NATIVE_TRACE_BATCHES: '1'
+      MATRIXOBJECT_NATIVE_PREFILL_REPLICA_TIMEOUT_MS: '5000'
+      MATRIXOBJECT_NATIVE_PUBLISHER_REPLICA_TIMEOUT_MS: '10000'
+      MATRIXOBJECT_REPLICA_RECYCLE_OWNERSHIP_ANCHOR: 'true'
+      MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US: '0'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler autoconf automake libtool
+      - name: Build benchmark executable
+        run: |
+          mkdir -p "$RUNNER_TEMP/native-pressure-logs"
+          cargo test --release --locked --all-features --lib --no-run --message-format=json \
+            > "$RUNNER_TEMP/native-pressure-logs/build.jsonl"
+      - name: Run matched comparisons
+        run: bash scripts/measure-native-pressure.sh
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: native-pressure-results
+          path: ${{ runner.temp }}/native-pressure-logs
