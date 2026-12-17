@@ -15,7 +15,8 @@ cleanup() {
 trap cleanup EXIT
 mkdir "$scratch/restore"
 
-binary=$(python3 - "$logs/build.jsonl" <<'PY'
+benchmark_binary() {
+    python3 - "$1" <<'PY'
 import json
 import sys
 
@@ -30,11 +31,20 @@ executables = [
 assert len(executables) == 1, executables
 print(executables[0])
 PY
-)
-benchmark=("$binary" measure_concurrent_native_publication --ignored --nocapture --test-threads=1)
+}
+binary=$(benchmark_binary "$logs/build.jsonl")
+baseline_binary=
+if [[ -f "$logs/baseline-build.jsonl" ]]; then
+    baseline_binary=$(benchmark_binary "$logs/baseline-build.jsonl")
+fi
+benchmark_args=(measure_concurrent_native_publication --ignored --nocapture --test-threads=1)
 {
     git rev-parse HEAD
     sha256sum "$binary"
+    if [[ -n "$baseline_binary" ]]; then
+        printf 'baseline_commit=%s\n' "$(cat "$logs/baseline-commit")"
+        sha256sum "$baseline_binary"
+    fi
     printf 'sync_target=%s ownership_dwell_us=%s drain_restore=%s\n' "$PRESSURE_RATE" \
         "${MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US:-0}" "${PRESSURE_DRAIN_RESTORE:-false}"
     findmnt -T "$scratch" -o SOURCE,FSTYPE,OPTIONS
@@ -45,7 +55,7 @@ benchmark=("$binary" measure_concurrent_native_publication --ignored --nocapture
 for objects in 128 16384; do
     TMPDIR="$seed" MATRIXOBJECT_NATIVE_CONCURRENT_PREFILL_OBJECTS="$objects" \
         MATRIXOBJECT_NATIVE_SAVE_PREFILL="$scratch/snapshot-$objects" \
-        "${benchmark[@]}" > "$logs/seed-$objects.log" 2>&1
+        "$binary" "${benchmark_args[@]}" > "$logs/seed-$objects.log" 2>&1
     grep -F "NATIVE_CONCURRENT_PREFILL_SAVED objects=$objects" "$logs/seed-$objects.log"
 done
 
@@ -117,6 +127,7 @@ leg() {
     local label=$1 objects=$2 overlap=$3
     local dwell=${4:-${MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US:-0}}
     local drain=${5:-${PRESSURE_DRAIN_RESTORE:-false}}
+    local executable=${6:-$binary}
     local -a settings=()
     if [[ "$overlap" == on ]]; then
         settings+=(MATRIXOBJECT_REPLICA_OVERLAP_READY_REGISTRY=true)
@@ -131,7 +142,7 @@ leg() {
         MATRIXOBJECT_NATIVE_RESTORE_PREFILL="$scratch/snapshot-$objects" \
         MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US="$dwell" \
         MATRIXOBJECT_TEST_TRACE_REPLICA_DURABILITY=1 \
-        "${benchmark[@]}" 2>&1 | awk \
+        "$executable" "${benchmark_args[@]}" 2>&1 | awk \
             -v label="$label" -v device="$device_stats" -v output="$logs/device.log" '
         /NATIVE_CONCURRENT_PUBLICATION_(START|END) / {
             if ((getline uptime < "/proc/uptime") != 1 || (getline stats < device) != 1) {
@@ -179,6 +190,15 @@ if [[ "${PRESSURE_DRAIN_RESTORE:-false}" == true ]]; then
     leg drain-on-1 16384 on "$dwell" true
     leg drain-on-2 16384 on "$dwell" true
     leg drain-off-2 16384 on "$dwell" false
+fi
+
+if [[ -n "$baseline_binary" ]]; then
+    for objects in 128 16384; do
+        leg "revision-$objects-baseline-1" "$objects" on "$dwell" true "$baseline_binary"
+        leg "revision-$objects-candidate-1" "$objects" on "$dwell" true
+        leg "revision-$objects-candidate-2" "$objects" on "$dwell" true
+        leg "revision-$objects-baseline-2" "$objects" on "$dwell" true "$baseline_binary"
+    done
 fi
 
 # Allow the pressure counters to produce samples after the final timing marker.
