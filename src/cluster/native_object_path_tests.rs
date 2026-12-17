@@ -629,7 +629,7 @@ impl Cluster {
                         "NATIVE_REPLICA_DURABILITY" if fields.clone().any(|field| field == "success=true") =>
                             &["pre_apply_ns", "deferred_sync_ns"],
                         "NATIVE_FRESH_SYNC" =>
-                            &["reservation_ns", "files_ns", "directory_ns", "ready_ns"],
+                            &["reservation_ns", "files_ns", "directory_ns", "registry_wait_ns", "ready_lock_ns", "ready_ns"],
                         _ => &[],
                     };
                     for (name, value) in fields.filter_map(|field| field.split_once('=')) {
