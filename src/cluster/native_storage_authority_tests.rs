@@ -59,6 +59,7 @@ fn recycled_anchor_preserves_the_committed_prefix_and_reuses_both_files() {
     let mut authority = NativeStorageAuthority::open(&directory.0).unwrap();
     let paths = &authority.files.paths;
     let original_inode = std::fs::metadata(&paths.published).unwrap().ino();
+    std::fs::write(&paths.pending, [0; MAX_ANCHOR]).unwrap();
     let pending = OwnerState::from_wire(&owner()).unwrap();
     let key = (3, 11);
     for transition in [pending, pending.ready()] {
@@ -75,6 +76,10 @@ fn recycled_anchor_preserves_the_committed_prefix_and_reuses_both_files() {
         let synced = NativeStorageAuthority::recycle_anchor_frame(
             &prepared.files.paths, &prepared.anchor[..prepared.anchor_len],
             || worker.finish().result,
+        );
+        assert_eq!(
+            std::fs::metadata(&prepared.files.paths.published).unwrap().len(),
+            prepared.anchor_len as u64,
         );
         authority.finish_ownership_sync(&changes, synced).unwrap();
     }
