@@ -117,6 +117,8 @@ struct AnchorPaths {
     directory: PathBuf,
     published: PathBuf,
     pending: PathBuf,
+    #[cfg(all(target_os = "linux", feature = "replica-server"))]
+    exchange_paths: OnceLock<Option<(std::ffi::CString, std::ffi::CString)>>,
 }
 
 impl AnchorPaths {
@@ -125,6 +127,8 @@ impl AnchorPaths {
             published: directory.join("anchor"),
             pending: directory.join("anchor.pending"),
             directory,
+            #[cfg(all(target_os = "linux", feature = "replica-server"))]
+            exchange_paths: OnceLock::new(),
         }
     }
 }
@@ -486,12 +490,13 @@ impl NativeStorageAuthority {
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
-        let to_path = |path: &Path| {
-            std::ffi::CString::new(path.as_os_str().as_bytes())
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid ownership anchor path"))
-        };
-        let pending = to_path(&paths.pending)?;
-        let published = to_path(&paths.published)?;
+        let (pending, published) = paths.exchange_paths.get_or_init(|| {
+            let pending = std::ffi::CString::new(paths.pending.as_os_str().as_bytes()).ok()?;
+            let published = std::ffi::CString::new(paths.published.as_os_str().as_bytes()).ok()?;
+            Some((pending, published))
+        }).as_ref().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "invalid ownership anchor path")
+        })?;
         let mut file = OpenOptions::new()
             .write(true)
             .create(true)
