@@ -137,9 +137,11 @@ leg() {
     if [[ "$drain" == true ]]; then
         settings+=(MATRIXOBJECT_NATIVE_DRAIN_PREFILL_RESTORE=1)
     fi
-    # Finish teardown from the previous leg before creating a fresh restore.
-    sync -f -- "$scratch"
-    env -u MATRIXOBJECT_REPLICA_OVERLAP_READY_REGISTRY -u MATRIXOBJECT_NATIVE_DRAIN_PREFILL_RESTORE "${settings[@]}" \
+    local attempt
+    for attempt in 1 2 3; do
+        # Finish teardown before creating a fresh restore from the same snapshot.
+        sync -f -- "$scratch"
+        if env -u MATRIXOBJECT_REPLICA_OVERLAP_READY_REGISTRY -u MATRIXOBJECT_NATIVE_DRAIN_PREFILL_RESTORE "${settings[@]}" \
         TMPDIR="$scratch/restore" MATRIXOBJECT_NATIVE_CONCURRENT_PREFILL_OBJECTS="$objects" \
         MATRIXOBJECT_NATIVE_RESTORE_PREFILL="$scratch/snapshot-$objects" \
         MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US="$dwell" \
@@ -157,7 +159,19 @@ leg() {
             fflush(output)
         }
         { print; fflush() }
-        ' > "$logs/$label.log"
+        ' > "$logs/$label.log"; then
+            break
+        fi
+        if [[ "$attempt" == 3 ]] ||
+            grep -q 'NATIVE_CONCURRENT_PUBLICATION_START ' "$logs/$label.log" ||
+            ! grep -Eq 'meta [0-9]+ did not start:' "$logs/$label.log" ||
+            ! grep -Fq 'kind: AddrInUse' "$logs/$label.log"; then
+            return 1
+        fi
+        kill -0 "$pressure_pid"
+        mv -- "$logs/$label.log" "$logs/$label.bind-retry-$attempt.log"
+        printf 'Retrying %s after a metadata fixture bind collision (attempt %s)\n' "$label" "$attempt" >&2
+    done
     kill -0 "$pressure_pid"
     grep -q 'NATIVE_CONCURRENT_PUBLICATION_START ' "$logs/$label.log"
     grep -q 'NATIVE_CONCURRENT_PUBLICATION_END ' "$logs/$label.log"
