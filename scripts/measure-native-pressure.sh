@@ -47,6 +47,7 @@ fi
     git rev-parse HEAD
     printf 'overlap_last_file=%s\n' "${MATRIXOBJECT_REPLICA_OVERLAP_LAST_FILE:-false}"
     printf 'overlap_ownership_sync=%s\n' "${MATRIXOBJECT_REPLICA_OVERLAP_OWNERSHIP_SYNC:-false}"
+    printf 'compare_ownership_sync=%s\n' "${PRESSURE_COMPARE_OWNERSHIP_SYNC:-false}"
     sha256sum "$binary"
     if [[ -n "$baseline_binary" ]]; then
         printf 'baseline_commit=%s\n' "$(cat "$logs/baseline-commit")"
@@ -142,6 +143,7 @@ leg() {
     local dwell=${4:-${MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US:-0}}
     local drain=${5:-${PRESSURE_DRAIN_RESTORE:-false}}
     local executable=${6:-$binary}
+    local ownership_overlap=${7:-${MATRIXOBJECT_REPLICA_OVERLAP_OWNERSHIP_SYNC:-false}}
     local -a settings=()
     if [[ "$overlap" == on ]]; then
         settings+=(MATRIXOBJECT_REPLICA_OVERLAP_READY_REGISTRY=true)
@@ -157,6 +159,7 @@ leg() {
         TMPDIR="$scratch/restore" MATRIXOBJECT_NATIVE_CONCURRENT_PREFILL_OBJECTS="$objects" \
         MATRIXOBJECT_NATIVE_RESTORE_PREFILL="$scratch/snapshot-$objects" \
         MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US="$dwell" \
+        MATRIXOBJECT_REPLICA_OVERLAP_OWNERSHIP_SYNC="$ownership_overlap" \
         MATRIXOBJECT_TEST_TRACE_REPLICA_DURABILITY=1 \
         "$executable" "${benchmark_args[@]}" 2>&1 | awk \
             -v label="$label" -v device="$device_stats" -v output="$logs/device.log" '
@@ -218,6 +221,15 @@ if [[ "${PRESSURE_DRAIN_RESTORE:-false}" == true ]]; then
     leg drain-on-1 16384 on "$dwell" true
     leg drain-on-2 16384 on "$dwell" true
     leg drain-off-2 16384 on "$dwell" false
+fi
+
+if [[ "${PRESSURE_COMPARE_OWNERSHIP_SYNC:-false}" == true ]]; then
+    for objects in 128 16384; do
+        leg "ownership-$objects-off-1" "$objects" on "$dwell" true "$binary" false
+        leg "ownership-$objects-on-1" "$objects" on "$dwell" true "$binary" true
+        leg "ownership-$objects-on-2" "$objects" on "$dwell" true "$binary" true
+        leg "ownership-$objects-off-2" "$objects" on "$dwell" true "$binary" false
+    done
 fi
 
 if [[ -n "$baseline_binary" ]]; then
