@@ -792,11 +792,18 @@ fn measure_concurrent_native_publication() {
         let percentile =
             |percent: usize| samples[(samples.len() * percent).div_ceil(100) - 1].0.as_nanos();
         if trace_publication {
-            let phase_names = ["begin", "allocate", "write", "publish"];
+            let phase_names = [
+                "begin", "allocate", "write", "publish",
+                "allocate_route", "allocate_connect", "allocate_probe", "allocate_extend",
+                "publish_route", "publish_verify", "publish_commit",
+            ];
             let mut phase_samples = Vec::with_capacity(samples.len());
             for (index, phase) in phase_names.into_iter().enumerate() {
                 phase_samples.clear();
-                phase_samples.extend(samples.iter().map(|(_, phases)| phases.as_ref().unwrap().0[index]));
+                phase_samples.extend(samples.iter().map(|(_, phases)| {
+                    let (publication, allocation, _, _, publishing, _) = phases.as_ref().unwrap();
+                    publication.iter().chain(allocation).chain(publishing).copied().nth(index).unwrap()
+                }));
                 phase_samples.sort_unstable();
                 let p50 = phase_samples[(phase_samples.len() * 50).div_ceil(100) - 1].as_nanos();
                 let p95 = phase_samples[(phase_samples.len() * 95).div_ceil(100) - 1].as_nanos();
