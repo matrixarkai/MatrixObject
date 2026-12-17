@@ -58,6 +58,11 @@ on:
         description: Put background writes on a separate ext4 loop device on the same backing filesystem
         default: false
         type: boolean
+      scale_pairs:
+        description: Number of alternating small and large corpus pairs on the same runner
+        default: '2'
+        type: choice
+        options: ['2', '6']
 
 permissions:
   contents: read
@@ -69,6 +74,7 @@ jobs:
     env:
       PRESSURE_RATE: ${{ inputs.syncs_per_second }}
       PRESSURE_WORKERS: ${{ inputs.pressure_workers }}
+      PRESSURE_SCALE_PAIRS: ${{ inputs.scale_pairs }}
       PRESSURE_DRAIN_RESTORE: ${{ inputs.drain_restore }}
       MATRIXOBJECT_NATIVE_REPLICA_EXECUTORS: '12'
       MATRIXOBJECT_NATIVE_CONCURRENT_PUBLISHERS: '8'
