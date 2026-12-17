@@ -104,9 +104,12 @@ if ! pressure_ready; then
     exit 1
 fi
 
-device=$(findmnt -T "$scratch" -no MAJ:MIN)
+device=$(findmnt --target "$scratch" --raw --noheadings --output MAJ:MIN)
 device_stats="/sys/dev/block/$device/stat"
-test -r "$device_stats"
+if [[ ! -r "$device_stats" ]]; then
+    printf 'Cannot read block counters for device %s at %s\n' "$device" "$scratch" >&2
+    exit 1
+fi
 
 leg() {
     local label=$1 objects=$2 overlap=$3
