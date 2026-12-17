@@ -38,6 +38,22 @@ fn job(request: ReplicaRequest, wire_bytes: usize) -> (Job, Receiver<ResultReply
     )
 }
 
+#[test]
+fn buffered_offer_keeps_its_place_when_it_cannot_join_the_batch() {
+    let (first, _) = job(write(1, 0, b"x", 0), 64);
+    let (buffered, _) = job(write(2, 0, b"x", 0), 96);
+    let (later, _) = job(write(3, 0, b"x", 0), 32);
+    let (sender, receiver) = mpsc::sync_channel(1);
+    assert!(sender.send(later).is_ok());
+    let mut jobs = vec![first];
+
+    let next = collect_ready(&receiver, Some(buffered), &mut jobs, 128).unwrap();
+
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(next.wire_bytes, 96);
+    assert_eq!(receiver.try_recv().unwrap().wire_bytes, 32);
+}
+
 fn write(index: u64, offset: u64, data: &[u8], expected_sequence: u64) -> ReplicaRequest {
     let mut page_id = page();
     page_id.page_index = index;
