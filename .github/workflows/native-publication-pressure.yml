@@ -1,5 +1,5 @@
 name: Native publication disk pressure
-run-name: Native pressure / ${{ inputs.filesystem }} / ${{ inputs.syncs_per_second }} syncs / ${{ inputs.ownership_dwell_us }} us dwell
+run-name: Native pressure / ${{ inputs.filesystem }} / ${{ inputs.syncs_per_second }} syncs / ${{ inputs.ownership_dwell_us }} us dwell / restore drain ${{ inputs.drain_restore }}
 on:
   workflow_dispatch:
     inputs:
@@ -18,6 +18,10 @@ on:
         default: '0'
         type: choice
         options: ['0', '500']
+      drain_restore:
+        description: Flush restored snapshot before replica startup and compare against undrained restore
+        default: true
+        type: boolean
 
 permissions:
   contents: read
@@ -28,6 +32,7 @@ jobs:
     timeout-minutes: 50
     env:
       PRESSURE_RATE: ${{ inputs.syncs_per_second }}
+      PRESSURE_DRAIN_RESTORE: ${{ inputs.drain_restore }}
       MATRIXOBJECT_NATIVE_REPLICA_EXECUTORS: '12'
       MATRIXOBJECT_NATIVE_CONCURRENT_PUBLISHERS: '8'
       MATRIXOBJECT_NATIVE_CONCURRENT_PREFILL_CLIENTS: '8'

@@ -352,6 +352,17 @@ impl Cluster {
             proxies: Vec::new(),
         };
         Self::copy_benchmark_prefill(&snapshot.join("cluster"), &cluster.root);
+        if std::env::var_os("MATRIXOBJECT_NATIVE_DRAIN_PREFILL_RESTORE").is_some() {
+            let start = std::time::Instant::now();
+            let drained = Command::new("sync")
+                .arg("-f")
+                .arg("--")
+                .arg(&cluster.root)
+                .status()
+                .expect("run filesystem sync for the restored prefill");
+            assert!(drained.success(), "flush restored prefill before starting replicas");
+            eprintln!("NATIVE_CONCURRENT_PREFILL_DRAIN objects={objects} elapsed_ms={}", start.elapsed().as_millis());
+        }
         for (index, address) in data.split(',').enumerate() {
             let id = index + 1;
             cluster.data.push(ServerProcess::start(
