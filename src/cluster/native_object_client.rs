@@ -1078,14 +1078,62 @@ impl NativeObjectClient {
         let binding = owned.initialization.as_ref().unwrap();
         #[cfg(test)]
         let routing = timings.as_ref().map(|_| Instant::now());
+        let identities: [([u8; 16], [u8; 16]); 3] = std::array::from_fn(|index| {
+            let member = &binding.replicas[index];
+            (
+                member.storage_incarnation.as_slice().try_into().unwrap(),
+                member.initialization.as_slice().try_into().unwrap(),
+            )
+        });
+        let (volume, chunk) = (extent.volume_id, extent.chunk_id);
+        let publication_probe = |root, init| {
+            LogOpRequest::publication_probe(volume, chunk, binding.chunk_generation)
+                .for_storage(root, init)
+        };
+        let mut previous = self.sealed_write_connections.take()
+            .filter(|connections| connections.allocation_id == owned.allocation_id)
+            .map_or_else(|| std::array::from_fn(|_| None), |connections| connections.clients);
+        let mut probes = std::array::from_fn(|_| None);
         // Fixed Star routes are immutable for this catalog. Reuse only the
         // last route within this publication, and still probe each member.
         if !last_route.as_ref().is_some_and(|group| group.placement_id == extent.group) {
             let group = if retain_route {
                 self.group(&extent.group)?
             } else {
-                let route = self.meta.read_chunk_route_owned(std::mem::take(&mut extent.group))?;
-                let mut group = Self::native_group(route)?;
+                let placement = std::mem::take(&mut extent.group);
+                let mut group = if !tail && previous.iter().all(|client| {
+                    client.as_ref().is_some_and(RemoteReplicaClient::reusable_standalone_socket)
+                }) {
+                    // Start read-only probes on the sockets from this allocation's sealed write.
+                    // Confirm the current route before using any reply.
+                    let endpoints = previous.each_ref().map(|client| {
+                        InlineRouteString::capture(client.as_ref().unwrap().endpoint())
+                    });
+                    let mut pending = std::array::from_fn(|_| None);
+                    for (index, (client, (root, init))) in
+                        previous.iter_mut().zip(identities).enumerate()
+                    {
+                        match client.as_mut().unwrap().begin_log_control(&publication_probe(root, init)) {
+                            Ok(mut reply) => match reply.poll() {
+                                Some(result) => probes[index] = Some(result),
+                                None => pending[index] = Some(reply),
+                            },
+                            Err(error) => probes[index] = Some(Err(error)),
+                        }
+                    }
+                    let group = Self::native_group(self.meta.read_chunk_route_owned(placement)?)?;
+                    // A reply from an old endpoint cannot verify the current route.
+                    for (index, endpoint) in group.api_endpoints.iter().enumerate() {
+                        if endpoints[index].as_ref() != endpoint.as_str() {
+                            pending[index] = None;
+                            probes[index] = None;
+                        }
+                    }
+                    collect_member_replies(&mut pending, &mut probes, #[cfg(test)] None);
+                    group
+                } else {
+                    Self::native_group(self.meta.read_chunk_route_owned(placement)?)?
+                };
                 // The route reply was checked against the request. Move its name into the
                 // completed extent while consuming the final endpoint strings below.
                 extent.group = std::mem::take(&mut group.placement_id);
@@ -1107,26 +1155,12 @@ impl NativeObjectClient {
         };
         #[cfg(test)]
         let verifying = routing.map(|_| Instant::now());
-        // Confirm the current route and each durable member even when using a
-        // socket left over from this allocation's sealed write.
-        let mut previous = self.sealed_write_connections.take()
-            .filter(|connections| connections.allocation_id == owned.allocation_id)
-            .map_or_else(|| std::array::from_fn(|_| None), |connections| connections.clients);
         let mut reused = [false; 3];
         let mut connect_member = |i: usize, endpoint: Cow<'_, str>| -> Result<_, NativeObjectError> {
-            let root = binding.replicas[i]
-                .storage_incarnation
-                .as_slice()
-                .try_into()
-                .unwrap();
-            let init = binding.replicas[i]
-                .initialization
-                .as_slice()
-                .try_into()
-                .unwrap();
+            let (root, init) = identities[i];
             let client = match previous[i].take() {
                 Some(client) if client.endpoint() == endpoint.as_ref()
-                    && client.reusable_standalone_socket() => {
+                    && (probes[i].is_some() || client.reusable_standalone_socket()) => {
                     reused[i] = true;
                     client
                 },
@@ -1140,18 +1174,12 @@ impl NativeObjectClient {
             connect_member(1, second)?,
             connect_member(2, third)?,
         ];
-        let publication_probe = |root, init| {
-            LogOpRequest::publication_probe(
-                extent.volume_id,
-                extent.chunk_id,
-                binding.chunk_generation,
-            )
-            .for_storage(root, init)
-        };
-        let mut probes = std::array::from_fn(|_| None);
         {
             let mut pending = std::array::from_fn(|_| None);
             for (index, (client, root, init, _)) in members.iter_mut().enumerate() {
+                if probes[index].is_some() {
+                    continue;
+                }
                 let request = publication_probe(*root, *init);
                 match client.begin_log_control(&request) {
                     Ok(reply) => pending[index] = Some(reply),
