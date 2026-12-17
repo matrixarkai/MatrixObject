@@ -567,8 +567,9 @@ fn apply_jobs<'a>(
                         let registry_wait_start = reservation_time
                             .filter(|_| registry_worker.is_some())
                             .map(|_| std::time::Instant::now());
-                        let registry_synced = registry_worker.map_or(Ok(()), |worker| {
-                            early_ready.as_mut().unwrap().finish_registry_sync(worker)
+                        let registry_result = registry_worker.map(|worker| worker.finish());
+                        let registry_synced = registry_result.map_or(Ok(()), |result| {
+                            early_ready.as_mut().unwrap().finish_registry_sync(result)
                                 .map_err(|error| ObjectError::Corruption(error.to_string()))
                         });
                         #[cfg(test)]

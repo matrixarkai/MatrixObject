@@ -159,8 +159,9 @@ fn a_synced_ready_registry_suffix_requires_anchor_publication() {
     authority.commit_distinct(&[(key, pending)]).unwrap();
     let reserved_length = authority.anchor.length;
     let mut ready = authority.prepare_ready_sync(&[(key, pending.ready())]).unwrap();
-    let worker = ready.start_registry_sync().unwrap();
-    ready.finish_registry_sync(worker).unwrap();
+    drop(ready.start_registry_sync().unwrap());
+    let synced = ready.start_registry_sync().unwrap().finish();
+    ready.finish_registry_sync(synced).unwrap();
     assert!(authority.files.registry.metadata().unwrap().len() > reserved_length);
     assert!(authority.authorize(3, 11, 1, [7; 16]).is_err());
     drop(ready);
