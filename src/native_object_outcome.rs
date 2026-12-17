@@ -296,8 +296,9 @@ impl NativeObjectChange {
         now_ms: u64,
         stage_quota: Option<NativeStageQuota>,
     ) -> Result<crate::placement_outcome::PlacementOutcome, ObjectError> {
-        Self::decide_with_draft(service, operation, now_ms, stage_quota)
-            .map(|(outcome, _)| outcome)
+        let (outcome, _) = Self::decide_with_draft(service, operation, now_ms, stage_quota)?;
+        outcome.to_payload()?;
+        Ok(outcome)
     }
 
     pub(crate) fn decide_with_draft(
@@ -329,7 +330,6 @@ impl NativeObjectChange {
             native: Some(change),
             ..Default::default()
         };
-        outcome.to_payload()?;
         Ok((outcome, draft))
     }
     pub fn validate(&self, before: u64, after: u64) -> Result<(), ObjectError> {

@@ -1813,7 +1813,7 @@ fn prepare_with(
     if let MetaRequest::NativeObject(command) = request {
         if !command.is_read() {
             groups.check_request(request)?;
-            let (outcome, reply, draft) = super::native_object_commands::prepare_with_draft(
+            let prepared = super::native_object_commands::prepare_with_draft(
                 service,
                 groups,
                 command,
@@ -1822,9 +1822,9 @@ fn prepare_with(
                 admission,
             )?;
             return Ok(PreparedOutcome {
-                payload: outcome.to_payload()?,
-                reply: Some(reply),
-                native: Some(draft),
+                payload: prepared.payload,
+                reply: Some(prepared.reply),
+                native: Some(prepared.draft),
             });
         }
     }
