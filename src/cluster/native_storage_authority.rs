@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock};
 const REGISTRY_MAGIC: &[u8] = b"MOSRSOWNER1";
 const ANCHOR_MAGIC: &[u8] = b"MOSRSANCHOR1";
 const MAX_RECORD: usize = 512;
@@ -132,6 +132,70 @@ impl AnchorPaths {
 struct OwnershipFiles {
     paths: AnchorPaths,
     registry: File,
+    registry_worker: OnceLock<Option<RegistrySyncWorker>>,
+}
+
+struct RegistrySyncWorker {
+    requests: Option<mpsc::SyncSender<()>>,
+    results: Mutex<mpsc::Receiver<io::Result<()>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl RegistrySyncWorker {
+    fn new(registry: &File) -> io::Result<Self> {
+        let registry = registry.try_clone()?;
+        let (requests, work) = mpsc::sync_channel(1);
+        let (reply, results) = mpsc::sync_channel(1);
+        let thread = std::thread::Builder::new()
+            .name("native-ready-registry".into())
+            .spawn(move || {
+                while work.recv().is_ok() {
+                    if reply.send(registry.sync_all()).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            requests: Some(requests),
+            results: Mutex::new(results),
+            thread: Some(thread),
+        })
+    }
+
+    fn start(&self) -> Option<RegistrySyncInFlight<'_>> {
+        let results = self.results.lock().ok()?;
+        self.requests.as_ref()?.send(()).ok()?;
+        Some(RegistrySyncInFlight { results: Some(results) })
+    }
+}
+
+impl Drop for RegistrySyncWorker {
+    fn drop(&mut self) {
+        drop(self.requests.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+pub(super) struct RegistrySyncInFlight<'a> {
+    results: Option<MutexGuard<'a, mpsc::Receiver<io::Result<()>>>>,
+}
+
+impl RegistrySyncInFlight<'_> {
+    pub(super) fn finish(mut self) -> io::Result<()> {
+        self.results.take().unwrap().recv()
+            .map_err(|_| io::Error::other("ownership registry sync worker stopped"))?
+    }
+}
+
+impl Drop for RegistrySyncInFlight<'_> {
+    fn drop(&mut self) {
+        // Consume abandoned results so the next batch cannot observe an earlier sync.
+        if let Some(results) = self.results.take() {
+            let _ = results.recv();
+        }
+    }
 }
 
 pub(super) struct NativeStorageAuthority {
@@ -171,19 +235,18 @@ impl PendingOwnershipSync {
         NativeStorageAuthority::persist_anchor_frame(&self.files.paths, &self.anchor[..self.anchor_len])
     }
 
-    pub(super) fn start_registry_sync(&self) -> Option<std::thread::JoinHandle<io::Result<()>>> {
-        let files = Arc::clone(&self.files);
-        std::thread::Builder::new()
-            .name("native-ready-registry".into())
-            .spawn(move || files.registry.sync_all())
-            .ok()
+    pub(super) fn start_registry_sync(&self) -> Option<RegistrySyncInFlight<'_>> {
+        self.files.registry_worker
+            .get_or_init(|| RegistrySyncWorker::new(&self.files.registry).ok())
+            .as_ref()?
+            .start()
     }
 
     pub(super) fn finish_registry_sync(
         &mut self,
-        worker: std::thread::JoinHandle<io::Result<()>>,
+        synced: io::Result<()>,
     ) -> io::Result<()> {
-        worker.join().map_err(|_| io::Error::other("ownership registry sync worker stopped"))??;
+        synced?;
         self.registry_synced = true;
         Ok(())
     }
@@ -343,7 +406,7 @@ impl NativeStorageAuthority {
         }
         registry.seek(SeekFrom::Start(position))?;
         Ok(Self {
-            files: Arc::new(OwnershipFiles { paths, registry }),
+            files: Arc::new(OwnershipFiles { paths, registry, registry_worker: OnceLock::new() }),
             anchor,
             entry_buffer: Entry {
                 version: 1,
