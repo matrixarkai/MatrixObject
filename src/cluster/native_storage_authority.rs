@@ -591,7 +591,8 @@ impl NativeStorageAuthority {
         if metadata.len() > frame.len() as u64 {
             file.set_len(frame.len() as u64)?;
         }
-        file.sync_all()?;
+        // Linux data sync also persists the frame length after a resize.
+        file.sync_data()?;
         drop(file);
         before_publish()?;
         // Both path buffers are live for the call. The authority's writer
