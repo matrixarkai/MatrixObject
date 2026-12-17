@@ -189,6 +189,13 @@ impl RegistrySyncWorker {
                     let file_synced = last_file.as_ref().map_or(Ok(()), |work| (work.syncer)(&work.file));
                     #[cfg(test)]
                     let file_elapsed = file_start.map(|start| start.elapsed());
+                    // Keep the chunk-file sync ahead of the registry. With both
+                    // tasks on this worker, start the registry before the directory
+                    // so its writeback can overlap the caller's remaining file syncs.
+                    let registry_synced = registry_synced.or_else(|| {
+                        (file_synced.is_ok() && last_file.is_some() && directory.is_some())
+                            .then(|| sync_registry_data(&registry))
+                    });
                     #[cfg(test)]
                     let start = directory.as_ref().map(|_| std::time::Instant::now());
                     let synced = directory.as_deref().map_or(Ok(()), sync_directory);
