@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+logs="$RUNNER_TEMP/native-pressure-logs"
+scratch=$(mktemp -d "$RUNNER_TEMP/native-pressure.XXXXXX")
+seed=$(mktemp -d /dev/shm/native-pressure.XXXXXX)
+pressure_pid=
+cleanup() {
+    if [[ -n "$pressure_pid" ]]; then
+        kill "$pressure_pid" 2>/dev/null || true
+        wait "$pressure_pid" 2>/dev/null || true
+    fi
+    rm -rf -- "$scratch" "$seed"
+}
+trap cleanup EXIT
+mkdir "$scratch/restore"
+
+binary=$(python3 - "$logs/build.jsonl" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1]) as lines:
+    artifacts = [json.loads(line) for line in lines]
+executables = [
+    artifact["executable"] for artifact in artifacts
+    if artifact.get("reason") == "compiler-artifact"
+    and artifact["target"]["name"] == "matrixobjectstore_rs"
+    and artifact["profile"]["test"] and artifact.get("executable")
+]
+assert len(executables) == 1, executables
+print(executables[0])
+PY
+)
+benchmark=("$binary" measure_concurrent_native_publication --ignored --nocapture --test-threads=1)
+{
+    git rev-parse HEAD
+    sha256sum "$binary"
+    findmnt -T "$scratch" -o SOURCE,FSTYPE,OPTIONS
+    df -h "$scratch" "$seed"
+    nproc
+} | tee "$logs/host.log"
+
+for objects in 128 16384; do
+    TMPDIR="$seed" MATRIXOBJECT_NATIVE_CONCURRENT_PREFILL_OBJECTS="$objects" \
+        MATRIXOBJECT_NATIVE_SAVE_PREFILL="$scratch/snapshot-$objects" \
+        "${benchmark[@]}" > "$logs/seed-$objects.log" 2>&1
+    grep -F "NATIVE_CONCURRENT_PREFILL_SAVED objects=$objects" "$logs/seed-$objects.log"
+done
+
+python3 -u - "$scratch" "$PRESSURE_RATE" > "$logs/pressure.log" 2>&1 <<'PY' &
+import concurrent.futures
+import os
+from pathlib import Path
+import sys
+import time
+
+scratch = Path(sys.argv[1])
+interval = 2 / int(sys.argv[2])
+
+def write_and_sync(worker):
+    payload = os.urandom(64 * 1024)
+    with (scratch / f"load-{worker}").open("w+b") as stream:
+        fd = stream.fileno()
+        os.posix_fallocate(fd, 0, 64 * len(payload))
+        count = 0
+        while True:
+            start = time.monotonic()
+            offset = count % 64 * len(payload)
+            if os.pwrite(fd, payload, offset) != len(payload):
+                raise OSError("short pressure write")
+            os.fdatasync(fd)
+            count += 1
+            if count == 1 or count % 16 == 0:
+                print(f"{time.monotonic():.6f} worker={worker} completed={count}")
+            time.sleep(max(0, interval - (time.monotonic() - start)))
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+    workers = [pool.submit(write_and_sync, worker) for worker in range(2)]
+    completed, _ = concurrent.futures.wait(workers, return_when=concurrent.futures.FIRST_EXCEPTION)
+    for worker in completed:
+        try:
+            worker.result()
+        except Exception as error:
+            print(error, file=sys.stderr)
+            os._exit(1)
+PY
+pressure_pid=$!
+for attempt in {1..30}; do
+    kill -0 "$pressure_pid"
+    if grep -q 'worker=0 completed=16$' "$logs/pressure.log" &&
+       grep -q 'worker=1 completed=16$' "$logs/pressure.log"; then
+        break
+    fi
+    sleep 1
+done
+grep -q 'worker=0 completed=16$' "$logs/pressure.log"
+grep -q 'worker=1 completed=16$' "$logs/pressure.log"
+
+device=$(findmnt -T "$scratch" -no MAJ:MIN)
+device_stats="/sys/dev/block/$device/stat"
+test -r "$device_stats"
+
+leg() {
+    local label=$1 objects=$2 overlap=$3
+    local -a settings=()
+    if [[ "$overlap" == on ]]; then
+        settings+=(MATRIXOBJECT_REPLICA_OVERLAP_READY_REGISTRY=true)
+    fi
+    printf '%s whole-leg-start ' "$label" >> "$logs/device.log"
+    cat /proc/uptime "$device_stats" >> "$logs/device.log"
+    env -u MATRIXOBJECT_REPLICA_OVERLAP_READY_REGISTRY "${settings[@]}" \
+        TMPDIR="$scratch/restore" MATRIXOBJECT_NATIVE_CONCURRENT_PREFILL_OBJECTS="$objects" \
+        MATRIXOBJECT_NATIVE_RESTORE_PREFILL="$scratch/snapshot-$objects" \
+        MATRIXOBJECT_TEST_TRACE_REPLICA_DURABILITY=1 \
+        "${benchmark[@]}" > "$logs/$label.log" 2>&1
+    printf '%s whole-leg-end ' "$label" >> "$logs/device.log"
+    cat /proc/uptime "$device_stats" >> "$logs/device.log"
+    kill -0 "$pressure_pid"
+    grep -q 'NATIVE_REPLICA_EXECUTORS executors=12 io_threads=4' "$logs/$label.log"
+    grep -q 'NATIVE_CONCURRENT_PUBLICATION_START ' "$logs/$label.log"
+    grep -q 'NATIVE_CONCURRENT_PUBLICATION_END ' "$logs/$label.log"
+    test "$(grep -c 'NATIVE_REPLICA_PHASE .*samples=512 ' "$logs/$label.log")" -eq 18
+    printf '%s ' "$label" | tee -a "$logs/summary.log"
+    grep -E "NATIVE_CONCURRENT baseline=false clients=8 objects=512 .*starting_objects=$objects$" \
+        "$logs/$label.log" | tee -a "$logs/summary.log"
+}
+
+leg fixed-off-1 16384 off
+leg fixed-on-1 16384 on
+leg fixed-on-2 16384 on
+leg fixed-off-2 16384 off
+leg scale-small-1 128 on
+leg scale-large-1 16384 on
+leg scale-large-2 16384 on
+leg scale-small-2 128 on
