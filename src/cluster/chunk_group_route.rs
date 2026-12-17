@@ -6,6 +6,8 @@ use crate::ObjectError;
 use prost::Message;
 use std::collections::BTreeSet;
 
+const MAX_ROUTE_LEN: usize = 65536;
+
 fn invalid(message: &str) -> ObjectError {
     ObjectError::Corruption(message.into())
 }
@@ -33,7 +35,7 @@ pub struct ChunkGroupRoute {
 }
 impl ChunkGroupRoute {
     pub fn membership_fence(&self) -> Result<Option<ChunkMembershipFence>, ObjectError> {
-        if self.version != 1 || self.encoded_len() > 65536 {
+        if self.version != 1 || self.encoded_len() > MAX_ROUTE_LEN {
             return Err(invalid("invalid chunk route bounds"));
         }
         let group = self
@@ -114,6 +116,19 @@ impl ChunkGroupCatalog {
             .get(placement_id)
             .cloned()
             .ok_or_else(|| ObjectError::NotFound("chunk group missing".into()))?;
+        if group.identity.as_ref().is_some_and(|identity| identity.is_standalone_star()) {
+            // Catalog construction validates Star inventory and rejects retained
+            // membership state for it. Only the route envelope bound remains.
+            let route = ChunkGroupRoute {
+                version: 1,
+                group: Some(group),
+                fence: Vec::new(),
+            };
+            if route.encoded_len() > MAX_ROUTE_LEN {
+                return Err(invalid("invalid chunk route bounds"));
+            }
+            return Ok(route);
+        }
         let fence = self
             .membership_health(placement_id)?
             .map(|health| health.fence().to_bytes())
@@ -381,7 +396,10 @@ mod tests {
     #[test]
     fn standalone_star_route_requires_all_fixed_members() {
         let route = star_route();
-        let endpoints = route.group.as_ref().unwrap().api_endpoints.clone();
+        let group = route.group.as_ref().unwrap();
+        let endpoints = group.api_endpoints.clone();
+        let catalog = ChunkGroupCatalog::new(vec![group.clone()]).unwrap();
+        assert_eq!(catalog.routing_view(&group.placement_id).unwrap(), route);
         assert_eq!(
             route.standalone_star_route().unwrap(),
             Some((endpoints, 3))
