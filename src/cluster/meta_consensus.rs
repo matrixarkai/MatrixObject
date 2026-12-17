@@ -984,9 +984,11 @@ fn apply_committed(
                 .and_then(|outcome| outcome.apply(service, groups))
                 .map_err(storage)?,
             // The leader proved this applies when it prepared it, so a failure here is a defect.
-            3 => crate::chunk_catalog::ChunkOutcome::from_bytes(body)
-                .and_then(|outcome| super::chunk_manifest_command::apply_owned(service, outcome))
-                .map_err(storage)?,
+            3 => {
+                crate::chunk_catalog::ChunkOutcome::from_bytes(body)
+                    .and_then(|outcome| super::chunk_manifest_command::apply_owned(service, outcome))
+                    .map_err(storage)?;
+            }
             _ => unreachable!("entry envelope accepted an unknown version"),
         }
     }
