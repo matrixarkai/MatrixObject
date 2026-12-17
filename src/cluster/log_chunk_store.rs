@@ -805,10 +805,19 @@ impl LogChunkStore {
         &mut self,
         batch: &PendingFreshBatch,
     ) -> Result<PendingOwnershipSync, ObjectError> {
+        self.note_synced_fresh_files(batch)?;
+        self.prepare_fresh_batch_ready_record()
+    }
+
+    pub(super) fn note_synced_fresh_files(&mut self, batch: &PendingFreshBatch) -> Result<(), ObjectError> {
         if !batch.files_synced {
             return Err(ObjectError::Corruption("fresh chunk files have not been synchronized".into()));
         }
         self.note_synced(&batch.files);
+        Ok(())
+    }
+
+    pub(super) fn prepare_fresh_batch_ready_record(&mut self) -> Result<PendingOwnershipSync, ObjectError> {
         let prepared = std::mem::take(&mut self.completing_native_batch);
         let result = self.native_authority().and_then(|authority| {
             authority.prepare_ready_sync(&prepared)

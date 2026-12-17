@@ -540,7 +540,18 @@ fn apply_jobs<'a>(
                         .finish_fresh_batch_reservations(requests, synced).map_err(fail)?;
                     let synced = if batch.needs_directory_sync() {
                         let directory = guard.log_chunks.as_ref().unwrap().fresh_batch_directory();
+                        static OVERLAP_READY_REGISTRY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                        let mut early_ready = if *OVERLAP_READY_REGISTRY.get_or_init(|| {
+                            std::env::var("MATRIXOBJECT_REPLICA_OVERLAP_READY_REGISTRY").as_deref() == Ok("true")
+                        }) {
+                            // Recovery ignores this suffix until the anchor is published.
+                            Some(guard.log_chunks.as_mut().unwrap()
+                                .prepare_fresh_batch_ready_record().map_err(fail)?)
+                        } else {
+                            None
+                        };
                         drop(guard);
+                        let registry_worker = early_ready.as_ref().and_then(|ready| ready.start_registry_sync());
                         #[cfg(test)]
                         let files_start = reservation_time.map(|_| std::time::Instant::now());
                         let synced = batch.sync_files();
@@ -552,17 +563,25 @@ fn apply_jobs<'a>(
                             .map_err(|error| ObjectError::Corruption(error.to_string())));
                         #[cfg(test)]
                         let directory_time = directory_start.map(|start| start.elapsed());
+                        let registry_synced = registry_worker.map_or(Ok(()), |worker| {
+                            early_ready.as_mut().unwrap().finish_registry_sync(worker)
+                                .map_err(|error| ObjectError::Corruption(error.to_string()))
+                        });
                         guard = replica.lock().map_err(|_| {
                             ObjectError::Corruption("replica state lock is poisoned".into())
                         }).map_err(fail)?;
-                        let failure = synced.err()
+                        let failure = synced.and(registry_synced).err()
                             .or_else(|| check_replica_health(&mut guard).err());
                         if let Some(error) = failure {
                             guard.log_chunks.as_mut().unwrap().abandon_fresh_sealed_batch();
                             return Err(fail(error));
                         }
-                        let ready = guard.log_chunks.as_mut().unwrap().prepare_fresh_batch_ready_sync(&batch)
-                            .map_err(fail)?;
+                        let ready = if let Some(ready) = early_ready {
+                            guard.log_chunks.as_mut().unwrap().note_synced_fresh_files(&batch).map_err(fail)?;
+                            ready
+                        } else {
+                            guard.log_chunks.as_mut().unwrap().prepare_fresh_batch_ready_sync(&batch).map_err(fail)?
+                        };
                         drop(guard);
                         #[cfg(test)]
                         let ready_start = reservation_time.map(|_| std::time::Instant::now());
