@@ -32,6 +32,7 @@ fn job(request: ReplicaRequest, wire_bytes: usize) -> (Job, Receiver<ResultReply
             wire_bytes,
             reply: ReplyTarget::Channel(reply),
             offer: None,
+            coalescing_deadline: None,
             offered_at: None,
         },
         receive,
@@ -520,7 +521,7 @@ fn shared_sync_groups_bound_request_count_and_payload_bytes() {
             replies.push(reply);
         }
         drop(send);
-        run(receive, Arc::clone(&fixture.node), Arc::default(), limit, std::time::Duration::ZERO);
+        run(receive, Arc::clone(&fixture.node), Arc::default(), limit);
         for reply in replies {
             assert!(reply.recv_timeout(Duration::from_secs(5)).unwrap().is_ok());
         }
@@ -581,7 +582,7 @@ fn shared_sync_counts_mutations_inside_each_request_batch() {
         replies.push(reply);
     }
     drop(send);
-    run(receive, Arc::clone(&fixture.node), Arc::default(), MAX_PAYLOAD_BYTES, std::time::Duration::ZERO);
+    run(receive, Arc::clone(&fixture.node), Arc::default(), MAX_PAYLOAD_BYTES);
     for reply in replies {
         assert!(reply.recv_timeout(Duration::from_secs(5)).unwrap().is_ok());
     }
@@ -755,7 +756,7 @@ fn shared_sync_includes_requests_offered_while_waiting_for_replica_lock() {
     let worker = std::thread::spawn(move || {
         let tid = std::fs::read_link("/proc/thread-self").unwrap();
         started.send(tid.file_name().unwrap().to_owned()).unwrap();
-        run(receive, node, Arc::default(), MAX_PAYLOAD_BYTES, std::time::Duration::ZERO);
+        run(receive, node, Arc::default(), MAX_PAYLOAD_BYTES);
     });
     let tid = thread_id.recv_timeout(Duration::from_secs(5)).unwrap();
     let wait_path = std::path::Path::new("/proc/self/task")
@@ -921,6 +922,7 @@ fn shared_sync_deferred_callback_waits_for_sync_and_observes_failure() {
             let _ = send.send(result);
         })),
         offer: None,
+        coalescing_deadline: None,
         offered_at: None,
     }];
     commit_jobs(&fixture.node, &mut jobs, MAX_PAYLOAD_BYTES, |_| {
