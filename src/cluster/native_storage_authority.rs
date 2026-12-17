@@ -155,6 +155,19 @@ struct RegistrySyncRequest {
     last_file: Option<FileSync>,
 }
 
+fn sync_registry_data(registry: &File) -> io::Result<()> {
+    // Linux fdatasync persists the data and extent metadata required to read
+    // it back, including file length. Registry creation syncs the directory.
+    #[cfg(target_os = "linux")]
+    {
+        registry.sync_data()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        registry.sync_all()
+    }
+}
+
 impl RegistrySyncWorker {
     fn new(registry: &File) -> io::Result<Self> {
         let registry = registry.try_clone()?;
@@ -174,7 +187,7 @@ impl RegistrySyncWorker {
                     let synced = directory.as_deref().map_or(Ok(()), sync_directory);
                     #[cfg(test)]
                     let directory_elapsed = start.map(|start| start.elapsed());
-                    let result = file_synced.and(synced).and_then(|()| registry.sync_all());
+                    let result = file_synced.and(synced).and_then(|()| sync_registry_data(&registry));
                     if reply.send(RegistrySyncResult {
                         result,
                         #[cfg(test)]
@@ -272,7 +285,7 @@ impl PendingOwnershipSync {
             None
         };
         if !self.registry_synced && registry_worker.is_none() {
-            self.files.registry.sync_all()?;
+            sync_registry_data(&self.files.registry)?;
         }
         // The spare anchor may be synchronized before the registry. Its name
         // cannot become authoritative until the registry completes.
@@ -637,7 +650,7 @@ impl NativeStorageAuthority {
                 std::env::var_os("MATRIXOBJECT_TEST_TRACE_OWNERSHIP_PERSISTENCE").is_some()
             }).then(std::time::Instant::now)
         };
-        self.files.registry.sync_all()?;
+        sync_registry_data(&self.files.registry)?;
         #[cfg(test)]
         let anchor_started = registry_started.map(|_| std::time::Instant::now());
         Self::persist_anchor(&self.files.paths, &self.anchor)?;
