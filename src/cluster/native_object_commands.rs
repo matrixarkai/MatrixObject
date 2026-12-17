@@ -838,7 +838,11 @@ pub(crate) mod tests {
         let payload = payload.unwrap();
 
         assert_eq!((calls, requested), (1, payload.len() as u64));
-        assert_eq!(PlacementOutcome::from_payload(&payload).unwrap(), outcome);
+        allocation_measurement::start();
+        let decoded = PlacementOutcome::from_payload(&payload);
+        let decode_allocations = allocation_measurement::finish();
+        assert_eq!(decoded.unwrap(), outcome);
+        assert_eq!(decode_allocations, (0, 0));
     }
 
     pub(crate) fn begin_request(key: &str) -> NativeObjectRequest {

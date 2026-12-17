@@ -1209,17 +1209,33 @@ impl PlacementOutcome {
         payload.extend_from_slice(&crate::fnv1a64(&payload).to_be_bytes());
         Ok(payload)
     }
-    pub fn from_payload(bytes: &[u8]) -> Result<Self, ObjectError> {
-        if bytes.len() < 12 || bytes.len() > LIMIT || !bytes.starts_with(PLACEMENT_OUTCOME_MAGIC) {
+    pub fn from_payload(payload: &[u8]) -> Result<Self, ObjectError> {
+        if payload.len() < 12 || payload.len() > LIMIT || !payload.starts_with(PLACEMENT_OUTCOME_MAGIC) {
             return Err(invalid("invalid placement outcome envelope"));
         }
-        let end = bytes.len() - 8;
-        if crate::fnv1a64(&bytes[..end]) != u64::from_be_bytes(bytes[end..].try_into().unwrap()) {
+        let end = payload.len() - 8;
+        if crate::fnv1a64(&payload[..end]) != u64::from_be_bytes(payload[end..].try_into().unwrap()) {
             return Err(invalid("placement outcome checksum mismatch"));
         }
-        let outcome = Self::decode(&bytes[4..end])
+        let body = &payload[PLACEMENT_OUTCOME_MAGIC.len()..end];
+        let outcome = Self::decode(body)
             .map_err(|_| invalid("invalid placement outcome protobuf"))?;
-        if outcome.to_payload()? != bytes {
+        outcome.validate_manifest_binding()?;
+        if outcome.encoded_len() != body.len() {
+            return Err(invalid("unsupported placement outcome encoding"));
+        }
+        const INLINE_CAPACITY: usize = 1024;
+        let canonical = if body.len() <= INLINE_CAPACITY {
+            let mut storage = [0; INLINE_CAPACITY];
+            let encoded = &mut storage[..body.len()];
+            let mut output = &mut encoded[..];
+            outcome.encode_raw(&mut output);
+            debug_assert!(output.is_empty());
+            encoded == body
+        } else {
+            outcome.encode_to_vec() == body
+        };
+        if !canonical {
             return Err(invalid("unsupported placement outcome encoding"));
         }
         Ok(outcome)
