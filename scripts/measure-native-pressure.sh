@@ -35,7 +35,8 @@ benchmark=("$binary" measure_concurrent_native_publication --ignored --nocapture
 {
     git rev-parse HEAD
     sha256sum "$binary"
-    printf 'sync_target=%s ownership_dwell_us=%s\n' "$PRESSURE_RATE" "${MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US:-0}"
+    printf 'sync_target=%s ownership_dwell_us=%s drain_restore=%s\n' "$PRESSURE_RATE" \
+        "${MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US:-0}" "${PRESSURE_DRAIN_RESTORE:-false}"
     findmnt -T "$scratch" -o SOURCE,FSTYPE,OPTIONS
     df -h "$scratch" "$seed"
     nproc
@@ -115,11 +116,17 @@ fi
 leg() {
     local label=$1 objects=$2 overlap=$3
     local dwell=${4:-${MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US:-0}}
+    local drain=${5:-${PRESSURE_DRAIN_RESTORE:-false}}
     local -a settings=()
     if [[ "$overlap" == on ]]; then
         settings+=(MATRIXOBJECT_REPLICA_OVERLAP_READY_REGISTRY=true)
     fi
-    env -u MATRIXOBJECT_REPLICA_OVERLAP_READY_REGISTRY "${settings[@]}" \
+    if [[ "$drain" == true ]]; then
+        settings+=(MATRIXOBJECT_NATIVE_DRAIN_PREFILL_RESTORE=1)
+    fi
+    # Finish teardown from the previous leg before creating a fresh restore.
+    sync -f -- "$scratch"
+    env -u MATRIXOBJECT_REPLICA_OVERLAP_READY_REGISTRY -u MATRIXOBJECT_NATIVE_DRAIN_PREFILL_RESTORE "${settings[@]}" \
         TMPDIR="$scratch/restore" MATRIXOBJECT_NATIVE_CONCURRENT_PREFILL_OBJECTS="$objects" \
         MATRIXOBJECT_NATIVE_RESTORE_PREFILL="$scratch/snapshot-$objects" \
         MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US="$dwell" \
@@ -142,6 +149,9 @@ leg() {
     grep -q 'NATIVE_CONCURRENT_PUBLICATION_START ' "$logs/$label.log"
     grep -q 'NATIVE_CONCURRENT_PUBLICATION_END ' "$logs/$label.log"
     test "$(grep -c 'NATIVE_REPLICA_PHASE .*samples=512 ' "$logs/$label.log")" -eq 24
+    if [[ "$drain" == true ]]; then
+        grep -q "NATIVE_CONCURRENT_PREFILL_DRAIN objects=$objects " "$logs/$label.log"
+    fi
     printf '%s ' "$label" | tee -a "$logs/summary.log"
     grep -E "NATIVE_CONCURRENT baseline=false clients=8 objects=512 .*starting_objects=$objects$" \
         "$logs/$label.log" | tee -a "$logs/summary.log"
@@ -163,3 +173,13 @@ if [[ "$dwell" != 0 ]]; then
     leg dwell-on-2 16384 on "$dwell"
     leg dwell-off-2 16384 on 0
 fi
+
+if [[ "${PRESSURE_DRAIN_RESTORE:-false}" == true ]]; then
+    leg drain-off-1 16384 on "$dwell" false
+    leg drain-on-1 16384 on "$dwell" true
+    leg drain-on-2 16384 on "$dwell" true
+    leg drain-off-2 16384 on "$dwell" false
+fi
+
+# Allow the pressure counters to produce samples after the final timing marker.
+sleep 1
