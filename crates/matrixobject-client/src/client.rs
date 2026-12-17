@@ -540,6 +540,19 @@ impl<T: Transport> S3Client<T> {
         Ok(self.transport.verify_append_observation(observation, &self.bucket, key, offset, length)?)
     }
 
+    /// Verify up to 16 original observations for one object on the in-process chunk gateway.
+    /// Keep the original source lease and recheck its mapping before publication.
+    /// Only true certifies the entire group. On false (including TCP), check the
+    /// original bytes or refuse. Propagate errors without treating them as a fallback.
+    pub fn verify_append_observations(
+        &self,
+        key: &str,
+        ranges: &[crate::AppendObservationRange<'_>],
+    ) -> Result<bool, ClientError> {
+        self.object_target(key)?;
+        Ok(self.transport.verify_append_observations(&self.bucket, key, ranges)?)
+    }
+
     fn append_inner(
         &self,
         key: &str,

@@ -176,7 +176,36 @@ mod network {
         assert!(sdk.verify_append_observation(original.as_ref(), "other", 4, 6).is_err());
         assert!(sdk.verify_append_observation(original.as_ref(), "door", 0, 1).is_err());
         assert!(!sdk.verify_append_observation(&17u64, "door", 4, 6).unwrap());
-        sdk.append("door", b"next").unwrap();
+        let (next, second) = sdk.append_with_observation("door", b"next").unwrap();
+        assert_eq!((next.start_offset, next.end_offset), (10, 14));
+        let second = second.expect("second accepted append must carry an observation");
+        let observations = [
+            matrixobject_client::AppendObservationRange { observation: second.as_ref(), offset: 10, length: 4 },
+            matrixobject_client::AppendObservationRange { observation: original.as_ref(), offset: 4, length: 6 },
+        ];
+        assert_eq!(sdk.verify_append_observations("door", &observations).unwrap(), !tcp);
+        let batch = if tcp { None } else { Some([
+            (second.downcast_ref::<OriginalAppendRange>().unwrap(), 10, 4),
+            (original.downcast_ref::<OriginalAppendRange>().unwrap(), 4, 6),
+        ]) };
+        if let Some(ranges) = &batch {
+            let opaque = matrixobject_client::AppendObservationRange { observation: &17u64, offset: 4, length: 6 };
+            assert!(!sdk.verify_append_observations("door", &[observations[0], opaque]).unwrap());
+            assert!(sdk.verify_append_observations("other", &observations).is_err());
+            assert!(sdk.verify_append_observations("door", &[]).is_err());
+            assert!(sdk.verify_append_observations("door", &[observations[0]; 17]).is_err());
+            assert!(client.verify_original_append_ranges("bucket", "door", ranges, &object_options).unwrap());
+            assert!(matches!(client.verify_original_append_ranges("bucket", "other", ranges, &object_options),
+                Err(ObjectError::InvalidArgument(_))));
+            assert!(matches!(client.verify_original_append_ranges("bucket", "door", &[], &object_options),
+                Err(ObjectError::InvalidArgument(_))));
+            assert!(matches!(client.verify_original_append_ranges("bucket", "door", &[ranges[0]; 17], &object_options),
+                Err(ObjectError::InvalidArgument(_))));
+            let mut crossed = *ranges;
+            crossed[1].1 = 10;
+            assert!(matches!(client.verify_original_append_ranges("bucket", "door", &crossed, &object_options),
+                Err(ObjectError::InvalidArgument(_))));
+        }
         assert!(sdk.verify_append_observation(original.as_ref(), "door", 4, 6).unwrap());
         let accepted = client.read_chunk_manifest("bucket", "door").unwrap();
         let extent = accepted.extents.iter().find(|extent| extent.object_offset == 4).unwrap();
@@ -185,9 +214,19 @@ mod network {
         let (sequence, _, original_digest) = writer.digest_chunk(&page, 0, 6).unwrap();
         writer.write_chunk_if_sequence(page.clone(), 0, b"broken", sequence).unwrap();
         assert!(sdk.verify_append_observation(original.as_ref(), "door", 4, 6).is_err());
+        if let Some(ranges) = &batch {
+            assert!(sdk.verify_append_observations("door", &observations).is_err());
+            assert!(client.verify_original_append_ranges("bucket", "door", &ranges[..1], &object_options).unwrap());
+            assert!(client.verify_original_append_ranges("bucket", "door", ranges, &object_options).is_err(),
+                "a healthy member must not hide a corrupt member");
+        }
         let (sequence, _, _) = writer.digest_chunk(&page, 0, 6).unwrap();
         writer.write_chunk_if_sequence(page.clone(), 0, b"bridge", sequence).unwrap();
         assert!(sdk.verify_append_observation(original.as_ref(), "door", 4, 6).unwrap());
+        if let Some(ranges) = &batch {
+            assert!(sdk.verify_append_observations("door", &observations).unwrap());
+            assert!(client.verify_original_append_ranges("bucket", "door", ranges, &object_options).unwrap());
+        }
         assert_eq!(sdk.get("door").unwrap(), b"seedbridgenext");
         let current = client.read_chunk_manifest("bucket", "door").unwrap();
         let replacement = vec![19; current.length as usize];
@@ -197,6 +236,11 @@ mod network {
             "replacement must leave the original physical bytes intact");
         assert!(!sdk.verify_append_observation(original.as_ref(), "door", 4, 6).unwrap(),
             "old pages being intact must not certify a key that now names different pages");
+        if let Some(ranges) = &batch {
+            assert!(!sdk.verify_append_observations("door", &observations).unwrap());
+            assert!(!client.verify_original_append_ranges("bucket", "door", ranges, &object_options).unwrap(),
+                "replacement must invalidate the whole group even when the original pages survive");
+        }
     }
 
     #[test]

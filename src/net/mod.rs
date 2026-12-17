@@ -54,6 +54,15 @@ pub trait RequestHandler: Send + Sync {
         Ok(false)
     }
 
+    fn verify_append_observations(
+        &self,
+        _bucket: &str,
+        _key: &str,
+        _ranges: &[matrixobject_client::AppendObservationRange<'_>],
+    ) -> Result<bool, crate::ObjectError> {
+        Ok(false)
+    }
+
     /// Optional in-process evidence from the operation that produced this reply.
     /// The default performs the ordinary request once and supplies no evidence.
     fn handle_with_append_observation(

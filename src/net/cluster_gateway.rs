@@ -183,6 +183,15 @@ pub trait ObjectPlane: Send {
         Ok(false)
     }
 
+    fn verify_append_observations(
+        &mut self,
+        _bucket: &str,
+        _key: &str,
+        _ranges: &[matrixobject_client::AppendObservationRange<'_>],
+    ) -> Result<bool, ObjectError> {
+        Ok(false)
+    }
+
     fn read_manifest(&mut self, bucket: &str, key: &str) -> Result<ObjectManifest, ObjectError>;
     /// Publish a whole object on top of `expected` (`None`: the key has never existed).
     fn write(
@@ -1532,6 +1541,15 @@ impl RequestHandler for ClusterGateway {
         length: u64,
     ) -> Result<bool, ObjectError> {
         self.with_plane(|plane| plane.verify_append_observation(observation, bucket, key, offset, length))
+    }
+
+    fn verify_append_observations(
+        &self,
+        bucket: &str,
+        key: &str,
+        ranges: &[matrixobject_client::AppendObservationRange<'_>],
+    ) -> Result<bool, ObjectError> {
+        self.with_plane(|plane| plane.verify_append_observations(bucket, key, ranges))
     }
 
     fn handle(&self, request: &Request) -> Response {
