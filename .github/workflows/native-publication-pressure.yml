@@ -46,6 +46,10 @@ on:
         description: Synchronize the registry alongside the unpublished ownership anchor
         default: false
         type: boolean
+      compare_ownership_sync:
+        description: Compare anchor and registry sync overlap on the same runner at both corpus sizes
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -73,6 +77,7 @@ jobs:
       MATRIXOBJECT_REPLICA_OVERLAP_LAST_FILE: ${{ inputs.overlap_last_file }}
       MATRIXOBJECT_NATIVE_TRACE_PUBLICATION_ROUTES: ${{ inputs.trace_publication_routes }}
       MATRIXOBJECT_REPLICA_OVERLAP_OWNERSHIP_SYNC: ${{ inputs.overlap_ownership_sync }}
+      PRESSURE_COMPARE_OWNERSHIP_SYNC: ${{ inputs.compare_ownership_sync }}
       MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US: ${{ inputs.ownership_dwell_us }}
     steps:
       - uses: actions/checkout@v7
