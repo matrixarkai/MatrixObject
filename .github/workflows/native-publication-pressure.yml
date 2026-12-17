@@ -50,6 +50,10 @@ on:
         description: Compare anchor and registry sync overlap on the same runner at both corpus sizes
         default: false
         type: boolean
+      separate_pressure_device:
+        description: Put background writes on a separate ext4 loop device on the same backing filesystem
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -118,20 +122,38 @@ jobs:
       - name: Run matched comparisons
         env:
           PRESSURE_FILESYSTEM: ${{ inputs.filesystem }}
+          SEPARATE_PRESSURE_DEVICE: ${{ inputs.separate_pressure_device }}
         run: |
           if [[ "$PRESSURE_FILESYSTEM" == runner-root ]]; then
+            if [[ "$SEPARATE_PRESSURE_DEVICE" == true ]]; then
+              echo "A separate pressure device requires the ext4 benchmark filesystem."
+              exit 1
+            fi
             bash scripts/measure-native-pressure.sh
             exit
           fi
 
           volume=$(mktemp -d "$RUNNER_TEMP/native-pressure-volume.XXXXXX")
-          trap 'if mountpoint -q "$volume/mount"; then sudo umount "$volume/mount"; fi' EXIT
+          cleanup_mounts() {
+            for target in "$volume/pressure" "$volume/mount"; do
+              if mountpoint -q "$target"; then sudo umount "$target"; fi
+            done
+          }
+          trap cleanup_mounts EXIT
           mkdir "$volume/mount"
           fallocate -l 4G "$volume/ext4.img"
           mkfs.ext4 -q -F "$volume/ext4.img"
           sudo mount -o loop,data=ordered,barrier=1 "$volume/ext4.img" "$volume/mount"
           sudo chown "$(id -u):$(id -g)" "$volume/mount"
           export NATIVE_PRESSURE_SCRATCH_ROOT="$volume/mount"
+          if [[ "$SEPARATE_PRESSURE_DEVICE" == true ]]; then
+            mkdir "$volume/pressure"
+            fallocate -l 128M "$volume/pressure.img"
+            mkfs.ext4 -q -F "$volume/pressure.img"
+            sudo mount -o loop,data=ordered,barrier=1 "$volume/pressure.img" "$volume/pressure"
+            sudo chown "$(id -u):$(id -g)" "$volume/pressure"
+            export NATIVE_PRESSURE_LOAD_ROOT="$volume/pressure"
+          fi
           bash scripts/measure-native-pressure.sh
       - uses: actions/upload-artifact@v7
         if: always()

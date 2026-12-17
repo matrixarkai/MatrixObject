@@ -3,6 +3,7 @@ set -euo pipefail
 
 logs="$RUNNER_TEMP/native-pressure-logs"
 scratch=$(mktemp -d "${NATIVE_PRESSURE_SCRATCH_ROOT:-$RUNNER_TEMP}/native-pressure.XXXXXX")
+load_root=${NATIVE_PRESSURE_LOAD_ROOT:-$scratch}
 seed=$(mktemp -d /dev/shm/native-pressure.XXXXXX)
 pressure_pid=
 cleanup() {
@@ -58,6 +59,9 @@ fi
     printf 'pressure_workers=%s\n' "$pressure_workers"
     printf 'overlap_fresh_directory=%s\n' "${MATRIXOBJECT_REPLICA_OVERLAP_FRESH_DIRECTORY:-false}"
     findmnt -T "$scratch" -o SOURCE,FSTYPE,OPTIONS
+    if [[ "$load_root" != "$scratch" ]]; then
+        findmnt -T "$load_root" -o SOURCE,FSTYPE,OPTIONS
+    fi
     df -h "$scratch" "$seed"
     nproc
 } | tee "$logs/host.log"
@@ -69,7 +73,7 @@ for objects in 128 16384; do
     grep -F "NATIVE_CONCURRENT_PREFILL_SAVED objects=$objects" "$logs/seed-$objects.log"
 done
 
-python3 -u - "$scratch" "$PRESSURE_RATE" "$pressure_workers" > "$logs/pressure.log" 2>&1 <<'PY' &
+python3 -u - "$load_root" "$PRESSURE_RATE" "$pressure_workers" > "$logs/pressure.log" 2>&1 <<'PY' &
 import concurrent.futures
 import os
 from pathlib import Path
@@ -137,6 +141,15 @@ if [[ ! -r "$device_stats" ]]; then
     printf 'Cannot read block counters for device %s at %s\n' "$device" "$scratch" >&2
     exit 1
 fi
+load_device_stats=
+if [[ "$load_root" != "$scratch" ]]; then
+    load_device=$(findmnt --target "$load_root" --raw --noheadings --output MAJ:MIN)
+    load_device_stats="/sys/dev/block/$load_device/stat"
+    if [[ "$load_device" == "$device" || ! -r "$load_device_stats" ]]; then
+        echo "Expected a separate, readable pressure device."
+        exit 1
+    fi
+fi
 
 leg() {
     local label=$1 objects=$2 overlap=$3
@@ -162,7 +175,8 @@ leg() {
         MATRIXOBJECT_REPLICA_OVERLAP_OWNERSHIP_SYNC="$ownership_overlap" \
         MATRIXOBJECT_TEST_TRACE_REPLICA_DURABILITY=1 \
         "$executable" "${benchmark_args[@]}" 2>&1 | awk \
-            -v label="$label" -v device="$device_stats" -v output="$logs/device.log" '
+            -v label="$label" -v device="$device_stats" -v output="$logs/device.log" \
+            -v load_device="$load_device_stats" -v load_output="$logs/pressure-device.log" '
         /NATIVE_CONCURRENT_PUBLICATION_(START|END) / {
             if ((getline uptime < "/proc/uptime") != 1 || (getline stats < device) != 1) {
                 exit 1
@@ -172,6 +186,14 @@ leg() {
             marker = /NATIVE_CONCURRENT_PUBLICATION_START / ? "start" : "end"
             print label, marker, uptime, stats >> output
             fflush(output)
+            if (load_device != "") {
+                if ((getline load_stats < load_device) != 1) {
+                    exit 1
+                }
+                close(load_device)
+                print label, marker, uptime, load_stats >> load_output
+                fflush(load_output)
+            }
         }
         { print; fflush() }
         ' > "$logs/$label.log"; then
