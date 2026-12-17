@@ -41,6 +41,7 @@ fi
 benchmark_args=(measure_concurrent_native_publication --ignored --nocapture --test-threads=1)
 pressure_workers=${PRESSURE_WORKERS:-2}
 scale_pairs=${PRESSURE_SCALE_PAIRS:-2}
+metadata_wal_fill_size=${PRESSURE_METADATA_WAL_FILL_SIZE:-65536}
 if [[ "$pressure_workers" != 2 && "$pressure_workers" != 4 ]]; then
     echo 'PRESSURE_WORKERS must be 2 or 4.' >&2
     exit 1
@@ -65,6 +66,9 @@ fi
     printf 'pressure_workers=%s\n' "$pressure_workers"
     printf 'scale_pairs=%s\n' "$scale_pairs"
     printf 'compare_metadata_wal_fill=%s\n' "${PRESSURE_COMPARE_METADATA_WAL_FILL:-false}"
+    if [[ "${PRESSURE_COMPARE_METADATA_WAL_FILL:-false}" == true ]]; then
+        printf 'metadata_wal_fill_size=%s\n' "$metadata_wal_fill_size"
+    fi
     printf 'metadata_checkpoint_interval=%s\n' "${MATRIXOBJECT_NATIVE_PROCESS_CHECKPOINT_BYTES:-1024}"
     printf 'overlap_fresh_directory=%s\n' "${MATRIXOBJECT_REPLICA_OVERLAP_FRESH_DIRECTORY:-false}"
     findmnt -T "$scratch" -o SOURCE,FSTYPE,OPTIONS
@@ -99,7 +103,7 @@ save_prefill() {
 for objects in 128 16384; do
     save_prefill "$objects" '' ''
     if [[ "${PRESSURE_COMPARE_METADATA_WAL_FILL:-false}" == true ]]; then
-        save_prefill "$objects" -filled 65536
+        save_prefill "$objects" -filled "$metadata_wal_fill_size"
     fi
 done
 
@@ -190,7 +194,7 @@ leg() {
     local wal_layout=${8:-standard}
     local wal_fill= snapshot="$scratch/snapshot-$objects"
     if [[ "$wal_layout" == filled ]]; then
-        wal_fill=65536
+        wal_fill=$metadata_wal_fill_size
         snapshot+=-filled
     fi
     local -a settings=()

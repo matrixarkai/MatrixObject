@@ -71,6 +71,11 @@ on:
         description: Compare the standard metadata WAL with a zero-filled WAL on the same runner
         default: false
         type: boolean
+      metadata_wal_fill_size:
+        description: Allocation increment for the zero-filled metadata WAL comparison
+        default: '65536'
+        type: choice
+        options: ['4096', '65536']
       metadata_checkpoint_profile:
         description: Use the fixture checkpoint interval or the default metadata server interval
         default: fixture
@@ -89,6 +94,7 @@ jobs:
       PRESSURE_WORKERS: ${{ inputs.pressure_workers }}
       PRESSURE_SCALE_PAIRS: ${{ inputs.scale_pairs }}
       PRESSURE_COMPARE_METADATA_WAL_FILL: ${{ inputs.compare_metadata_wal_fill }}
+      PRESSURE_METADATA_WAL_FILL_SIZE: ${{ inputs.metadata_wal_fill_size }}
       MATRIXOBJECT_NATIVE_PROCESS_CHECKPOINT_BYTES: ${{ inputs.metadata_checkpoint_profile == 'server-default' && '67108864' || '1024' }}
       PRESSURE_DRAIN_RESTORE: ${{ inputs.drain_restore }}
       MATRIXOBJECT_NATIVE_REPLICA_EXECUTORS: '12'
