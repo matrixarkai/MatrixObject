@@ -48,6 +48,7 @@ fi
     git rev-parse HEAD
     printf 'overlap_last_file=%s\n' "${MATRIXOBJECT_REPLICA_OVERLAP_LAST_FILE:-false}"
     printf 'overlap_ownership_sync=%s\n' "${MATRIXOBJECT_REPLICA_OVERLAP_OWNERSHIP_SYNC:-false}"
+    printf 'ready_registry_first=%s\n' "${MATRIXOBJECT_REPLICA_READY_REGISTRY_FIRST:-false}"
     printf 'compare_ownership_sync=%s\n' "${PRESSURE_COMPARE_OWNERSHIP_SYNC:-false}"
     sha256sum "$binary"
     if [[ -n "$baseline_binary" ]]; then

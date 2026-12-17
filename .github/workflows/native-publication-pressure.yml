@@ -46,6 +46,10 @@ on:
         description: Synchronize the registry alongside the unpublished ownership anchor
         default: false
         type: boolean
+      ready_registry_first:
+        description: Start the ready registry sync before the file and directory syncs on its worker
+        default: false
+        type: boolean
       compare_ownership_sync:
         description: Compare anchor and registry sync overlap on the same runner at both corpus sizes
         default: false
@@ -81,6 +85,7 @@ jobs:
       MATRIXOBJECT_REPLICA_OVERLAP_LAST_FILE: ${{ inputs.overlap_last_file }}
       MATRIXOBJECT_NATIVE_TRACE_PUBLICATION_ROUTES: ${{ inputs.trace_publication_routes }}
       MATRIXOBJECT_REPLICA_OVERLAP_OWNERSHIP_SYNC: ${{ inputs.overlap_ownership_sync }}
+      MATRIXOBJECT_REPLICA_READY_REGISTRY_FIRST: ${{ inputs.ready_registry_first }}
       PRESSURE_COMPARE_OWNERSHIP_SYNC: ${{ inputs.compare_ownership_sync }}
       MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US: ${{ inputs.ownership_dwell_us }}
     steps:
@@ -95,6 +100,13 @@ jobs:
           mkdir -p "$RUNNER_TEMP/native-pressure-logs"
           cargo test --release --locked --all-features --lib --no-run --message-format=json \
             > "$RUNNER_TEMP/native-pressure-logs/build.jsonl"
+      - name: Verify registry-first recovery
+        if: inputs.ready_registry_first
+        run: |
+          set -eo pipefail
+          cargo test --release --locked --all-features --lib a_synced_ready_registry_suffix_requires_anchor_publication -- --test-threads=1 \
+            | tee "$RUNNER_TEMP/native-pressure-logs/registry-first-recovery.log"
+          grep -q '^test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/native-pressure-logs/registry-first-recovery.log"
       - name: Validate the comparison commit
         if: inputs.baseline_commit != ''
         env:
