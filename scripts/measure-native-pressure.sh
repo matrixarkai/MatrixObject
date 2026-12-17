@@ -65,6 +65,7 @@ fi
     printf 'pressure_workers=%s\n' "$pressure_workers"
     printf 'scale_pairs=%s\n' "$scale_pairs"
     printf 'compare_metadata_wal_fill=%s\n' "${PRESSURE_COMPARE_METADATA_WAL_FILL:-false}"
+    printf 'metadata_checkpoint_interval=%s\n' "${MATRIXOBJECT_NATIVE_PROCESS_CHECKPOINT_BYTES:-1024}"
     printf 'overlap_fresh_directory=%s\n' "${MATRIXOBJECT_REPLICA_OVERLAP_FRESH_DIRECTORY:-false}"
     findmnt -T "$scratch" -o SOURCE,FSTYPE,OPTIONS
     if [[ "$load_root" != "$scratch" ]]; then
