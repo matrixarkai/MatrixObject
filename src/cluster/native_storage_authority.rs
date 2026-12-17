@@ -154,6 +154,17 @@ pub(super) struct PendingOwnershipSync {
 impl PendingOwnershipSync {
     pub(super) fn sync(self) -> io::Result<()> {
         self.files.registry.sync_all()?;
+        #[cfg(all(target_os = "linux", feature = "replica-server"))]
+        {
+            static RECYCLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *RECYCLE.get_or_init(|| {
+                std::env::var("MATRIXOBJECT_REPLICA_RECYCLE_OWNERSHIP_ANCHOR").as_deref() == Ok("true")
+            }) {
+                return NativeStorageAuthority::recycle_anchor_frame(
+                    &self.files.paths, &self.anchor[..self.anchor_len],
+                );
+            }
+        }
         NativeStorageAuthority::persist_anchor_frame(&self.files.paths, &self.anchor[..self.anchor_len])
     }
 }
@@ -384,6 +395,52 @@ impl NativeStorageAuthority {
         file.sync_all()?;
         drop(file);
         std::fs::rename(&paths.pending, &paths.published)?;
+        sync_directory(&paths.directory)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "replica-server"))]
+    fn recycle_anchor_frame(paths: &AnchorPaths, frame: &[u8]) -> io::Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+        let to_path = |path: &Path| {
+            std::ffi::CString::new(path.as_os_str().as_bytes())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid ownership anchor path"))
+        };
+        let pending = to_path(&paths.pending)?;
+        let published = to_path(&paths.published)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&paths.pending)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.nlink() != 1 {
+            return Err(invalid("invalid spare ownership anchor"));
+        }
+        file.write_all(frame)?;
+        if metadata.len() > frame.len() as u64 {
+            file.set_len(frame.len() as u64)?;
+        }
+        file.sync_all()?;
+        drop(file);
+        // Both path buffers are live for the call. The authority's writer
+        // owns the unpublished slot until the directory sync completes.
+        let exchanged = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2, libc::AT_FDCWD, pending.as_ptr(),
+                libc::AT_FDCWD, published.as_ptr(),
+                libc::RENAME_EXCHANGE,
+            )
+        };
+        if exchanged != 0 {
+            let error = io::Error::last_os_error();
+            if !matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)) {
+                return Err(error);
+            }
+            std::fs::rename(&paths.pending, &paths.published)?;
+        }
         sync_directory(&paths.directory)
     }
     fn check_transition(
