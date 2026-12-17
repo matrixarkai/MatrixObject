@@ -592,6 +592,7 @@ impl Cluster {
             for event in log.lines().filter(|line| {
                 line.starts_with("NATIVE_METADATA_READ_TRACE ")
                     || line.starts_with("NATIVE_METADATA_ROUTE_TRACE ")
+                    || line.starts_with("NATIVE_METADATA_MUTATION_TRACE ")
                     || line.starts_with("NATIVE_METADATA_SERVER_FRAME ")
                     || line.starts_with("NATIVE_METADATA_SERVER_LOCK ")
                     || line.starts_with("NATIVE_WORKER_STALL ")
