@@ -504,6 +504,8 @@ fn measure_concurrent_native_publication() {
     assert!(control_clients <= 8, "at most eight metadata clients are supported");
     let trace_control = control_clients != 0
         && std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_METADATA_READS").is_some();
+    let trace_routes =
+        std::env::var("MATRIXOBJECT_NATIVE_TRACE_PUBLICATION_ROUTES").as_deref() == Ok("true");
     let clock = crate::cluster::consensus_checkpoint::checkpoint_clock_ns;
     let save_prefill = std::env::var_os("MATRIXOBJECT_NATIVE_SAVE_PREFILL");
     let restore_prefill = std::env::var_os("MATRIXOBJECT_NATIVE_RESTORE_PREFILL");
@@ -639,7 +641,7 @@ fn measure_concurrent_native_publication() {
             eprintln!("NATIVE_CONCURRENT_PUBLICATION_START clients={width}");
         }
         let started = Instant::now();
-        let concurrent_start = trace_control.then(clock);
+        let concurrent_start = (trace_control || trace_routes).then(clock);
         let (mut samples, control_samples, allocations) = std::thread::scope(|scope| {
             let controllers: Vec<_> = controls.into_iter().enumerate().map(|(control, (mut client, key))| {
                 let start_gate = &start_gate;

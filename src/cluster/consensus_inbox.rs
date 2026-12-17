@@ -100,6 +100,7 @@ pub(super) struct RequestProgress {
 }
 #[cfg(all(test, feature = "metadata-consensus"))]
 struct ReadTrace {
+    route: Option<&'static str>,
     started: std::time::Instant,
     wall_start: u128,
     admitted_ns: std::sync::atomic::AtomicU64,
@@ -124,8 +125,9 @@ impl RequestProgress {
         }
     }
     #[cfg(all(test, feature = "metadata-consensus"))]
-    pub(super) fn enable_read_trace(&mut self) {
+    pub(super) fn enable_read_trace(&mut self, route: Option<&'static str>) {
         self.read_trace = Some(std::sync::Arc::new(ReadTrace {
+            route,
             started: std::time::Instant::now(),
             wall_start: super::consensus_checkpoint::checkpoint_clock_ns(),
             admitted_ns: std::sync::atomic::AtomicU64::new(0),
@@ -149,11 +151,18 @@ impl RequestProgress {
             let admitted = trace.admitted_ns.load(std::sync::atomic::Ordering::Relaxed);
             let confirmed = trace.confirmed_ns.load(std::sync::atomic::Ordering::Relaxed);
             if admitted > 0 && confirmed >= admitted {
+                let confirmation = confirmed - admitted;
+                let dispatch = (trace.started.elapsed().as_nanos() as u64).saturating_sub(confirmed);
+                if let Some(route) = trace.route {
+                    eprintln!(
+                        "NATIVE_METADATA_ROUTE_TRACE route={route} wall_ns={} queue_ns={admitted} confirmation_ns={confirmation} dispatch_ns={dispatch}",
+                        trace.wall_start,
+                    );
+                    return;
+                }
                 eprintln!(
-                    "NATIVE_METADATA_READ_TRACE {} {admitted} {} {}",
+                    "NATIVE_METADATA_READ_TRACE {} {admitted} {confirmation} {dispatch}",
                     trace.wall_start,
-                    confirmed - admitted,
-                    (trace.started.elapsed().as_nanos() as u64).saturating_sub(confirmed),
                 );
             }
         }
