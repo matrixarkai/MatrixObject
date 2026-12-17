@@ -16,6 +16,7 @@ struct Job {
     wire_bytes: usize,
     reply: ReplyTarget,
     offer: Option<Offer>,
+    coalescing_deadline: Option<std::time::Instant>,
     #[cfg(test)]
     offered_at: Option<std::time::Instant>,
 }
@@ -52,6 +53,7 @@ pub(super) struct Committer {
     offered_requests: Arc<AtomicUsize>,
     sender: Option<SyncSender<Job>>,
     worker: Option<JoinHandle<()>>,
+    ownership_dwell: std::time::Duration,
     max_payload_bytes: usize,
 }
 
@@ -160,7 +162,6 @@ impl Committer {
             .name("star-journal-sync".into())
             .spawn(move || run(
                 receiver, worker_replica, worker_writer, max_payload_bytes,
-                ownership_dwell,
             ))?;
         Ok(Arc::new(Self {
             replica,
@@ -168,6 +169,7 @@ impl Committer {
             offered_requests,
             sender: Some(sender),
             worker: Some(worker),
+            ownership_dwell,
             max_payload_bytes,
         }))
     }
@@ -228,6 +230,7 @@ impl Committer {
                                 wire_bytes,
                                 reply: ReplyTarget::Inline,
                                 offer: None,
+                                coalescing_deadline: None,
                                 #[cfg(test)]
                                 offered_at: None,
                             };
@@ -283,6 +286,7 @@ impl Committer {
         }
         let offer = Offer::new(&self.offered_requests);
         let (reply, receive) = mpsc::sync_channel(1);
+        let coalescing_deadline = self.coalescing_deadline(&request);
         self.sender
             .as_ref()
             .unwrap()
@@ -292,6 +296,7 @@ impl Committer {
                 wire_bytes,
                 reply: ReplyTarget::Channel(reply),
                 offer: Some(offer),
+                coalescing_deadline,
                 #[cfg(test)]
                 offered_at,
             })
@@ -299,6 +304,11 @@ impl Committer {
         receive.recv().map_err(|_| {
             self.stopped("replica journal worker stopped before confirming persistence")
         })?
+    }
+
+    fn coalescing_deadline(&self, request: &ReplicaRequest) -> Option<std::time::Instant> {
+        (!self.ownership_dwell.is_zero() && fresh_create(request).is_some())
+            .then(|| std::time::Instant::now() + self.ownership_dwell)
     }
 
     /// Submit without waiting for durability; the callback runs only after sync.
@@ -329,6 +339,7 @@ impl Committer {
         #[cfg(test)]
         let offered_at = fresh_create(&request).and_then(|_| trace_durability_start());
         let job = Job {
+            coalescing_deadline: self.coalescing_deadline(&request),
             request: Some(request),
             result: None,
             wire_bytes,
@@ -409,7 +420,6 @@ fn run(
     replica: Arc<Mutex<NodeReplica>>,
     writer: Arc<Mutex<()>>,
     max_payload_bytes: usize,
-    ownership_dwell: std::time::Duration,
 ) {
     let mut pending = None;
     let mut jobs = Vec::with_capacity(MAX_GROUP_REQUESTS);
@@ -419,16 +429,15 @@ fn run(
             Some(job) => job,
             None => return,
         };
-        let buffered = if !ownership_dwell.is_zero()
-            && first.request.as_ref().and_then(fresh_create).is_some()
-        {
-            // A queued fresh create can share its sync with the next arrival.
-            // Idle synchronous writes bypass this worker.
-            // The writer and replica locks remain available during the wait.
-            receiver.recv_timeout(ownership_dwell).ok()
-        } else {
-            None
-        };
+        // Time already spent in the queue counts toward the batching wait.
+        let buffered = first.coalescing_deadline.and_then(|deadline| {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                None
+            } else {
+                receiver.recv_timeout(remaining).ok()
+            }
+        });
         jobs.push(first);
         let Ok(_writer) = writer.lock() else {
             if let Ok(guard) = replica.lock() {
