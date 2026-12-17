@@ -479,6 +479,24 @@ impl MetaConsensus {
                     progress.enable_read_trace(route);
                 }
             }
+            static TRACE_MUTATIONS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *TRACE_MUTATIONS.get_or_init(|| {
+                std::env::var("MATRIXOBJECT_NATIVE_TRACE_PUBLICATION_MUTATIONS").as_deref()
+                    == Ok("true")
+            }) {
+                use crate::native_object_outcome::native_operation::Operation;
+                if let MetaRequest::NativeObject(command) = &request {
+                    let operation = match &command.operation {
+                        Some(Operation::Begin(_)) => Some("begin"),
+                        Some(Operation::Extend(_)) => Some("extend"),
+                        Some(Operation::Publish(_)) => Some("publish"),
+                        _ => None,
+                    };
+                    if let Some(operation) = operation {
+                        progress.enable_mutation_trace(operation);
+                    }
+                }
+            }
             progress
         };
         let (reply, rx) = mpsc::sync_channel(1);
@@ -497,7 +515,7 @@ impl MetaConsensus {
         let result = progress.wait_observed(&rx, self.timeout, "metadata", Some(&self.progress));
         #[cfg(test)]
         if result.is_ok() {
-            progress.report_read_trace();
+            progress.report_trace();
         }
         result
     }
@@ -671,7 +689,7 @@ fn run(
                     for request in reads.drain(..) {
                         #[cfg(test)]
                         if matches!(result, Ok(true)) {
-                            request.progress.read_confirmed();
+                            request.progress.trace_work_ready();
                         }
                         if matches!(
                             &request.request,
@@ -972,6 +990,10 @@ fn apply_committed(
     id: LogId,
     frame: &[u8],
 ) -> Result<(), RaftError> {
+    #[cfg(test)]
+    if let Some(pending) = pending.front().filter(|pending| pending.id == id) {
+        pending.request.progress.mutation_apply_started();
+    }
     if !frame.is_empty() {
         let (version, body) = committed_entry(frame)
             .ok_or_else(|| RaftError::Storage("invalid metadata consensus entry".into()))?;
@@ -1795,6 +1817,8 @@ fn prepare_batch(
             }
         }
         payloads.push(entry.encode_to_vec());
+        #[cfg(test)]
+        request.progress.trace_work_ready();
         prepared.push((request, reply));
         bytes += length;
     }

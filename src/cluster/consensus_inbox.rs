@@ -96,15 +96,22 @@ pub(super) struct RequestProgress {
     phase: std::sync::Arc<std::sync::atomic::AtomicU8>,
     read_only: bool,
     #[cfg(all(test, feature = "metadata-consensus"))]
-    read_trace: Option<std::sync::Arc<ReadTrace>>,
+    trace: Option<std::sync::Arc<RequestTrace>>,
 }
 #[cfg(all(test, feature = "metadata-consensus"))]
-struct ReadTrace {
-    route: Option<&'static str>,
+#[derive(Clone, Copy)]
+enum TraceKind {
+    Read(Option<&'static str>),
+    Mutation(&'static str),
+}
+#[cfg(all(test, feature = "metadata-consensus"))]
+struct RequestTrace {
+    kind: TraceKind,
     started: std::time::Instant,
     wall_start: u128,
     admitted_ns: std::sync::atomic::AtomicU64,
     confirmed_ns: std::sync::atomic::AtomicU64,
+    apply_started_ns: std::sync::atomic::AtomicU64,
 }
 #[derive(Clone, Copy)]
 pub(super) enum RequestPhase {
@@ -121,23 +128,34 @@ impl RequestProgress {
             )),
             read_only,
             #[cfg(all(test, feature = "metadata-consensus"))]
-            read_trace: None,
+            trace: None,
         }
     }
     #[cfg(all(test, feature = "metadata-consensus"))]
     pub(super) fn enable_read_trace(&mut self, route: Option<&'static str>) {
-        self.read_trace = Some(std::sync::Arc::new(ReadTrace {
-            route,
+        self.enable_trace(TraceKind::Read(route));
+    }
+
+    #[cfg(all(test, feature = "metadata-consensus"))]
+    pub(super) fn enable_mutation_trace(&mut self, operation: &'static str) {
+        self.enable_trace(TraceKind::Mutation(operation));
+    }
+
+    #[cfg(all(test, feature = "metadata-consensus"))]
+    fn enable_trace(&mut self, kind: TraceKind) {
+        self.trace = Some(std::sync::Arc::new(RequestTrace {
+            kind,
             started: std::time::Instant::now(),
             wall_start: super::consensus_checkpoint::checkpoint_clock_ns(),
             admitted_ns: std::sync::atomic::AtomicU64::new(0),
             confirmed_ns: std::sync::atomic::AtomicU64::new(0),
+            apply_started_ns: std::sync::atomic::AtomicU64::new(0),
         }));
     }
 
     #[cfg(all(test, feature = "metadata-consensus"))]
-    pub(super) fn read_confirmed(&self) {
-        if let Some(trace) = &self.read_trace {
+    pub(super) fn trace_work_ready(&self) {
+        if let Some(trace) = &self.trace {
             trace.confirmed_ns.store(
                 trace.started.elapsed().as_nanos() as u64,
                 std::sync::atomic::Ordering::Relaxed,
@@ -146,35 +164,60 @@ impl RequestProgress {
     }
 
     #[cfg(all(test, feature = "metadata-consensus"))]
-    pub(super) fn report_read_trace(&self) {
-        if let Some(trace) = &self.read_trace {
+    pub(super) fn mutation_apply_started(&self) {
+        if let Some(trace) = &self.trace {
+            trace.apply_started_ns.store(
+                trace.started.elapsed().as_nanos() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+    }
+
+    #[cfg(all(test, feature = "metadata-consensus"))]
+    pub(super) fn report_trace(&self) {
+        if let Some(trace) = &self.trace {
             let admitted = trace.admitted_ns.load(std::sync::atomic::Ordering::Relaxed);
             let confirmed = trace.confirmed_ns.load(std::sync::atomic::Ordering::Relaxed);
             if admitted > 0 && confirmed >= admitted {
                 let confirmation = confirmed - admitted;
                 let dispatch = (trace.started.elapsed().as_nanos() as u64).saturating_sub(confirmed);
-                if let Some(route) = trace.route {
-                    eprintln!(
+                match trace.kind {
+                    TraceKind::Read(Some(route)) => eprintln!(
                         "NATIVE_METADATA_ROUTE_TRACE route={route} wall_ns={} queue_ns={admitted} confirmation_ns={confirmation} dispatch_ns={dispatch}",
                         trace.wall_start,
-                    );
-                    return;
+                    ),
+                    TraceKind::Read(None) => eprintln!(
+                        "NATIVE_METADATA_READ_TRACE {} {admitted} {confirmation} {dispatch}",
+                        trace.wall_start,
+                    ),
+                    TraceKind::Mutation(operation) => {
+                        let applying = trace.apply_started_ns.load(std::sync::atomic::Ordering::Relaxed);
+                        if applying >= confirmed {
+                            let proposal = applying - confirmed;
+                            let apply = dispatch.saturating_sub(proposal);
+                            eprintln!(
+                                "NATIVE_METADATA_MUTATION_TRACE operation={operation} wall_ns={} queue_ns={admitted} preparation_ns={confirmation} proposal_ns={proposal} apply_reply_ns={apply}",
+                                trace.wall_start,
+                            );
+                        }
+                    }
                 }
-                eprintln!(
-                    "NATIVE_METADATA_READ_TRACE {} {admitted} {confirmation} {dispatch}",
-                    trace.wall_start,
-                );
             }
         }
     }
 
     pub(super) fn mark(&self, phase: RequestPhase) {
         #[cfg(all(test, feature = "metadata-consensus"))]
-        if let (RequestPhase::ReadConfirmation, Some(trace)) = (phase, &self.read_trace) {
-            trace.admitted_ns.store(
-                trace.started.elapsed().as_nanos() as u64,
-                std::sync::atomic::Ordering::Relaxed,
-            );
+        if let Some(trace) = &self.trace {
+            if matches!((&trace.kind, phase),
+                (TraceKind::Read(_), RequestPhase::ReadConfirmation)
+                    | (TraceKind::Mutation(_), RequestPhase::Preparing))
+            {
+                trace.admitted_ns.store(
+                    trace.started.elapsed().as_nanos() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
         }
         self.phase
             .store(phase as u8, std::sync::atomic::Ordering::Relaxed);
