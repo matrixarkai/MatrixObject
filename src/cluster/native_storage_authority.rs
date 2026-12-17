@@ -149,11 +149,14 @@ pub(super) struct PendingOwnershipSync {
     files: Arc<OwnershipFiles>,
     anchor: [u8; MAX_ANCHOR],
     anchor_len: usize,
+    registry_synced: bool,
 }
 
 impl PendingOwnershipSync {
     pub(super) fn sync(self) -> io::Result<()> {
-        self.files.registry.sync_all()?;
+        if !self.registry_synced {
+            self.files.registry.sync_all()?;
+        }
         #[cfg(all(target_os = "linux", feature = "replica-server"))]
         {
             static RECYCLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -166,6 +169,23 @@ impl PendingOwnershipSync {
             }
         }
         NativeStorageAuthority::persist_anchor_frame(&self.files.paths, &self.anchor[..self.anchor_len])
+    }
+
+    pub(super) fn start_registry_sync(&self) -> Option<std::thread::JoinHandle<io::Result<()>>> {
+        let files = Arc::clone(&self.files);
+        std::thread::Builder::new()
+            .name("native-ready-registry".into())
+            .spawn(move || files.registry.sync_all())
+            .ok()
+    }
+
+    pub(super) fn finish_registry_sync(
+        &mut self,
+        worker: std::thread::JoinHandle<io::Result<()>>,
+    ) -> io::Result<()> {
+        worker.join().map_err(|_| io::Error::other("ownership registry sync worker stopped"))??;
+        self.registry_synced = true;
+        Ok(())
     }
 }
 
@@ -528,7 +548,12 @@ impl NativeStorageAuthority {
         self.ownership_sync_in_flight = true;
         // The committed owner map is still valid for reads. A second writer must wait.
         self.poisoned = false;
-        Ok(PendingOwnershipSync { files: Arc::clone(&self.files), anchor, anchor_len })
+        Ok(PendingOwnershipSync {
+            files: Arc::clone(&self.files),
+            anchor,
+            anchor_len,
+            registry_synced: false,
+        })
     }
 
     pub(super) fn finish_ownership_sync(

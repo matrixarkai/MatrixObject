@@ -151,6 +151,29 @@ fn ready_sync_failure_preserves_the_previous_recovery_anchor() {
 }
 
 #[test]
+fn a_synced_ready_registry_suffix_requires_anchor_publication() {
+    let directory = Directory::new();
+    let mut authority = NativeStorageAuthority::open(&directory.0).unwrap();
+    let pending = OwnerState::from_wire(&owner()).unwrap();
+    let key = (3, 11);
+    authority.commit_distinct(&[(key, pending)]).unwrap();
+    let reserved_length = authority.anchor.length;
+    let mut ready = authority.prepare_ready_sync(&[(key, pending.ready())]).unwrap();
+    let worker = ready.start_registry_sync().unwrap();
+    ready.finish_registry_sync(worker).unwrap();
+    assert!(authority.files.registry.metadata().unwrap().len() > reserved_length);
+    assert!(authority.authorize(3, 11, 1, [7; 16]).is_err());
+    drop(ready);
+    drop(authority);
+
+    let mut recovered = NativeStorageAuthority::open(&directory.0).unwrap();
+    assert_eq!(recovered.files.registry.metadata().unwrap().len(), reserved_length);
+    assert!(recovered.authorize(3, 11, 1, [7; 16]).is_err());
+    recovered.complete(3, 11).unwrap();
+    recovered.authorize(3, 11, 1, [7; 16]).unwrap();
+}
+
+#[test]
 fn fresh_sealed_batch_commits_distinct_owners_and_preserves_retry_checks() {
     use super::super::log_op::{LogOpRequest, FLAG_CREATE_SEALED};
 
