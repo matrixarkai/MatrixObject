@@ -140,21 +140,31 @@ struct OwnershipFiles {
 }
 
 struct RegistrySyncWorker {
-    requests: Option<mpsc::SyncSender<()>>,
-    results: Mutex<mpsc::Receiver<io::Result<()>>>,
+    requests: Option<mpsc::SyncSender<Option<Arc<Path>>>>,
+    results: Mutex<mpsc::Receiver<RegistrySyncResult>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl RegistrySyncWorker {
     fn new(registry: &File) -> io::Result<Self> {
         let registry = registry.try_clone()?;
-        let (requests, work) = mpsc::sync_channel(1);
+        let (requests, work) = mpsc::sync_channel::<Option<Arc<Path>>>(1);
         let (reply, results) = mpsc::sync_channel(1);
         let thread = std::thread::Builder::new()
             .name("native-ready-registry".into())
             .spawn(move || {
-                while work.recv().is_ok() {
-                    if reply.send(registry.sync_all()).is_err() {
+                while let Ok(directory) = work.recv() {
+                    #[cfg(test)]
+                    let start = directory.as_ref().map(|_| std::time::Instant::now());
+                    let synced = directory.as_deref().map_or(Ok(()), sync_directory);
+                    #[cfg(test)]
+                    let directory_elapsed = start.map(|start| start.elapsed());
+                    let result = synced.and_then(|()| registry.sync_all());
+                    if reply.send(RegistrySyncResult {
+                        result,
+                        #[cfg(test)]
+                        directory_elapsed,
+                    }).is_err() {
                         break;
                     }
                 }
@@ -166,9 +176,9 @@ impl RegistrySyncWorker {
         })
     }
 
-    fn start(&self) -> Option<RegistrySyncInFlight<'_>> {
+    fn start(&self, directory: Option<Arc<Path>>) -> Option<RegistrySyncInFlight<'_>> {
         let results = self.results.lock().ok()?;
-        self.requests.as_ref()?.send(()).ok()?;
+        self.requests.as_ref()?.send(directory).ok()?;
         Some(RegistrySyncInFlight { results: Some(results) })
     }
 }
@@ -183,13 +193,23 @@ impl Drop for RegistrySyncWorker {
 }
 
 pub(super) struct RegistrySyncInFlight<'a> {
-    results: Option<MutexGuard<'a, mpsc::Receiver<io::Result<()>>>>,
+    results: Option<MutexGuard<'a, mpsc::Receiver<RegistrySyncResult>>>,
+}
+
+pub(super) struct RegistrySyncResult {
+    pub(super) result: io::Result<()>,
+    #[cfg(test)]
+    pub(super) directory_elapsed: Option<std::time::Duration>,
 }
 
 impl RegistrySyncInFlight<'_> {
-    pub(super) fn finish(mut self) -> io::Result<()> {
+    pub(super) fn finish(mut self) -> RegistrySyncResult {
         self.results.take().unwrap().recv()
-            .map_err(|_| io::Error::other("ownership registry sync worker stopped"))?
+            .unwrap_or_else(|_| RegistrySyncResult {
+                result: Err(io::Error::other("ownership registry sync worker stopped")),
+                #[cfg(test)]
+                directory_elapsed: None,
+            })
     }
 }
 
@@ -239,11 +259,11 @@ impl PendingOwnershipSync {
         NativeStorageAuthority::persist_anchor_frame(&self.files.paths, &self.anchor[..self.anchor_len])
     }
 
-    pub(super) fn start_registry_sync(&self) -> Option<RegistrySyncInFlight<'_>> {
+    pub(super) fn start_registry_sync(&self, directory: Option<Arc<Path>>) -> Option<RegistrySyncInFlight<'_>> {
         self.files.registry_worker
             .get_or_init(|| RegistrySyncWorker::new(&self.files.registry).ok())
             .as_ref()?
-            .start()
+            .start(directory)
     }
 
     pub(super) fn finish_registry_sync(
