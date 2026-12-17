@@ -809,6 +809,38 @@ pub(super) fn prepare_with_draft(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[cfg(all(target_os = "linux", feature = "metadata-consensus"))]
+    #[test]
+    fn native_outcome_encoding_allocates_only_its_output_buffer() {
+        use crate::cluster::meta_server::native_object_path_tests::allocation_measurement;
+        use crate::native_object_outcome::NativePinRelease;
+        use crate::placement_outcome::PlacementOutcome;
+
+        let outcome = PlacementOutcome {
+            version: 19,
+            before_index: 3,
+            after_index: 4,
+            native: Some(NativeObjectChange {
+                version: 2,
+                now_ms: 100,
+                operation: Some(Operation::ExpirePin(NativePinRelease {
+                    pin_id: 2,
+                    expected_expiry: 100,
+                })),
+                stage_quota: None,
+            }),
+            ..Default::default()
+        };
+        allocation_measurement::start();
+        let payload = outcome.to_payload();
+        let (calls, requested) = allocation_measurement::finish();
+        let payload = payload.unwrap();
+
+        assert_eq!((calls, requested), (1, payload.len() as u64));
+        assert_eq!(PlacementOutcome::from_payload(&payload).unwrap(), outcome);
+    }
+
     pub(crate) fn begin_request(key: &str) -> NativeObjectRequest {
         let header = crate::chunk_manifest::ChunkManifest {
             format_version: crate::initialized_log_manifest::CHUNK_MANIFEST_PHYSICAL_FORMAT,
