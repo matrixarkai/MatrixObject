@@ -22,6 +22,9 @@ on:
         description: Flush restored snapshot before replica startup and compare against undrained restore
         default: true
         type: boolean
+      baseline_commit:
+        description: Optional full commit SHA for a compatible comparison executable
+        type: string
 
 permissions:
   contents: read
@@ -57,6 +60,30 @@ jobs:
           mkdir -p "$RUNNER_TEMP/native-pressure-logs"
           cargo test --release --locked --all-features --lib --no-run --message-format=json \
             > "$RUNNER_TEMP/native-pressure-logs/build.jsonl"
+      - name: Validate the comparison commit
+        if: inputs.baseline_commit != ''
+        env:
+          BASELINE_COMMIT: ${{ inputs.baseline_commit }}
+        run: |
+          if [[ ! "$BASELINE_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Provide a full lowercase Git commit SHA."
+            exit 1
+          fi
+      - uses: actions/checkout@v7
+        if: inputs.baseline_commit != ''
+        with:
+          ref: ${{ inputs.baseline_commit }}
+          path: baseline-source
+          persist-credentials: false
+      - name: Build comparison executable
+        if: inputs.baseline_commit != ''
+        working-directory: baseline-source
+        run: |
+          logs="$RUNNER_TEMP/native-pressure-logs"
+          git rev-parse HEAD > "$logs/baseline-commit"
+          CARGO_TARGET_DIR="$RUNNER_TEMP/baseline-target" \
+            cargo test --release --locked --all-features --lib --no-run --message-format=json \
+            > "$logs/baseline-build.jsonl"
       - name: Run matched comparisons
         env:
           PRESSURE_FILESYSTEM: ${{ inputs.filesystem }}
