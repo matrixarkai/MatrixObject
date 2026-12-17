@@ -173,10 +173,17 @@ impl RegistrySyncWorker {
         let registry = registry.try_clone()?;
         let (requests, work) = mpsc::sync_channel::<RegistrySyncRequest>(1);
         let (reply, results) = mpsc::sync_channel(1);
+        let registry_first = std::env::var("MATRIXOBJECT_REPLICA_READY_REGISTRY_FIRST")
+            .as_deref() == Ok("true");
         let thread = std::thread::Builder::new()
             .name("native-ready-registry".into())
             .spawn(move || {
                 while let Ok(RegistrySyncRequest { directory, last_file }) = work.recv() {
+                    // This suffix is not authoritative until its anchor is published.
+                    // Start its sync while the caller is syncing the other chunk files.
+                    let registry_synced =
+                        (registry_first && (directory.is_some() || last_file.is_some()))
+                            .then(|| sync_registry_data(&registry));
                     #[cfg(test)]
                     let file_start = last_file.as_ref().map(|_| std::time::Instant::now());
                     let file_synced = last_file.as_ref().map_or(Ok(()), |work| (work.syncer)(&work.file));
@@ -187,7 +194,9 @@ impl RegistrySyncWorker {
                     let synced = directory.as_deref().map_or(Ok(()), sync_directory);
                     #[cfg(test)]
                     let directory_elapsed = start.map(|start| start.elapsed());
-                    let result = file_synced.and(synced).and_then(|()| sync_registry_data(&registry));
+                    let result = file_synced.and(synced).and_then(|()| {
+                        registry_synced.unwrap_or_else(|| sync_registry_data(&registry))
+                    });
                     if reply.send(RegistrySyncResult {
                         result,
                         #[cfg(test)]
