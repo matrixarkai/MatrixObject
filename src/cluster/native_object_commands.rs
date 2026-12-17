@@ -497,6 +497,22 @@ pub(super) fn prepare_with_admission(
     now: u64,
     admission: Option<&super::metadata_tenant_admission::Permit>,
 ) -> Result<(crate::placement_outcome::PlacementOutcome, super::MetaReply), ObjectError> {
+    prepare_with_draft(service, groups, request, limit, now, admission)
+        .map(|(outcome, reply, _)| (outcome, reply))
+}
+
+pub(super) fn prepare_with_draft(
+    service: &MatrixMetaService,
+    groups: &super::ChunkGroupCatalog,
+    request: &NativeObjectRequest,
+    limit: usize,
+    now: u64,
+    admission: Option<&super::metadata_tenant_admission::Permit>,
+) -> Result<(
+    crate::placement_outcome::PlacementOutcome,
+    super::MetaReply,
+    crate::native_object_outcome::NativeDraft,
+), ObjectError> {
     request.validate()?;
     enabled(service)?;
     let after = service
@@ -769,10 +785,10 @@ pub(super) fn prepare_with_admission(
     } else {
         None
     };
-    let outcome = NativeObjectChange::decide_with_quota(service, operation, now, quota)?;
+    let (outcome, draft) = NativeObjectChange::decide_with_draft(service, operation, now, quota)?;
     // Admission must reject an oversized answer before the mutation enters a journal or Raft.
     super::message::check_reply_size(result.encoded_len(), limit)?;
-    Ok((outcome, super::MetaReply::NativeObject(result)))
+    Ok((outcome, super::MetaReply::NativeObject(result), draft))
 }
 
 #[cfg(test)]

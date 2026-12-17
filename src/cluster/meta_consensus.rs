@@ -1503,7 +1503,7 @@ fn propose_batch_with(
 fn apply_prepared(
     service: &mut MatrixMetaService,
     outcome: &[u8],
-    native: Option<&PlacementOutcome>,
+    native: Option<crate::native_object_outcome::NativeDraft>,
     index: usize,
 ) -> Result<(), ObjectError> {
     #[cfg(test)]
@@ -1516,7 +1516,7 @@ fn apply_prepared(
     }
     let _ = index;
     match native {
-        Some(prepared) => prepared.apply(service),
+        Some(prepared) => prepared.install(service),
         None => PlacementOutcome::from_payload(outcome).and_then(|decoded| decoded.apply(service)),
     }
 }
@@ -1760,7 +1760,7 @@ fn prepare_batch(
         // service before admission, Ready processing, or any client reply.
         if !entry.outcome.is_empty() {
             if let Err(error) =
-                apply_prepared(draft.service, &entry.outcome, native.as_ref(), payloads.len())
+                apply_prepared(draft.service, &entry.outcome, native, payloads.len())
             {
                 // A prepared outcome that does not apply to the draft is THIS request's failure, never the
                 // worker's: it is refused alone, with an error that says nothing was published (so a client
@@ -1797,9 +1797,9 @@ fn prepare(
 struct PreparedOutcome {
     payload: Vec<u8>,
     reply: Option<MetaReply>,
-    // The leader can apply a native outcome to its draft directly after encoding it.
+    // The leader can install the state built during native admission.
     // Committed entries still use the existing canonical decoder on every replica.
-    native: Option<PlacementOutcome>,
+    native: Option<crate::native_object_outcome::NativeDraft>,
 }
 
 fn prepare_with(
@@ -1813,7 +1813,7 @@ fn prepare_with(
     if let MetaRequest::NativeObject(command) = request {
         if !command.is_read() {
             groups.check_request(request)?;
-            let (outcome, reply) = super::native_object_commands::prepare_with_admission(
+            let (outcome, reply, draft) = super::native_object_commands::prepare_with_draft(
                 service,
                 groups,
                 command,
@@ -1824,7 +1824,7 @@ fn prepare_with(
             return Ok(PreparedOutcome {
                 payload: outcome.to_payload()?,
                 reply: Some(reply),
-                native: Some(outcome),
+                native: Some(draft),
             });
         }
     }

@@ -231,7 +231,8 @@ pub mod native_operation {
     }
 }
 use native_operation::Operation;
-struct NativeDraft {
+pub(crate) struct NativeDraft {
+    after: u64,
     state: NativeObjectState,
     publication: Option<crate::chunk_catalog::PreparedChunkPublication>,
     unlink: Option<(Option<crate::ObjectId>, u64)>,
@@ -295,6 +296,16 @@ impl NativeObjectChange {
         now_ms: u64,
         stage_quota: Option<NativeStageQuota>,
     ) -> Result<crate::placement_outcome::PlacementOutcome, ObjectError> {
+        Self::decide_with_draft(service, operation, now_ms, stage_quota)
+            .map(|(outcome, _)| outcome)
+    }
+
+    pub(crate) fn decide_with_draft(
+        service: &MatrixMetaService,
+        operation: Operation,
+        now_ms: u64,
+        stage_quota: Option<NativeStageQuota>,
+    ) -> Result<(crate::placement_outcome::PlacementOutcome, NativeDraft), ObjectError> {
         let before_index = service.placement_commit_index;
         let after_index = before_index
             .checked_add(1)
@@ -305,7 +316,7 @@ impl NativeObjectChange {
             operation: Some(operation),
             stage_quota,
         };
-        change.check(
+        let draft = change.candidate(
             service,
             before_index,
             after_index,
@@ -319,7 +330,7 @@ impl NativeObjectChange {
             ..Default::default()
         };
         outcome.to_payload()?;
-        Ok(outcome)
+        Ok((outcome, draft))
     }
     pub fn validate(&self, before: u64, after: u64) -> Result<(), ObjectError> {
         if !matches!(self.version, 1 | 2)
@@ -605,6 +616,7 @@ impl NativeObjectChange {
             return Err(refused("native tenant stage readers are not activated"));
         }
         let mut draft = NativeDraft {
+            after,
             state: service.native_objects.clone(),
             publication: None,
             unlink: None,
@@ -884,19 +896,27 @@ impl NativeObjectChange {
         before: u64,
         after: u64,
     ) -> Result<(), ObjectError> {
-        let draft = self.candidate(service, before, after, None)?;
-        service.native_objects = draft.state;
-        if let Some(publication) = draft.publication {
+        self.candidate(service, before, after, None)?.install(service)
+    }
+}
+
+impl NativeDraft {
+    pub(crate) fn install(self, service: &mut MatrixMetaService) -> Result<(), ObjectError> {
+        if service.placement_commit_index.checked_add(1) != Some(self.after) {
+            return Err(refused("native draft no longer follows metadata state"));
+        }
+        service.native_objects = self.state;
+        if let Some(publication) = self.publication {
             service.chunk_catalog.install_publication(publication);
         }
-        if let Some((id, revision)) = draft.unlink {
+        if let Some((id, revision)) = self.unlink {
             match id {
                 Some(id) => service.chunk_catalog.restore_entry(&id, None, revision),
                 None => service.chunk_catalog.advance_listing_revision(revision),
             }
         }
-        service.writer_leases = draft.leases;
-        service.placement_commit_index = after;
+        service.writer_leases = self.leases;
+        service.placement_commit_index = self.after;
         service.invalidate_snapshot_export_cache();
         Ok(())
     }
