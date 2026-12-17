@@ -278,10 +278,23 @@ done
 
 dwell=${MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US:-0}
 if [[ "$dwell" != 0 ]]; then
-    leg dwell-off-1 16384 on 0
-    leg dwell-on-1 16384 on "$dwell"
-    leg dwell-on-2 16384 on "$dwell"
-    leg dwell-off-2 16384 on 0
+    # Complete both corpus sizes for each pair before moving to the next pair.
+    for ((pair = 1; pair <= scale_pairs; pair++)); do
+        if ((pair % 2)); then
+            corpora=(128 16384)
+        else
+            corpora=(16384 128)
+        fi
+        for objects in "${corpora[@]}"; do
+            if ((pair % 2)); then
+                leg "dwell-$objects-off-$pair" "$objects" on 0
+                leg "dwell-$objects-on-$pair" "$objects" on "$dwell"
+            else
+                leg "dwell-$objects-on-$pair" "$objects" on "$dwell"
+                leg "dwell-$objects-off-$pair" "$objects" on 0
+            fi
+        done
+    done
 fi
 
 if [[ "${PRESSURE_DRAIN_RESTORE:-false}" == true ]]; then
