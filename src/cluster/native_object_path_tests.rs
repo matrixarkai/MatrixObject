@@ -191,7 +191,10 @@ fn native_object_process_node() {
                 .unwrap_or(1024),
             bootstrap_voters: None,
             peer_tls: None,
-            wal_zero_fill_bytes: None,
+            wal_zero_fill_bytes: std::env::var("MATRIXOBJECT_NATIVE_METADATA_WAL_FILL")
+                .ok()
+                .filter(|value| !value.is_empty())
+                .map(|value| value.parse().expect("invalid benchmark metadata WAL fill")),
         })
         .unwrap();
     println!("NATIVE_READY {}", server.local_addr().unwrap());

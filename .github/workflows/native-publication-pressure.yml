@@ -67,6 +67,10 @@ on:
         default: '2'
         type: choice
         options: ['2', '6']
+      compare_metadata_wal_fill:
+        description: Compare the standard metadata WAL with a zero-filled WAL on the same runner
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -79,6 +83,7 @@ jobs:
       PRESSURE_RATE: ${{ inputs.syncs_per_second }}
       PRESSURE_WORKERS: ${{ inputs.pressure_workers }}
       PRESSURE_SCALE_PAIRS: ${{ inputs.scale_pairs }}
+      PRESSURE_COMPARE_METADATA_WAL_FILL: ${{ inputs.compare_metadata_wal_fill }}
       PRESSURE_DRAIN_RESTORE: ${{ inputs.drain_restore }}
       MATRIXOBJECT_NATIVE_REPLICA_EXECUTORS: '12'
       MATRIXOBJECT_NATIVE_CONCURRENT_PUBLISHERS: '8'
