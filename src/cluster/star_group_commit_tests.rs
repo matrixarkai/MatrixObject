@@ -39,7 +39,7 @@ fn job(request: ReplicaRequest, wire_bytes: usize) -> (Job, Receiver<ResultReply
 }
 
 #[test]
-fn buffered_offer_keeps_its_place_when_it_cannot_join_the_batch() {
+fn shared_sync_keeps_buffered_offer_first_when_it_cannot_join_batch() {
     let (first, _) = job(write(1, 0, b"x", 0), 64);
     let (buffered, _) = job(write(2, 0, b"x", 0), 96);
     let (later, _) = job(write(3, 0, b"x", 0), 32);
