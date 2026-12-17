@@ -434,7 +434,21 @@ impl MetaConsensus {
                 if command.read.as_ref().is_some_and(|read| read.kind == 4))
                 && std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_METADATA_READS").is_some()
             {
-                progress.enable_read_trace();
+                progress.enable_read_trace(None);
+            }
+            static TRACE_ROUTES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *TRACE_ROUTES.get_or_init(|| {
+                std::env::var("MATRIXOBJECT_NATIVE_TRACE_PUBLICATION_ROUTES").as_deref() == Ok("true")
+            }) {
+                let route = match &request {
+                    MetaRequest::NativeObject(command)
+                        if command.read.as_ref().is_some_and(|read| read.kind == 7) => Some("placement"),
+                    MetaRequest::ReadChunkRoute { .. } => Some("group"),
+                    _ => None,
+                };
+                if route.is_some() {
+                    progress.enable_read_trace(route);
+                }
             }
             progress
         };
