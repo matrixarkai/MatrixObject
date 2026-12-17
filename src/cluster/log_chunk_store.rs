@@ -296,10 +296,22 @@ impl LogChunkStore {
         self.sealed_by_age.len()
     }
 
-    fn touch_sealed(&mut self, key: (u64, u64)) {
-        self.tick += 1;
-        if let Some(previous) = self.used.insert(key, self.tick) {
-            self.sealed_by_age.remove(&(previous, key));
+    fn touch_sealed(&mut self, key: (u64, u64), insert_missing: bool) {
+        use std::collections::btree_map::Entry;
+
+        match self.used.entry(key) {
+            // The newest handle already has the desired eviction priority.
+            Entry::Occupied(entry) if *entry.get() == self.tick => return,
+            Entry::Occupied(mut entry) => {
+                self.tick += 1;
+                let previous = entry.insert(self.tick);
+                self.sealed_by_age.remove(&(previous, key));
+            }
+            Entry::Vacant(entry) if insert_missing => {
+                self.tick += 1;
+                entry.insert(self.tick);
+            }
+            Entry::Vacant(_) => return,
         }
         self.sealed_by_age.insert((self.tick, key));
     }
@@ -501,11 +513,11 @@ impl LogChunkStore {
             }
             self.chunks.insert(key, opened);
             if sealed {
-                self.touch_sealed(key);
+                self.touch_sealed(key, true);
                 self.trim_sealed(Some(key));
             }
-        } else if self.used.contains_key(&key) {
-            self.touch_sealed(key);
+        } else {
+            self.touch_sealed(key, false);
         }
         self.claim_directory()?;
         let chunk = self.chunks.get_mut(&key).expect("opened log chunk exists");
@@ -920,7 +932,7 @@ impl LogChunkStore {
             && !self.used.contains_key(&key)
             && self.chunks.get(&key).is_some_and(|chunk| chunk.sealed().is_some())
         {
-            self.touch_sealed(key);
+            self.touch_sealed(key, true);
         }
         let mut reply = reply?;
         if request.version==5 {
