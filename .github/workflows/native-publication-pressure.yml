@@ -14,7 +14,7 @@ on:
         type: choice
         options: [ext4, runner-root]
       ownership_dwell_us:
-        description: Coalescing delay when fresh writes are already queued
+        description: Maximum coalescing wait for another offered write
         default: '0'
         type: choice
         options: ['0', '75', '500']

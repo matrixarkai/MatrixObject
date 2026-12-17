@@ -364,13 +364,14 @@ impl Drop for Committer {
 
 fn collect_ready(
     receiver: &Receiver<Job>,
+    mut buffered: Option<Job>,
     jobs: &mut Vec<Job>,
     max_payload_bytes: usize,
 ) -> Option<Job> {
     let mut bytes = jobs[0].wire_bytes;
     let mut mutations = mutation_count(jobs[0].request.as_ref().unwrap());
     while jobs.len() < MAX_GROUP_REQUESTS {
-        let Ok(job) = receiver.try_recv() else {
+        let Some(job) = buffered.take().or_else(|| receiver.try_recv().ok()) else {
             break;
         };
         let next_mutations =
@@ -420,14 +421,16 @@ fn run(
             Some(job) => job,
             None => return,
         };
-        if !ownership_dwell.is_zero()
+        let buffered = if !ownership_dwell.is_zero()
             && offered_requests.load(Ordering::Acquire) > 1
             && first.request.as_ref().and_then(fresh_create).is_some()
         {
-            // Allow a short coalescing delay only when another request is
-            // already offered. Keep the replica lock available during the delay.
-            std::thread::sleep(ownership_dwell);
-        }
+            // Stop waiting as soon as the already offered request arrives.
+            // The writer and replica locks remain available during the wait.
+            receiver.recv_timeout(ownership_dwell).ok()
+        } else {
+            None
+        };
         jobs.push(first);
         let Ok(_writer) = writer.lock() else {
             if let Ok(guard) = replica.lock() {
@@ -443,7 +446,7 @@ fn run(
             |jobs| {
                 // Requests offered while the previous owner held the state lock
                 // can share this synchronization. Collection never waits for arrivals.
-                pending = collect_ready(&receiver, jobs, max_payload_bytes);
+                pending = collect_ready(&receiver, buffered, jobs, max_payload_bytes);
             },
             finish_deferred_journal,
         );
