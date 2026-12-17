@@ -2683,6 +2683,8 @@ jobs:
           set -euo pipefail
           cargo test --locked --lib log_chunk::resident_tests:: -- --test-threads=1 2>&1 | tee /tmp/resident-tail-blocks.log
           grep -q '^test result: ok. 4 passed; 0 failed; 0 ignored;' /tmp/resident-tail-blocks.log
+          cargo test --locked --features metadata-consensus --lib log_chunk::resident_tests::fresh_sealed_extent_index_does_not_allocate -- --exact --test-threads=1 2>&1 | tee /tmp/sealed-extent-allocations.log
+          grep -q '^test result: ok. 1 passed; 0 failed; 0 ignored;' /tmp/sealed-extent-allocations.log
       - name: physical storage authority and recovery
         run: |
           set -euo pipefail

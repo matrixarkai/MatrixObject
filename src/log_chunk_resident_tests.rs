@@ -30,6 +30,32 @@ fn read(chunk: &LogChunk, offset: u64, len: usize) -> Vec<u8> {
         .unwrap();
     out
 }
+
+#[cfg(all(target_os = "linux", feature = "metadata-consensus", feature = "replica-server"))]
+#[test]
+fn fresh_sealed_extent_index_does_not_allocate() {
+    use crate::cluster::meta_server::native_object_path_tests::allocation_measurement;
+
+    let fixture = Fixture::new();
+    let path = fixture.file();
+    let mut chunk = LogChunk::open(&path, 1, 1024).unwrap();
+    let payload = [7; 64];
+    allocation_measurement::start();
+    let result = chunk.prepare_fresh_publication_seal(1, [1; 16], &payload, [2; 16]);
+    let (calls, _) = allocation_measurement::finish();
+
+    result.unwrap();
+    assert_eq!(calls, 0);
+    assert_eq!(chunk.extent_count(), 1);
+    assert!(matches!(&chunk.extents, ExtentIndex::Single(_)));
+    chunk.sync().unwrap();
+    drop(chunk);
+
+    let reopened = LogChunk::open(&path, 1, 1024).unwrap();
+    assert!(matches!(&reopened.extents, ExtentIndex::Single(_)));
+    assert_eq!(read(&reopened, 0, payload.len()), payload);
+}
+
 #[test]
 fn record_cache_repoints_evicted_slots_and_preserves_byte_lru_order() {
     use std::{path::Path, sync::Arc};
