@@ -504,7 +504,9 @@ pub(super) fn prepare_with_admission(
 pub(super) struct PreparedNativeMutation {
     pub(super) outcome: crate::placement_outcome::PlacementOutcome,
     pub(super) reply: super::MetaReply,
+    #[cfg(feature = "metadata-consensus")]
     pub(super) draft: crate::native_object_outcome::NativeDraft,
+    #[cfg(feature = "metadata-consensus")]
     pub(super) payload: Vec<u8>,
 }
 
@@ -792,10 +794,14 @@ pub(super) fn prepare_with_draft(
     let payload = outcome.to_payload()?;
     // Admission must reject an oversized answer before the mutation enters a journal or Raft.
     super::message::check_reply_size(result.encoded_len(), limit)?;
+    #[cfg(not(feature = "metadata-consensus"))]
+    drop((draft, payload));
     Ok(PreparedNativeMutation {
         outcome,
         reply: super::MetaReply::NativeObject(result),
+        #[cfg(feature = "metadata-consensus")]
         draft,
+        #[cfg(feature = "metadata-consensus")]
         payload,
     })
 }
