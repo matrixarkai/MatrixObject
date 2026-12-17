@@ -510,6 +510,7 @@ fn run(
     let mut checkpoint_wait_started = Instant::now();
     let mut pending: VecDeque<Pending> = VecDeque::new();
     let mut queued = VecDeque::new();
+    let mut writes = VecDeque::new();
     let mut pending_read = None;
     let mut reads = Vec::new();
     let applied_term = Cell::new(0);
@@ -808,7 +809,6 @@ fn run(
                     }
                 } else {
                     // A later write must not pass reads already admitted to this queue.
-                    let mut writes = VecDeque::new();
                     while queued.front().is_some_and(|r| !read_only(&r.request) && !matches!(r.request, MetaRequest::Membership(_) | MetaRequest::ChunkCatalog(_) | MetaRequest::PublishChunkManifest(_))) {
                         writes.push_back(queued.pop_front().unwrap());
                     }
@@ -817,7 +817,8 @@ fn run(
                         Some(&liveness),
                     )?;
                     writes.append(&mut queued);
-                    queued = writes;
+                    // Retain the emptied queue as scratch for the next write batch.
+                    std::mem::swap(&mut queued, &mut writes);
                 }
             }
         }
