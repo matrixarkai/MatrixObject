@@ -50,6 +50,35 @@ fn reservation_and_ready_identity_survive_reopen() {
     assert!(a.authorize(3, 11, 1, [8; 16]).is_err());
 }
 
+#[cfg(all(target_os = "linux", feature = "replica-server"))]
+#[test]
+fn recycled_anchor_preserves_the_committed_prefix_and_reuses_both_files() {
+    use std::os::unix::fs::MetadataExt;
+
+    let directory = Directory::new();
+    let mut authority = NativeStorageAuthority::open(&directory.0).unwrap();
+    let paths = &authority.files.paths;
+    let original_inode = std::fs::metadata(&paths.published).unwrap().ino();
+    let pending = OwnerState::from_wire(&owner()).unwrap();
+    let key = (3, 11);
+    for transition in [pending, pending.ready()] {
+        let changes = [(key, transition)];
+        let prepared = authority.prepare_ownership_sync(&changes).unwrap();
+        prepared.files.registry.sync_all().unwrap();
+        let synced = NativeStorageAuthority::recycle_anchor_frame(
+            &prepared.files.paths, &prepared.anchor[..prepared.anchor_len],
+        );
+        authority.finish_ownership_sync(&changes, synced).unwrap();
+    }
+    assert_eq!(std::fs::metadata(&authority.files.paths.published).unwrap().ino(), original_inode);
+    std::fs::write(&authority.files.paths.pending, b"incomplete frame").unwrap();
+    drop(authority);
+
+    let recovered = NativeStorageAuthority::open(&directory.0).unwrap();
+    assert_eq!(recovered.anchor.sequence, 2);
+    recovered.authorize(3, 11, 1, [7; 16]).unwrap();
+}
+
 #[test]
 fn an_unpublished_ownership_batch_recovers_to_the_previous_anchor() {
     let directory = Directory::new();
@@ -234,6 +263,9 @@ fn native_batch_fences_pending_chunks_while_committed_probes_can_run() {
         .unwrap()
         .unwrap();
     let pending = AnchorPaths::new(NativeStorageAuthority::path(&directory.0)).pending;
+    if let Err(error) = std::fs::remove_file(&pending) {
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
     std::fs::create_dir(&pending).unwrap();
     let synced = reservation.sync();
     assert!(synced.is_err());
