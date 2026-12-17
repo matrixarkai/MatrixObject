@@ -189,6 +189,9 @@ fn sealed_chunks_are_closed_to_stay_inside_their_limit_and_reopened_while_tails_
     assert_eq!(store.open_sealed(), 1);
     assert!(store.is_open(1, 3), "the tail stays open");
     assert!(store.is_open(1, 2) && !store.is_open(1, 1));
+    let newest = store.tick;
+    assert_eq!(read(&mut store, 2, 0, 800).unwrap(), payload(2, 800));
+    assert_eq!(store.tick, newest);
     // a closed sealed chunk is reopened when it is read, and the other one closes in its place
     assert_eq!(read(&mut store, 1, 0, 800).unwrap(), payload(1, 800));
     assert_eq!(store.open_sealed(), 1);
