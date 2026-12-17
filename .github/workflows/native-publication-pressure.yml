@@ -1,4 +1,5 @@
 name: Native publication disk pressure
+run-name: Native pressure / ${{ inputs.filesystem }} / ${{ inputs.syncs_per_second }} syncs / ${{ inputs.ownership_dwell_us }} us dwell
 on:
   workflow_dispatch:
     inputs:
@@ -7,6 +8,16 @@ on:
         default: '150'
         type: choice
         options: ['150', '200']
+      filesystem:
+        description: Filesystem for replicas and background writes
+        default: ext4
+        type: choice
+        options: [ext4, runner-root]
+      ownership_dwell_us:
+        description: Coalescing delay when fresh writes are already queued
+        default: '0'
+        type: choice
+        options: ['0', '500']
 
 permissions:
   contents: read
@@ -28,7 +39,7 @@ jobs:
       MATRIXOBJECT_NATIVE_PREFILL_REPLICA_TIMEOUT_MS: '5000'
       MATRIXOBJECT_NATIVE_PUBLISHER_REPLICA_TIMEOUT_MS: '10000'
       MATRIXOBJECT_REPLICA_RECYCLE_OWNERSHIP_ANCHOR: 'true'
-      MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US: '0'
+      MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US: ${{ inputs.ownership_dwell_us }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -42,7 +53,23 @@ jobs:
           cargo test --release --locked --all-features --lib --no-run --message-format=json \
             > "$RUNNER_TEMP/native-pressure-logs/build.jsonl"
       - name: Run matched comparisons
-        run: bash scripts/measure-native-pressure.sh
+        env:
+          PRESSURE_FILESYSTEM: ${{ inputs.filesystem }}
+        run: |
+          if [[ "$PRESSURE_FILESYSTEM" == runner-root ]]; then
+            bash scripts/measure-native-pressure.sh
+            exit
+          fi
+
+          volume=$(mktemp -d "$RUNNER_TEMP/native-pressure-volume.XXXXXX")
+          trap 'if mountpoint -q "$volume/mount"; then sudo umount "$volume/mount"; fi' EXIT
+          mkdir "$volume/mount"
+          fallocate -l 4G "$volume/ext4.img"
+          mkfs.ext4 -q -F "$volume/ext4.img"
+          sudo mount -o loop,data=ordered,barrier=1 "$volume/ext4.img" "$volume/mount"
+          sudo chown "$(id -u):$(id -g)" "$volume/mount"
+          export NATIVE_PRESSURE_SCRATCH_ROOT="$volume/mount"
+          bash scripts/measure-native-pressure.sh
       - uses: actions/upload-artifact@v7
         if: always()
         with:

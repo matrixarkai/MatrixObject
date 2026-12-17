@@ -2,7 +2,7 @@
 set -euo pipefail
 
 logs="$RUNNER_TEMP/native-pressure-logs"
-scratch=$(mktemp -d "$RUNNER_TEMP/native-pressure.XXXXXX")
+scratch=$(mktemp -d "${NATIVE_PRESSURE_SCRATCH_ROOT:-$RUNNER_TEMP}/native-pressure.XXXXXX")
 seed=$(mktemp -d /dev/shm/native-pressure.XXXXXX)
 pressure_pid=
 cleanup() {
@@ -35,6 +35,7 @@ benchmark=("$binary" measure_concurrent_native_publication --ignored --nocapture
 {
     git rev-parse HEAD
     sha256sum "$binary"
+    printf 'sync_target=%s ownership_dwell_us=%s\n' "$PRESSURE_RATE" "${MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US:-0}"
     findmnt -T "$scratch" -o SOURCE,FSTYPE,OPTIONS
     df -h "$scratch" "$seed"
     nproc
@@ -113,6 +114,7 @@ fi
 
 leg() {
     local label=$1 objects=$2 overlap=$3
+    local dwell=${4:-${MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US:-0}}
     local -a settings=()
     if [[ "$overlap" == on ]]; then
         settings+=(MATRIXOBJECT_REPLICA_OVERLAP_READY_REGISTRY=true)
@@ -120,6 +122,7 @@ leg() {
     env -u MATRIXOBJECT_REPLICA_OVERLAP_READY_REGISTRY "${settings[@]}" \
         TMPDIR="$scratch/restore" MATRIXOBJECT_NATIVE_CONCURRENT_PREFILL_OBJECTS="$objects" \
         MATRIXOBJECT_NATIVE_RESTORE_PREFILL="$scratch/snapshot-$objects" \
+        MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US="$dwell" \
         MATRIXOBJECT_TEST_TRACE_REPLICA_DURABILITY=1 \
         "${benchmark[@]}" 2>&1 | awk \
             -v label="$label" -v device="$device_stats" -v output="$logs/device.log" '
@@ -152,3 +155,11 @@ leg scale-small-1 128 on
 leg scale-large-1 16384 on
 leg scale-large-2 16384 on
 leg scale-small-2 128 on
+
+dwell=${MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US:-0}
+if [[ "$dwell" != 0 ]]; then
+    leg dwell-off-1 16384 on 0
+    leg dwell-on-1 16384 on "$dwell"
+    leg dwell-on-2 16384 on "$dwell"
+    leg dwell-off-2 16384 on 0
+fi
