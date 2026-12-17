@@ -38,6 +38,11 @@ if [[ -f "$logs/baseline-build.jsonl" ]]; then
     baseline_binary=$(benchmark_binary "$logs/baseline-build.jsonl")
 fi
 benchmark_args=(measure_concurrent_native_publication --ignored --nocapture --test-threads=1)
+pressure_workers=${PRESSURE_WORKERS:-2}
+if [[ "$pressure_workers" != 2 && "$pressure_workers" != 4 ]]; then
+    echo 'PRESSURE_WORKERS must be 2 or 4.' >&2
+    exit 1
+fi
 {
     git rev-parse HEAD
     printf 'overlap_last_file=%s\n' "${MATRIXOBJECT_REPLICA_OVERLAP_LAST_FILE:-false}"
@@ -48,6 +53,7 @@ benchmark_args=(measure_concurrent_native_publication --ignored --nocapture --te
     fi
     printf 'sync_target=%s ownership_dwell_us=%s drain_restore=%s\n' "$PRESSURE_RATE" \
         "${MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US:-0}" "${PRESSURE_DRAIN_RESTORE:-false}"
+    printf 'pressure_workers=%s\n' "$pressure_workers"
     printf 'overlap_fresh_directory=%s\n' "${MATRIXOBJECT_REPLICA_OVERLAP_FRESH_DIRECTORY:-false}"
     findmnt -T "$scratch" -o SOURCE,FSTYPE,OPTIONS
     df -h "$scratch" "$seed"
@@ -61,7 +67,7 @@ for objects in 128 16384; do
     grep -F "NATIVE_CONCURRENT_PREFILL_SAVED objects=$objects" "$logs/seed-$objects.log"
 done
 
-python3 -u - "$scratch" "$PRESSURE_RATE" > "$logs/pressure.log" 2>&1 <<'PY' &
+python3 -u - "$scratch" "$PRESSURE_RATE" "$pressure_workers" > "$logs/pressure.log" 2>&1 <<'PY' &
 import concurrent.futures
 import os
 from pathlib import Path
@@ -70,7 +76,10 @@ import threading
 import time
 
 scratch = Path(sys.argv[1])
-interval = 2 / int(sys.argv[2])
+rate = int(sys.argv[2])
+worker_count = int(sys.argv[3])
+interval = worker_count / rate
+start_together = threading.Barrier(worker_count, timeout=20)
 log_lock = threading.Lock()
 
 def write_and_sync(worker):
@@ -78,6 +87,9 @@ def write_and_sync(worker):
     with (scratch / f"load-{worker}").open("w+b") as stream:
         fd = stream.fileno()
         os.posix_fallocate(fd, 0, 64 * len(payload))
+        start_together.wait()
+        if worker_count == 4:
+            time.sleep(worker / rate)
         count = 0
         while True:
             start = time.monotonic()
@@ -91,8 +103,8 @@ def write_and_sync(worker):
                     print(f"{time.monotonic():.6f} worker={worker} completed={count}")
             time.sleep(max(0, interval - (time.monotonic() - start)))
 
-with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-    workers = [pool.submit(write_and_sync, worker) for worker in range(2)]
+with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as pool:
+    workers = [pool.submit(write_and_sync, worker) for worker in range(worker_count)]
     completed, _ = concurrent.futures.wait(workers, return_when=concurrent.futures.FIRST_EXCEPTION)
     for worker in completed:
         try:
@@ -103,8 +115,7 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
 PY
 pressure_pid=$!
 pressure_ready() {
-    grep -Eq '^[0-9]+[.][0-9]+ worker=0 completed=16$' "$logs/pressure.log" &&
-        grep -Eq '^[0-9]+[.][0-9]+ worker=1 completed=16$' "$logs/pressure.log"
+    [[ "$(grep -Ec '^[0-9]+[.][0-9]+ worker=[0-9]+ completed=16$' "$logs/pressure.log")" == "$pressure_workers" ]]
 }
 for attempt in {1..30}; do
     kill -0 "$pressure_pid"
@@ -114,7 +125,7 @@ for attempt in {1..30}; do
     sleep 1
 done
 if ! pressure_ready; then
-    echo "Both background sync workers must complete 16 operations before measuring."
+    echo "All background sync workers must complete 16 operations before measuring."
     exit 1
 fi
 
