@@ -821,7 +821,6 @@ impl NativeObjectClient {
                 (endpoints.map(InlineRouteString::Owned), std::array::from_fn(|_| None), None)
             }
         };
-        let mut requests: [Option<LogOpRequest>; 3] = std::array::from_fn(|_| None);
         let reuse_create_probe = create_capacity.is_some_and(|capacity| data.len() <= capacity)
             && clients.iter().all(Option::is_some);
         let mut identities = [([0; 16], [0; 16]); 3];
@@ -844,16 +843,6 @@ impl NativeObjectClient {
                 clients[i] = Some(RemoteReplicaClient::connect_for_native_control(endpoint.as_ref(), &self.replica)?);
             }
             identities[i] = (root, init);
-            requests[i] = Some(
-                LogOpRequest::initialize_publication(
-                    extent.volume_id,
-                    extent.chunk_id,
-                    binding.chunk_generation,
-                    binding.writer_epoch,
-                    init,
-                )
-                .for_storage(root, init),
-            );
         }
         let identity = AppendIdentity {
             object_incarnation: stage
@@ -913,8 +902,16 @@ impl NativeObjectClient {
         let initializing = started.map(|_| Instant::now());
         {
             let mut pending = std::array::from_fn(|_| None);
-            for (i, (client, request)) in clients.iter_mut().zip(requests).enumerate() {
-                match client.as_mut().unwrap().begin_log_control(&request.unwrap()) {
+            for (i, (client, (root, init))) in clients.iter_mut().zip(identities).enumerate() {
+                let request = LogOpRequest::initialize_publication(
+                    extent.volume_id,
+                    extent.chunk_id,
+                    binding.chunk_generation,
+                    binding.writer_epoch,
+                    init,
+                )
+                .for_storage(root, init);
+                match client.as_mut().unwrap().begin_log_control(&request) {
                     Ok(reply) => pending[i] = Some(reply),
                     Err(error) => initializations[i] = Some(Err(error)),
                 }
