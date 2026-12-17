@@ -1486,7 +1486,12 @@ fn propose_batch_with(
 
 /// Apply the outcome just prepared to the draft, so that the next request is prepared against it.
 /// `index` is the position of the outcome in the batch (the hook below fails one by position in tests).
-fn apply_prepared(service: &mut MatrixMetaService, outcome: &[u8], index: usize) -> Result<(), ObjectError> {
+fn apply_prepared(
+    service: &mut MatrixMetaService,
+    outcome: &[u8],
+    native: Option<&PlacementOutcome>,
+    index: usize,
+) -> Result<(), ObjectError> {
     #[cfg(test)]
     {
         if APPLY_FAULT.with(|fault| fault.get()) == Some(index) {
@@ -1496,7 +1501,10 @@ fn apply_prepared(service: &mut MatrixMetaService, outcome: &[u8], index: usize)
         }
     }
     let _ = index;
-    PlacementOutcome::from_payload(outcome).and_then(|decoded| decoded.apply(service))
+    match native {
+        Some(prepared) => prepared.apply(service),
+        None => PlacementOutcome::from_payload(outcome).and_then(|decoded| decoded.apply(service)),
+    }
 }
 
 #[cfg(test)]
@@ -1710,11 +1718,11 @@ fn prepare_batch(
         } else {
             Ok(())
         };
-        let (outcome, reply) = match admission
+        let (outcome, reply, native) = match admission
             .and_then(|_| prepare_with(draft.service, &request.request, limit, groups, live, request.reply.admission.as_ref()))
         {
-            Ok((outcome, reply)) => (outcome, reply.map(Ok)),
-            Err(error) => (Vec::new(), Some(Err(error))),
+            Ok(prepared) => (prepared.payload, prepared.reply.map(Ok), prepared.native),
+            Err(error) => (Vec::new(), Some(Err(error)), None),
         };
         let entry = Entry {
             chunk_outcome: Vec::new(),
@@ -1737,7 +1745,9 @@ fn prepare_batch(
         // Prepare the next outcome against this prefix, but restore the live
         // service before admission, Ready processing, or any client reply.
         if !entry.outcome.is_empty() {
-            if let Err(error) = apply_prepared(draft.service, &entry.outcome, payloads.len()) {
+            if let Err(error) =
+                apply_prepared(draft.service, &entry.outcome, native.as_ref(), payloads.len())
+            {
                 // A prepared outcome that does not apply to the draft is THIS request's failure, never the
                 // worker's: it is refused alone, with an error that says nothing was published (so a client
                 // may retry), and the batch stops here. The failed apply may have left a partial change in the
@@ -1766,7 +1776,16 @@ fn prepare(
     limit: usize,
     groups: &super::ChunkGroupCatalog,
 ) -> Result<(Vec<u8>, Option<MetaReply>), ObjectError> {
-    prepare_with(service, request, limit, groups, None, None)
+    let prepared = prepare_with(service, request, limit, groups, None, None)?;
+    Ok((prepared.payload, prepared.reply))
+}
+
+struct PreparedOutcome {
+    payload: Vec<u8>,
+    reply: Option<MetaReply>,
+    // The leader can apply a native outcome to its draft directly after encoding it.
+    // Committed entries still use the existing canonical decoder on every replica.
+    native: Option<PlacementOutcome>,
 }
 
 fn prepare_with(
@@ -1776,18 +1795,38 @@ fn prepare_with(
     groups: &super::ChunkGroupCatalog,
     live: Option<&LeaderLiveness>,
     admission: Option<&super::metadata_tenant_admission::Permit>,
-) -> Result<(Vec<u8>, Option<MetaReply>), ObjectError> {
-    let result = prepare_with_inner(service, request, limit, groups, live, admission)?;
+) -> Result<PreparedOutcome, ObjectError> {
+    if let MetaRequest::NativeObject(command) = request {
+        if !command.is_read() {
+            groups.check_request(request)?;
+            let (outcome, reply) = super::native_object_commands::prepare_with_admission(
+                service,
+                groups,
+                command,
+                limit,
+                super::staged_lease_sweeper::now_ms()?,
+                admission,
+            )?;
+            return Ok(PreparedOutcome {
+                payload: outcome.to_payload()?,
+                reply: Some(reply),
+                native: Some(outcome),
+            });
+        }
+    }
+    let (payload, reply) = prepare_with_inner(service, request, limit, groups, live)?;
     if service
         .cluster_features
         .has(crate::cluster_features::FEATURE_NATIVE_OBJECT_STATE)
-        && result
-            .0
-            .starts_with(crate::placement_outcome::PLACEMENT_OUTCOME_MAGIC)
+        && payload.starts_with(crate::placement_outcome::PLACEMENT_OUTCOME_MAGIC)
     {
-        PlacementOutcome::from_payload(&result.0)?.check_legacy_namespace(service)?;
+        PlacementOutcome::from_payload(&payload)?.check_legacy_namespace(service)?;
     }
-    Ok(result)
+    Ok(PreparedOutcome {
+        payload,
+        reply,
+        native: None,
+    })
 }
 fn prepare_with_inner(
     service: &mut MatrixMetaService,
@@ -1795,7 +1834,6 @@ fn prepare_with_inner(
     limit: usize,
     groups: &super::ChunkGroupCatalog,
     live: Option<&LeaderLiveness>,
-    admission: Option<&super::metadata_tenant_admission::Permit>,
 ) -> Result<(Vec<u8>, Option<MetaReply>), ObjectError> {
     let stamped = if matches!(request, MetaRequest::ReportChunkNode { .. }) {
         Some(super::health_report::stamp(request.clone(), service)?)
@@ -1822,12 +1860,6 @@ fn prepare_with_inner(
                     Some(super::features_commands::reply(&service.cluster_features)),
                 ),
             });
-        }
-    }
-    if let MetaRequest::NativeObject(command) = request {
-        if !command.is_read() {
-            let (outcome, reply) = super::native_object_commands::prepare_with_admission(service, groups, command, limit, super::staged_lease_sweeper::now_ms()?, admission)?;
-            return Ok((outcome.to_payload()?, Some(reply)));
         }
     }
     if let MetaRequest::LogChunk(command) = request {
