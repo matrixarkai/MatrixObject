@@ -1197,14 +1197,17 @@ impl PlacementOutcome {
     }
     pub fn to_payload(&self) -> Result<Vec<u8>, ObjectError> {
         self.validate_manifest_binding()?;
-        if self.encoded_len() > LIMIT - 12 {
+        const ENVELOPE_LEN: usize = PLACEMENT_OUTCOME_MAGIC.len() + 8;
+        let encoded_len = self.encoded_len();
+        if encoded_len > LIMIT - ENVELOPE_LEN {
             return Err(invalid("placement outcome exceeds size limit"));
         }
-        let mut bytes = PLACEMENT_OUTCOME_MAGIC.to_vec();
-        self.encode(&mut bytes)
+        let mut payload = Vec::with_capacity(encoded_len + ENVELOPE_LEN);
+        payload.extend_from_slice(PLACEMENT_OUTCOME_MAGIC);
+        self.encode(&mut payload)
             .map_err(|_| invalid("placement outcome encoding failed"))?;
-        bytes.extend_from_slice(&crate::fnv1a64(&bytes).to_be_bytes());
-        Ok(bytes)
+        payload.extend_from_slice(&crate::fnv1a64(&payload).to_be_bytes());
+        Ok(payload)
     }
     pub fn from_payload(bytes: &[u8]) -> Result<Self, ObjectError> {
         if bytes.len() < 12 || bytes.len() > LIMIT || !bytes.starts_with(PLACEMENT_OUTCOME_MAGIC) {
