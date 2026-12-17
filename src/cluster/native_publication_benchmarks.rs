@@ -358,7 +358,7 @@ fn measure_native_publication_during_repair() {
             cluster.report_metadata_worker_trace(&format!("repair_corpus={corpus}"));
         }
         if trace_durability {
-            cluster.report_replica_durability_trace(corpus, &durability_tails);
+            cluster.report_replica_durability_trace(corpus, &durability_tails, None);
         }
     }
 }
@@ -825,7 +825,7 @@ fn measure_concurrent_native_publication() {
                 }
             }
             if trace_durability {
-                cluster.report_replica_durability_trace(starting_objects, &durability_tails);
+                cluster.report_replica_durability_trace(starting_objects, &durability_tails, Some(&ownership_offsets));
             }
         }
         eprintln!(
