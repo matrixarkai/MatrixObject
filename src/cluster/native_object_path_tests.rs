@@ -595,10 +595,23 @@ impl Cluster {
         &self,
         corpus: usize,
         tails: &std::collections::BTreeSet<(u128, u128)>,
+        publication_offsets: Option<&[u64]>,
     ) {
-        for node in &self.data {
-            let log = std::fs::read_to_string(node.root.join("process.stderr")).unwrap();
-            for line in log.lines() {
+        use std::io::{Seek, SeekFrom};
+
+        if let Some(offsets) = publication_offsets {
+            assert_eq!(offsets.len(), self.data.len());
+        }
+        for (index, node) in self.data.iter().enumerate() {
+            let mut log = std::fs::File::open(node.root.join("process.stderr")).unwrap();
+            if let Some(offsets) = publication_offsets {
+                let offset = offsets[index];
+                assert!(log.metadata().unwrap().len() >= offset, "replica log was truncated");
+                log.seek(SeekFrom::Start(offset)).unwrap();
+            }
+            let mut phases = std::collections::BTreeMap::<&str, Vec<u64>>::new();
+            for line in BufReader::new(log).lines() {
+                let line = line.unwrap();
                 let Some((label, event)) = line.split_once(' ') else {
                     continue;
                 };
@@ -611,6 +624,28 @@ impl Cluster {
                 if tails.contains(&(volume, chunk)) {
                     eprintln!("{label}_TAIL corpus={corpus} node={} {event}", node.id);
                 }
+                if publication_offsets.is_some() {
+                    let names: &[&str] = match label {
+                        "NATIVE_REPLICA_DURABILITY" if fields.clone().any(|field| field == "success=true") =>
+                            &["pre_apply_ns", "deferred_sync_ns"],
+                        "NATIVE_FRESH_SYNC" =>
+                            &["reservation_ns", "files_ns", "directory_ns", "ready_ns"],
+                        _ => &[],
+                    };
+                    for (name, value) in fields.filter_map(|field| field.split_once('=')) {
+                        if let Some(&name) = names.iter().find(|&&expected| expected == name) {
+                            phases.entry(name).or_default().push(value.parse().unwrap());
+                        }
+                    }
+                }
+            }
+            for (phase, mut samples) in phases {
+                samples.sort_unstable();
+                let percentile = |p: usize| samples[(samples.len() * p).div_ceil(100) - 1];
+                eprintln!(
+                    "NATIVE_REPLICA_PHASE corpus={corpus} node={} phase={phase} samples={} p50_ns={} p95_ns={}",
+                    node.id, samples.len(), percentile(50), percentile(95),
+                );
             }
         }
     }
