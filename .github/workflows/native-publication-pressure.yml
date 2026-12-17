@@ -29,6 +29,10 @@ on:
         description: Synchronize fresh directory entries while file data syncs
         default: false
         type: boolean
+      overlap_last_file:
+        description: Overlap one fresh file sync with the rest of its batch
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -52,6 +56,7 @@ jobs:
       MATRIXOBJECT_NATIVE_PUBLISHER_REPLICA_TIMEOUT_MS: '10000'
       MATRIXOBJECT_REPLICA_RECYCLE_OWNERSHIP_ANCHOR: 'true'
       MATRIXOBJECT_REPLICA_OVERLAP_FRESH_DIRECTORY: ${{ inputs.overlap_fresh_directory }}
+      MATRIXOBJECT_REPLICA_OVERLAP_LAST_FILE: ${{ inputs.overlap_last_file }}
       MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US: ${{ inputs.ownership_dwell_us }}
     steps:
       - uses: actions/checkout@v7

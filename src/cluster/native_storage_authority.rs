@@ -140,30 +140,47 @@ struct OwnershipFiles {
 }
 
 struct RegistrySyncWorker {
-    requests: Option<mpsc::SyncSender<Option<Arc<Path>>>>,
+    requests: Option<mpsc::SyncSender<RegistrySyncRequest>>,
     results: Mutex<mpsc::Receiver<RegistrySyncResult>>,
     thread: Option<std::thread::JoinHandle<()>>,
+}
+
+pub(super) struct FileSync {
+    pub(super) file: Arc<File>,
+    pub(super) syncer: fn(&File) -> io::Result<()>,
+}
+
+struct RegistrySyncRequest {
+    directory: Option<Arc<Path>>,
+    last_file: Option<FileSync>,
 }
 
 impl RegistrySyncWorker {
     fn new(registry: &File) -> io::Result<Self> {
         let registry = registry.try_clone()?;
-        let (requests, work) = mpsc::sync_channel::<Option<Arc<Path>>>(1);
+        let (requests, work) = mpsc::sync_channel::<RegistrySyncRequest>(1);
         let (reply, results) = mpsc::sync_channel(1);
         let thread = std::thread::Builder::new()
             .name("native-ready-registry".into())
             .spawn(move || {
-                while let Ok(directory) = work.recv() {
+                while let Ok(RegistrySyncRequest { directory, last_file }) = work.recv() {
+                    #[cfg(test)]
+                    let file_start = last_file.as_ref().map(|_| std::time::Instant::now());
+                    let file_synced = last_file.as_ref().map_or(Ok(()), |work| (work.syncer)(&work.file));
+                    #[cfg(test)]
+                    let file_elapsed = file_start.map(|start| start.elapsed());
                     #[cfg(test)]
                     let start = directory.as_ref().map(|_| std::time::Instant::now());
                     let synced = directory.as_deref().map_or(Ok(()), sync_directory);
                     #[cfg(test)]
                     let directory_elapsed = start.map(|start| start.elapsed());
-                    let result = synced.and_then(|()| registry.sync_all());
+                    let result = file_synced.and(synced).and_then(|()| registry.sync_all());
                     if reply.send(RegistrySyncResult {
                         result,
                         #[cfg(test)]
                         directory_elapsed,
+                        #[cfg(test)]
+                        file_elapsed,
                     }).is_err() {
                         break;
                     }
@@ -176,9 +193,9 @@ impl RegistrySyncWorker {
         })
     }
 
-    fn start(&self, directory: Option<Arc<Path>>) -> Option<RegistrySyncInFlight<'_>> {
+    fn start(&self, request: RegistrySyncRequest) -> Option<RegistrySyncInFlight<'_>> {
         let results = self.results.lock().ok()?;
-        self.requests.as_ref()?.send(directory).ok()?;
+        self.requests.as_ref()?.send(request).ok()?;
         Some(RegistrySyncInFlight { results: Some(results) })
     }
 }
@@ -200,6 +217,8 @@ pub(super) struct RegistrySyncResult {
     pub(super) result: io::Result<()>,
     #[cfg(test)]
     pub(super) directory_elapsed: Option<std::time::Duration>,
+    #[cfg(test)]
+    pub(super) file_elapsed: Option<std::time::Duration>,
 }
 
 impl RegistrySyncInFlight<'_> {
@@ -209,6 +228,8 @@ impl RegistrySyncInFlight<'_> {
                 result: Err(io::Error::other("ownership registry sync worker stopped")),
                 #[cfg(test)]
                 directory_elapsed: None,
+                #[cfg(test)]
+                file_elapsed: None,
             })
     }
 }
@@ -259,11 +280,15 @@ impl PendingOwnershipSync {
         NativeStorageAuthority::persist_anchor_frame(&self.files.paths, &self.anchor[..self.anchor_len])
     }
 
-    pub(super) fn start_registry_sync(&self, directory: Option<Arc<Path>>) -> Option<RegistrySyncInFlight<'_>> {
+    pub(super) fn start_registry_sync(
+        &self,
+        directory: Option<Arc<Path>>,
+        last_file: Option<FileSync>,
+    ) -> Option<RegistrySyncInFlight<'_>> {
         self.files.registry_worker
             .get_or_init(|| RegistrySyncWorker::new(&self.files.registry).ok())
             .as_ref()?
-            .start(directory)
+            .start(RegistrySyncRequest { directory, last_file })
     }
 
     pub(super) fn finish_registry_sync(
