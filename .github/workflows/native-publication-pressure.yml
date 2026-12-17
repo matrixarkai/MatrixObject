@@ -54,6 +54,10 @@ on:
         description: Start the ready registry sync before the file and directory syncs on its worker
         default: false
         type: boolean
+      compare_last_file_sync:
+        description: Compare final file sync on the caller and worker at both corpus sizes
+        default: false
+        type: boolean
       compare_registry_first:
         description: Compare registry-first persistence at both corpus sizes on the same runner
         default: false
@@ -118,6 +122,7 @@ jobs:
       MATRIXOBJECT_NATIVE_TRACE_PUBLICATION_MUTATIONS: ${{ inputs.trace_publication_mutations }}
       MATRIXOBJECT_REPLICA_OVERLAP_OWNERSHIP_SYNC: ${{ inputs.overlap_ownership_sync }}
       MATRIXOBJECT_REPLICA_READY_REGISTRY_FIRST: ${{ inputs.ready_registry_first }}
+      PRESSURE_COMPARE_LAST_FILE_SYNC: ${{ inputs.compare_last_file_sync }}
       PRESSURE_COMPARE_REGISTRY_FIRST: ${{ inputs.compare_registry_first }}
       PRESSURE_COMPARE_OWNERSHIP_SYNC: ${{ inputs.compare_ownership_sync }}
       MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US: ${{ inputs.ownership_dwell_us }}
