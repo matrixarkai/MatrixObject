@@ -304,6 +304,24 @@ if [[ "${PRESSURE_DRAIN_RESTORE:-false}" == true ]]; then
     leg drain-off-2 16384 on "$dwell" false
 fi
 
+if [[ "${PRESSURE_COMPARE_REGISTRY_FIRST:-false}" == true ]]; then
+    for ((pair = 1; pair <= scale_pairs; pair++)); do
+        if ((pair % 2)); then
+            corpora=(128 16384)
+            modes=(false true)
+        else
+            corpora=(16384 128)
+            modes=(true false)
+        fi
+        for objects in "${corpora[@]}"; do
+            for registry_first in "${modes[@]}"; do
+                MATRIXOBJECT_REPLICA_READY_REGISTRY_FIRST="$registry_first" \
+                    leg "registry-first-$objects-$registry_first-$pair" "$objects" on "$dwell" true
+            done
+        done
+    done
+fi
+
 if [[ "${PRESSURE_COMPARE_OWNERSHIP_SYNC:-false}" == true ]]; then
     for objects in 128 16384; do
         leg "ownership-$objects-off-1" "$objects" on "$dwell" true "$binary" false
