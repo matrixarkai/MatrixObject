@@ -40,8 +40,13 @@ if [[ -f "$logs/baseline-build.jsonl" ]]; then
 fi
 benchmark_args=(measure_concurrent_native_publication --ignored --nocapture --test-threads=1)
 pressure_workers=${PRESSURE_WORKERS:-2}
+scale_pairs=${PRESSURE_SCALE_PAIRS:-2}
 if [[ "$pressure_workers" != 2 && "$pressure_workers" != 4 ]]; then
     echo 'PRESSURE_WORKERS must be 2 or 4.' >&2
+    exit 1
+fi
+if [[ "$scale_pairs" != 2 && "$scale_pairs" != 6 ]]; then
+    echo 'PRESSURE_SCALE_PAIRS must be 2 or 6.' >&2
     exit 1
 fi
 {
@@ -58,6 +63,7 @@ fi
     printf 'sync_target=%s ownership_dwell_us=%s drain_restore=%s\n' "$PRESSURE_RATE" \
         "${MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US:-0}" "${PRESSURE_DRAIN_RESTORE:-false}"
     printf 'pressure_workers=%s\n' "$pressure_workers"
+    printf 'scale_pairs=%s\n' "$scale_pairs"
     printf 'overlap_fresh_directory=%s\n' "${MATRIXOBJECT_REPLICA_OVERLAP_FRESH_DIRECTORY:-false}"
     findmnt -T "$scratch" -o SOURCE,FSTYPE,OPTIONS
     if [[ "$load_root" != "$scratch" ]]; then
@@ -226,10 +232,15 @@ leg fixed-off-1 16384 off
 leg fixed-on-1 16384 on
 leg fixed-on-2 16384 on
 leg fixed-off-2 16384 off
-leg scale-small-1 128 on
-leg scale-large-1 16384 on
-leg scale-large-2 16384 on
-leg scale-small-2 128 on
+for ((pair = 1; pair <= scale_pairs; pair++)); do
+    if ((pair % 2)); then
+        leg "scale-small-$pair" 128 on
+        leg "scale-large-$pair" 16384 on
+    else
+        leg "scale-large-$pair" 16384 on
+        leg "scale-small-$pair" 128 on
+    fi
+done
 
 dwell=${MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US:-0}
 if [[ "$dwell" != 0 ]]; then
