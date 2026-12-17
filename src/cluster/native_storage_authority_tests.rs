@@ -64,9 +64,17 @@ fn recycled_anchor_preserves_the_committed_prefix_and_reuses_both_files() {
     for transition in [pending, pending.ready()] {
         let changes = [(key, transition)];
         let prepared = authority.prepare_ownership_sync(&changes).unwrap();
-        prepared.files.registry.sync_all().unwrap();
+        let published = std::fs::read(&prepared.files.paths.published).unwrap();
+        let failed = NativeStorageAuthority::recycle_anchor_frame(
+            &prepared.files.paths, &prepared.anchor[..prepared.anchor_len],
+            || Err(io::Error::other("injected registry sync failure")),
+        );
+        assert!(failed.is_err());
+        assert_eq!(std::fs::read(&prepared.files.paths.published).unwrap(), published);
+        let worker = prepared.start_registry_sync(None, None).unwrap();
         let synced = NativeStorageAuthority::recycle_anchor_frame(
             &prepared.files.paths, &prepared.anchor[..prepared.anchor_len],
+            || worker.finish().result,
         );
         authority.finish_ownership_sync(&changes, synced).unwrap();
     }

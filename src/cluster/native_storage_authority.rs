@@ -263,9 +263,20 @@ pub(super) struct PendingOwnershipSync {
 
 impl PendingOwnershipSync {
     pub(super) fn sync(self) -> io::Result<()> {
-        if !self.registry_synced {
+        static OVERLAP: OnceLock<bool> = OnceLock::new();
+        let registry_worker = if !self.registry_synced && *OVERLAP.get_or_init(|| {
+            std::env::var("MATRIXOBJECT_REPLICA_OVERLAP_OWNERSHIP_SYNC").as_deref() == Ok("true")
+        }) {
+            self.start_registry_sync(None, None)
+        } else {
+            None
+        };
+        if !self.registry_synced && registry_worker.is_none() {
             self.files.registry.sync_all()?;
         }
+        // The spare anchor may be synchronized before the registry. Its name
+        // cannot become authoritative until the registry completes.
+        let before_publish = || registry_worker.map_or(Ok(()), |worker| worker.finish().result);
         #[cfg(all(target_os = "linux", feature = "replica-server"))]
         {
             static RECYCLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -273,11 +284,13 @@ impl PendingOwnershipSync {
                 std::env::var("MATRIXOBJECT_REPLICA_RECYCLE_OWNERSHIP_ANCHOR").as_deref() == Ok("true")
             }) {
                 return NativeStorageAuthority::recycle_anchor_frame(
-                    &self.files.paths, &self.anchor[..self.anchor_len],
+                    &self.files.paths, &self.anchor[..self.anchor_len], before_publish,
                 );
             }
         }
-        NativeStorageAuthority::persist_anchor_frame(&self.files.paths, &self.anchor[..self.anchor_len])
+        NativeStorageAuthority::persist_anchor_frame(
+            &self.files.paths, &self.anchor[..self.anchor_len], before_publish,
+        )
     }
 
     pub(super) fn start_registry_sync(
@@ -497,8 +510,8 @@ impl NativeStorageAuthority {
         Ok(anchor)
     }
     fn persist_anchor(paths: &AnchorPaths, anchor: &Anchor) -> io::Result<()> {
-        let (bytes, len) = Self::encode_anchor(anchor)?;
-        Self::persist_anchor_frame(paths, &bytes[..len])
+        let (frame, len) = Self::encode_anchor(anchor)?;
+        Self::persist_anchor_frame(paths, &frame[..len], || Ok(()))
     }
 
     fn encode_anchor(anchor: &Anchor) -> io::Result<([u8; MAX_ANCHOR], usize)> {
@@ -517,21 +530,30 @@ impl NativeStorageAuthority {
         Ok((bytes, payload_end + 32))
     }
 
-    fn persist_anchor_frame(paths: &AnchorPaths, bytes: &[u8]) -> io::Result<()> {
+    fn persist_anchor_frame(
+        paths: &AnchorPaths,
+        frame: &[u8],
+        before_publish: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
         let mut file = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .open(&paths.pending)?;
-        file.write_all(bytes)?;
+        file.write_all(frame)?;
         file.sync_all()?;
         drop(file);
+        before_publish()?;
         std::fs::rename(&paths.pending, &paths.published)?;
         sync_directory(&paths.directory)
     }
 
     #[cfg(all(target_os = "linux", feature = "replica-server"))]
-    fn recycle_anchor_frame(paths: &AnchorPaths, frame: &[u8]) -> io::Result<()> {
+    fn recycle_anchor_frame(
+        paths: &AnchorPaths,
+        frame: &[u8],
+        before_publish: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
@@ -558,6 +580,7 @@ impl NativeStorageAuthority {
         }
         file.sync_all()?;
         drop(file);
+        before_publish()?;
         // Both path buffers are live for the call. The authority's writer
         // owns the unpublished slot until the directory sync completes.
         let exchanged = unsafe {

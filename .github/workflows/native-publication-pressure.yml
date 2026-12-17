@@ -42,6 +42,10 @@ on:
         description: Record metadata queue, quorum confirmation, and dispatch timing for route reads
         default: false
         type: boolean
+      overlap_ownership_sync:
+        description: Synchronize the registry alongside the unpublished ownership anchor
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -68,6 +72,7 @@ jobs:
       MATRIXOBJECT_REPLICA_OVERLAP_FRESH_DIRECTORY: ${{ inputs.overlap_fresh_directory }}
       MATRIXOBJECT_REPLICA_OVERLAP_LAST_FILE: ${{ inputs.overlap_last_file }}
       MATRIXOBJECT_NATIVE_TRACE_PUBLICATION_ROUTES: ${{ inputs.trace_publication_routes }}
+      MATRIXOBJECT_REPLICA_OVERLAP_OWNERSHIP_SYNC: ${{ inputs.overlap_ownership_sync }}
       MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US: ${{ inputs.ownership_dwell_us }}
     steps:
       - uses: actions/checkout@v7
