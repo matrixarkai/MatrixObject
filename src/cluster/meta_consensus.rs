@@ -510,7 +510,8 @@ fn run(
     let mut checkpoint_wait_started = Instant::now();
     let mut pending: VecDeque<Pending> = VecDeque::new();
     let mut queued = VecDeque::new();
-    let mut pending_read: Option<(u64, Vec<Request>)> = None;
+    let mut pending_read = None;
+    let mut reads = Vec::new();
     let applied_term = Cell::new(0);
     let mut recovered = false;
     let mut pending_membership: Option<(LogId, Request)> = None;
@@ -583,7 +584,8 @@ fn run(
                     request.progress.mark(RequestPhase::ReadConfirmation);
                     match peer.begin_read() {
                         Ok(token) => {
-                            pending_read = Some((token, vec![request]));
+                            reads.push(request);
+                            pending_read = Some(token);
                             admitted = true;
                         }
                         Err(error) => {
@@ -617,12 +619,12 @@ fn run(
                 ))));
             }
         }
-        if let Some((token, _)) = &pending_read {
-            match peer.poll_read(*token) {
+        if let Some(token) = pending_read {
+            match peer.poll_read(token) {
                 Ok(false) => {}
                 result => {
-                    let (_, requests) = pending_read.take().unwrap();
-                    for request in requests {
+                    pending_read = None;
+                    for request in reads.drain(..) {
                         #[cfg(test)]
                         if matches!(result, Ok(true)) {
                             request.progress.read_confirmed();
@@ -771,14 +773,16 @@ fn run(
                     } else {
                         request.progress.mark(RequestPhase::ReadConfirmation);
                         match peer.begin_read() {
-                            Ok(token) => pending_read = Some((token, vec![request])),
+                            Ok(token) => {
+                                reads.push(request);
+                                pending_read = Some(token);
+                            }
                             Err(error) => {
                                 request.reply.finish(read_failure(&error));
                             }
                         }
                     }
                 } else if queued.front().is_some_and(|r| read_only(&r.request)) {
-                    let mut reads = Vec::new();
                     while queued.front().is_some_and(|r| read_only(&r.request)) {
                         let request = queued.pop_front().unwrap();
                         if request.deadline <= Instant::now() {
@@ -794,9 +798,9 @@ fn run(
                             request.progress.mark(RequestPhase::ReadConfirmation);
                         }
                         match peer.begin_read() {
-                            Ok(token) => pending_read = Some((token, reads)),
+                            Ok(token) => pending_read = Some(token),
                             Err(error) => {
-                                for request in reads {
+                                for request in reads.drain(..) {
                                     request.reply.finish(read_failure(&error));
                                 }
                             }
