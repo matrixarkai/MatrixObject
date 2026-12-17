@@ -64,6 +64,7 @@ fi
         "${MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US:-0}" "${PRESSURE_DRAIN_RESTORE:-false}"
     printf 'pressure_workers=%s\n' "$pressure_workers"
     printf 'scale_pairs=%s\n' "$scale_pairs"
+    printf 'compare_metadata_wal_fill=%s\n' "${PRESSURE_COMPARE_METADATA_WAL_FILL:-false}"
     printf 'overlap_fresh_directory=%s\n' "${MATRIXOBJECT_REPLICA_OVERLAP_FRESH_DIRECTORY:-false}"
     findmnt -T "$scratch" -o SOURCE,FSTYPE,OPTIONS
     if [[ "$load_root" != "$scratch" ]]; then
@@ -73,11 +74,32 @@ fi
     nproc
 } | tee "$logs/host.log"
 
-for objects in 128 16384; do
+save_prefill() {
+    local objects=$1 suffix=$2 wal_fill=$3
+    local snapshot="$scratch/snapshot-$objects$suffix" log="$logs/seed-$objects$suffix.log"
     TMPDIR="$seed" MATRIXOBJECT_NATIVE_CONCURRENT_PREFILL_OBJECTS="$objects" \
-        MATRIXOBJECT_NATIVE_SAVE_PREFILL="$scratch/snapshot-$objects" \
-        "$binary" "${benchmark_args[@]}" > "$logs/seed-$objects.log" 2>&1
-    grep -F "NATIVE_CONCURRENT_PREFILL_SAVED objects=$objects" "$logs/seed-$objects.log"
+        MATRIXOBJECT_NATIVE_METADATA_WAL_FILL="$wal_fill" \
+        MATRIXOBJECT_NATIVE_SAVE_PREFILL="$snapshot" \
+        "$binary" "${benchmark_args[@]}" > "$log" 2>&1
+    grep -F "NATIVE_CONCURRENT_PREFILL_SAVED objects=$objects" "$log"
+    if [[ "${PRESSURE_COMPARE_METADATA_WAL_FILL:-false}" == true ]]; then
+        local expected=MRPW node wal
+        if [[ -n "$wal_fill" ]]; then expected=MRPZ; fi
+        for node in 1 2 3; do
+            wal="$snapshot/cluster/meta-$node/raft/metadata.peer.wal"
+            if [[ "$(head -c 4 "$wal")" != "$expected" ]]; then
+                printf 'Unexpected metadata WAL format at %s\n' "$wal" >&2
+                return 1
+            fi
+        done
+    fi
+}
+
+for objects in 128 16384; do
+    save_prefill "$objects" '' ''
+    if [[ "${PRESSURE_COMPARE_METADATA_WAL_FILL:-false}" == true ]]; then
+        save_prefill "$objects" -filled 65536
+    fi
 done
 
 python3 -u - "$load_root" "$PRESSURE_RATE" "$pressure_workers" > "$logs/pressure.log" 2>&1 <<'PY' &
@@ -164,6 +186,12 @@ leg() {
     local drain=${5:-${PRESSURE_DRAIN_RESTORE:-false}}
     local executable=${6:-$binary}
     local ownership_overlap=${7:-${MATRIXOBJECT_REPLICA_OVERLAP_OWNERSHIP_SYNC:-false}}
+    local wal_layout=${8:-standard}
+    local wal_fill= snapshot="$scratch/snapshot-$objects"
+    if [[ "$wal_layout" == filled ]]; then
+        wal_fill=65536
+        snapshot+=-filled
+    fi
     local -a settings=()
     if [[ "$overlap" == on ]]; then
         settings+=(MATRIXOBJECT_REPLICA_OVERLAP_READY_REGISTRY=true)
@@ -177,7 +205,8 @@ leg() {
         sync -f -- "$scratch"
         if env -u MATRIXOBJECT_REPLICA_OVERLAP_READY_REGISTRY -u MATRIXOBJECT_NATIVE_DRAIN_PREFILL_RESTORE "${settings[@]}" \
         TMPDIR="$scratch/restore" MATRIXOBJECT_NATIVE_CONCURRENT_PREFILL_OBJECTS="$objects" \
-        MATRIXOBJECT_NATIVE_RESTORE_PREFILL="$scratch/snapshot-$objects" \
+        MATRIXOBJECT_NATIVE_RESTORE_PREFILL="$snapshot" \
+        MATRIXOBJECT_NATIVE_METADATA_WAL_FILL="$wal_fill" \
         MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US="$dwell" \
         MATRIXOBJECT_REPLICA_OVERLAP_OWNERSHIP_SYNC="$ownership_overlap" \
         MATRIXOBJECT_TEST_TRACE_REPLICA_DURABILITY=1 \
@@ -263,6 +292,15 @@ if [[ "${PRESSURE_COMPARE_OWNERSHIP_SYNC:-false}" == true ]]; then
         leg "ownership-$objects-on-1" "$objects" on "$dwell" true "$binary" true
         leg "ownership-$objects-on-2" "$objects" on "$dwell" true "$binary" true
         leg "ownership-$objects-off-2" "$objects" on "$dwell" true "$binary" false
+    done
+fi
+
+if [[ "${PRESSURE_COMPARE_METADATA_WAL_FILL:-false}" == true ]]; then
+    for objects in 128 16384; do
+        leg "wal-$objects-off-1" "$objects" on "$dwell" true "$binary"
+        leg "wal-$objects-on-1" "$objects" on "$dwell" true "$binary" '' filled
+        leg "wal-$objects-on-2" "$objects" on "$dwell" true "$binary" '' filled
+        leg "wal-$objects-off-2" "$objects" on "$dwell" true "$binary"
     done
 fi
 
