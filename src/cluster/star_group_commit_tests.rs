@@ -31,7 +31,7 @@ fn job(request: ReplicaRequest, wire_bytes: usize) -> (Job, Receiver<ResultReply
             result: None,
             wire_bytes,
             reply: ReplyTarget::Channel(reply),
-            _offer: None,
+            offer: None,
             offered_at: None,
         },
         receive,
@@ -856,8 +856,12 @@ fn shared_sync_deferred_admission_groups_more_jobs_than_executors() {
     let mut receivers = Vec::new();
     for index in 1..=16 {
         let (send, receive) = mpsc::sync_channel(1);
+        let offers = Arc::clone(&committer.offered_requests);
         // A single producer can offer all sixteen while the replica lock is busy.
         committer.submit(write(index, 0, b"data", 0), 256, move |result| {
+            if index == 16 {
+                assert_eq!(offers.load(Ordering::Acquire), 0);
+            }
             let _ = send.send(result);
         });
         receivers.push(receive);
@@ -900,7 +904,7 @@ fn shared_sync_deferred_callback_waits_for_sync_and_observes_failure() {
         reply: ReplyTarget::Deferred(Box::new(move |result| {
             let _ = send.send(result);
         })),
-        _offer: None,
+        offer: None,
         offered_at: None,
     }];
     commit_jobs(&fixture.node, &mut jobs, MAX_PAYLOAD_BYTES, |_| {
