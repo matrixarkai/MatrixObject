@@ -151,7 +151,6 @@ impl Committer {
         let writer = Arc::new(Mutex::new(()));
         let worker_writer = Arc::clone(&writer);
         let offered_requests = Arc::new(AtomicUsize::new(0));
-        let worker_offers = Arc::clone(&offered_requests);
         let configured_dwell = std::env::var_os("MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US");
         #[cfg(test)]
         let configured_dwell = configured_dwell
@@ -161,7 +160,7 @@ impl Committer {
             .name("star-journal-sync".into())
             .spawn(move || run(
                 receiver, worker_replica, worker_writer, max_payload_bytes,
-                worker_offers, ownership_dwell,
+                ownership_dwell,
             ))?;
         Ok(Arc::new(Self {
             replica,
@@ -410,7 +409,6 @@ fn run(
     replica: Arc<Mutex<NodeReplica>>,
     writer: Arc<Mutex<()>>,
     max_payload_bytes: usize,
-    offered_requests: Arc<AtomicUsize>,
     ownership_dwell: std::time::Duration,
 ) {
     let mut pending = None;
@@ -422,10 +420,10 @@ fn run(
             None => return,
         };
         let buffered = if !ownership_dwell.is_zero()
-            && offered_requests.load(Ordering::Acquire) > 1
             && first.request.as_ref().and_then(fresh_create).is_some()
         {
-            // Stop waiting as soon as the already offered request arrives.
+            // A queued fresh create can share its sync with the next arrival.
+            // Idle synchronous writes bypass this worker.
             // The writer and replica locks remain available during the wait.
             receiver.recv_timeout(ownership_dwell).ok()
         } else {

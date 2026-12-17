@@ -19,7 +19,7 @@ on:
         type: choice
         options: ['2', '4']
       ownership_dwell_us:
-        description: Maximum coalescing wait for another offered write
+        description: Maximum coalescing wait after a queued fresh create
         default: '0'
         type: choice
         options: ['0', '75', '500']
