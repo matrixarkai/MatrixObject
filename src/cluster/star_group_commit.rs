@@ -15,9 +15,17 @@ struct Job {
     result: Option<ResultReply>,
     wire_bytes: usize,
     reply: ReplyTarget,
-    _offer: Option<Offer>,
+    offer: Option<Offer>,
     #[cfg(test)]
     offered_at: Option<std::time::Instant>,
+}
+
+impl Job {
+    fn finish(self, result: ResultReply) {
+        // The writer still owns the batch, but this job no longer has work queued.
+        drop(self.offer);
+        self.reply.finish(result);
+    }
 }
 
 enum ReplyTarget {
@@ -220,7 +228,7 @@ impl Committer {
                                 result: None,
                                 wire_bytes,
                                 reply: ReplyTarget::Inline,
-                                _offer: None,
+                                offer: None,
                                 #[cfg(test)]
                                 offered_at: None,
                             };
@@ -274,7 +282,7 @@ impl Committer {
                 Err(TryLockError::WouldBlock) => {}
             }
         }
-        let _offer = Offer::new(&self.offered_requests);
+        let offer = Offer::new(&self.offered_requests);
         let (reply, receive) = mpsc::sync_channel(1);
         self.sender
             .as_ref()
@@ -284,7 +292,7 @@ impl Committer {
                 result: None,
                 wire_bytes,
                 reply: ReplyTarget::Channel(reply),
-                _offer: None,
+                offer: Some(offer),
                 #[cfg(test)]
                 offered_at,
             })
@@ -326,14 +334,13 @@ impl Committer {
             result: None,
             wire_bytes,
             reply: ReplyTarget::Deferred(Box::new(reply)),
-            _offer: Some(Offer::new(&self.offered_requests)),
+            offer: Some(Offer::new(&self.offered_requests)),
             #[cfg(test)]
             offered_at,
         };
         if let Err(error) = self.sender.as_ref().unwrap().send(job) {
             error
                 .0
-                .reply
                 .finish(Err(self.stopped("replica journal worker stopped")));
         }
     }
@@ -725,7 +732,7 @@ fn commit_jobs_with_ready(
             Some(message) => Err(ObjectError::Corruption(message.clone())),
             None => job.result.take().unwrap(),
         };
-        job.reply.finish(result);
+        job.finish(result);
     }
     #[cfg(test)]
     if let Some((chunks, jobs, lock, apply, sync, success)) = trace {
