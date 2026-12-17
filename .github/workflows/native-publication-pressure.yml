@@ -13,6 +13,11 @@ on:
         default: ext4
         type: choice
         options: [ext4, runner-root]
+      pressure_workers:
+        description: Concurrent background sync workers sharing the target rate
+        default: '2'
+        type: choice
+        options: ['2', '4']
       ownership_dwell_us:
         description: Maximum coalescing wait for another offered write
         default: '0'
@@ -43,6 +48,7 @@ jobs:
     timeout-minutes: 50
     env:
       PRESSURE_RATE: ${{ inputs.syncs_per_second }}
+      PRESSURE_WORKERS: ${{ inputs.pressure_workers }}
       PRESSURE_DRAIN_RESTORE: ${{ inputs.drain_restore }}
       MATRIXOBJECT_NATIVE_REPLICA_EXECUTORS: '12'
       MATRIXOBJECT_NATIVE_CONCURRENT_PUBLISHERS: '8'
