@@ -40,6 +40,7 @@ fi
 benchmark_args=(measure_concurrent_native_publication --ignored --nocapture --test-threads=1)
 {
     git rev-parse HEAD
+    printf 'overlap_last_file=%s\n' "${MATRIXOBJECT_REPLICA_OVERLAP_LAST_FILE:-false}"
     sha256sum "$binary"
     if [[ -n "$baseline_binary" ]]; then
         printf 'baseline_commit=%s\n' "$(cat "$logs/baseline-commit")"

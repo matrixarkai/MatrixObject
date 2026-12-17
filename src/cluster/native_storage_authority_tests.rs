@@ -159,15 +159,22 @@ fn a_synced_ready_registry_suffix_requires_anchor_publication() {
     authority.commit_distinct(&[(key, pending)]).unwrap();
     let reserved_length = authority.anchor.length;
     let mut ready = authority.prepare_ready_sync(&[(key, pending.ready())]).unwrap();
-    drop(ready.start_registry_sync(None).unwrap());
+    drop(ready.start_registry_sync(None, None).unwrap());
+    let failed_file = FileSync {
+        file: Arc::new(authority.files.registry.try_clone().unwrap()),
+        syncer: |_| Err(io::Error::other("injected file sync failure")),
+    };
+    let failed = ready.start_registry_sync(None, Some(failed_file)).unwrap().finish();
+    assert!(ready.finish_registry_sync(failed.result).is_err());
+    assert!(!ready.registry_synced);
     #[cfg(unix)]
     {
         let missing = Arc::from(directory.0.join("missing").into_boxed_path());
-        let failed = ready.start_registry_sync(Some(missing)).unwrap().finish();
+        let failed = ready.start_registry_sync(Some(missing), None).unwrap().finish();
         assert_eq!(failed.result.unwrap_err().kind(), io::ErrorKind::NotFound);
         assert!(!ready.registry_synced);
     }
-    let synced = ready.start_registry_sync(Some(Arc::from(directory.0.as_path())))
+    let synced = ready.start_registry_sync(Some(Arc::from(directory.0.as_path())), None)
         .unwrap().finish().result;
     ready.finish_registry_sync(synced).unwrap();
     assert!(authority.files.registry.metadata().unwrap().len() > reserved_length);
@@ -272,9 +279,17 @@ fn native_batch_fences_pending_chunks_while_committed_probes_can_run() {
     assert!(store.prepare_fresh_sealed_batch(&[&create(14), &create(15)]).unwrap().is_none());
 
     assert!(store.prepare_fresh_batch_ready_sync(&pending).is_err());
-    pending.sync_files().unwrap();
-    crate::log_chunk::sync_log_directory(&directory.0).unwrap();
-    assert!(store.finish_fresh_sealed_batch(pending).unwrap()
+    let mut ready = store.prepare_fresh_batch_ready_record().unwrap();
+    let last_file = pending.last_file_for_worker().unwrap();
+    let worker = ready.start_registry_sync(Some(Arc::from(directory.0.as_path())), Some(last_file))
+        .unwrap();
+    pending.sync_files(true).unwrap();
+    assert!(store.note_synced_fresh_files(&pending).is_err());
+    let result = worker.finish();
+    ready.finish_registry_sync(result.result).unwrap();
+    pending.finish_worker_file_sync();
+    store.note_synced_fresh_files(&pending).unwrap();
+    assert!(store.finish_fresh_batch_ready_sync(pending, Some(ready.sync())).unwrap()
         .into_iter().all(|reply| reply.unwrap().sealed));
     assert!(store.apply(&probe(12)).unwrap().sealed);
     assert!(store.apply(&create(12)).unwrap().sealed);

@@ -8,7 +8,7 @@
 use super::log_op::{
     LogOpReply, LogOpRequest, FLAG_SEAL_SHA256, OP_APPEND, OP_IDENTITY, OP_READ, OP_SEAL, OP_TAIL, OP_TRUNCATE, OP_INITIALIZE, OP_FENCE, OP_STORAGE,
 };
-use super::native_storage_authority::{OwnerState, PendingOwnershipSync};
+use super::native_storage_authority::{FileSync, OwnerState, PendingOwnershipSync};
 use crate::log_chunk::{LogChunk, LogChunkOpenMode, LogError, RecordCache};
 use crate::ObjectError;
 use std::collections::{BTreeMap, BTreeSet};
@@ -83,12 +83,28 @@ impl PendingFreshBatch {
         !self.files.is_empty()
     }
 
-    pub(super) fn sync_files(&mut self) -> Result<(), ObjectError> {
-        sync_pending(&self.files)?;
-        self.files_synced = true;
+    pub(super) fn last_file_for_worker(&self) -> Option<FileSync> {
+        (self.files.len() > 1).then(|| {
+            let last = self.files.last().unwrap();
+            FileSync {
+                file: Arc::clone(&last.file),
+                syncer: last.syncer,
+            }
+        })
+    }
+
+    pub(super) fn sync_files(&mut self, worker_has_last: bool) -> Result<(), ObjectError> {
+        let count = self.files.len() - usize::from(worker_has_last);
+        sync_pending(&self.files[..count])?;
+        self.files_synced = !worker_has_last;
         Ok(())
     }
+
+    pub(super) fn finish_worker_file_sync(&mut self) {
+        self.files_synced = true;
+    }
 }
+
 
 fn sync_data(file: &File) -> std::io::Result<()> {
     file.sync_data()
@@ -653,7 +669,7 @@ impl LogChunkStore {
             return Ok(None);
         };
         if batch.needs_directory_sync() {
-            let synced = batch.sync_files().and_then(|()| sync_directory(&self.dir)
+            let synced = batch.sync_files(false).and_then(|()| sync_directory(&self.dir)
                 .map_err(|error| ObjectError::Corruption(error.to_string())));
             if let Err(error) = synced {
                 self.abandon_fresh_sealed_batch();
