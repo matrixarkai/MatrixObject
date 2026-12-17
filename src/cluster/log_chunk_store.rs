@@ -95,6 +95,19 @@ impl PendingFreshBatch {
 
     pub(super) fn sync_files(&mut self, worker_has_last: bool) -> Result<(), ObjectError> {
         let count = self.files.len() - usize::from(worker_has_last);
+        #[cfg(target_os = "linux")]
+        if count > 1 {
+            use std::os::fd::AsRawFd;
+
+            // Queue writeback for later files before the first blocking sync.
+            // The advisory requests never replace the durability checks below.
+            for pending in &self.files[1..count] {
+                // The live File owns the descriptor for the whole call.
+                unsafe {
+                    libc::sync_file_range(pending.file.as_raw_fd(), 0, 0, libc::SYNC_FILE_RANGE_WRITE);
+                }
+            }
+        }
         sync_pending(&self.files[..count])?;
         self.files_synced = !worker_has_last;
         Ok(())
