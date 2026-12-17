@@ -52,10 +52,12 @@ import concurrent.futures
 import os
 from pathlib import Path
 import sys
+import threading
 import time
 
 scratch = Path(sys.argv[1])
 interval = 2 / int(sys.argv[2])
+log_lock = threading.Lock()
 
 def write_and_sync(worker):
     payload = os.urandom(64 * 1024)
@@ -71,7 +73,8 @@ def write_and_sync(worker):
             os.fdatasync(fd)
             count += 1
             if count == 1 or count % 16 == 0:
-                print(f"{time.monotonic():.6f} worker={worker} completed={count}")
+                with log_lock:
+                    print(f"{time.monotonic():.6f} worker={worker} completed={count}")
             time.sleep(max(0, interval - (time.monotonic() - start)))
 
 with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
@@ -85,16 +88,21 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             os._exit(1)
 PY
 pressure_pid=$!
+pressure_ready() {
+    grep -Eq '^[0-9]+[.][0-9]+ worker=0 completed=16$' "$logs/pressure.log" &&
+        grep -Eq '^[0-9]+[.][0-9]+ worker=1 completed=16$' "$logs/pressure.log"
+}
 for attempt in {1..30}; do
     kill -0 "$pressure_pid"
-    if grep -q 'worker=0 completed=16$' "$logs/pressure.log" &&
-       grep -q 'worker=1 completed=16$' "$logs/pressure.log"; then
+    if pressure_ready; then
         break
     fi
     sleep 1
 done
-grep -q 'worker=0 completed=16$' "$logs/pressure.log"
-grep -q 'worker=1 completed=16$' "$logs/pressure.log"
+if ! pressure_ready; then
+    echo "Both background sync workers must complete 16 operations before measuring."
+    exit 1
+fi
 
 device=$(findmnt -T "$scratch" -no MAJ:MIN)
 device_stats="/sys/dev/block/$device/stat"
