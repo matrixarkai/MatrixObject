@@ -30,6 +30,7 @@
 //! | `MATRIXOBJECT_REPLICA_THREADS` | `4` | request executors |
 //! | `MATRIXOBJECT_REPLICA_RECYCLE_OWNERSHIP_ANCHOR` | `false` | Linux option to reuse the spare native ownership anchor when the filesystem supports atomic exchange |
 //! | `MATRIXOBJECT_REPLICA_OVERLAP_READY_REGISTRY` | `false` | synchronize the unpublished ready registry alongside fresh chunk storage |
+//! | `MATRIXOBJECT_REPLICA_OVERLAP_FRESH_DIRECTORY` | `false` | synchronize the fresh chunk directory alongside file data when ready-registry overlap is enabled |
 //! | `MATRIXOBJECT_REPLICA_IO_THREADS` | request executors | I/O loops; positive and at most request executors; 128 connection slots and one payload byte budget per loop |
 //! | `MATRIXOBJECT_REPLICA_LOCAL_RECOVERY` | `xor` | `peers` uses a durable journal and configured replica repair instead of a local XOR sidecar |
 //! | `MATRIXOBJECT_REPLICA_MAX_PAYLOAD_BYTES` | `8388608` | largest payload one frame may declare |

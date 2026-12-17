@@ -159,8 +159,16 @@ fn a_synced_ready_registry_suffix_requires_anchor_publication() {
     authority.commit_distinct(&[(key, pending)]).unwrap();
     let reserved_length = authority.anchor.length;
     let mut ready = authority.prepare_ready_sync(&[(key, pending.ready())]).unwrap();
-    drop(ready.start_registry_sync().unwrap());
-    let synced = ready.start_registry_sync().unwrap().finish();
+    drop(ready.start_registry_sync(None).unwrap());
+    #[cfg(unix)]
+    {
+        let missing = Arc::from(directory.0.join("missing").into_boxed_path());
+        let failed = ready.start_registry_sync(Some(missing)).unwrap().finish();
+        assert_eq!(failed.result.unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(!ready.registry_synced);
+    }
+    let synced = ready.start_registry_sync(Some(Arc::from(directory.0.as_path())))
+        .unwrap().finish().result;
     ready.finish_registry_sync(synced).unwrap();
     assert!(authority.files.registry.metadata().unwrap().len() > reserved_length);
     assert!(authority.authorize(3, 11, 1, [7; 16]).is_err());

@@ -561,16 +561,30 @@ fn apply_jobs<'a>(
                             None
                         };
                         drop(guard);
-                        let registry_worker = early_ready.as_ref().and_then(|ready| ready.start_registry_sync());
+                        static OVERLAP_DIRECTORY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                        let overlap_directory = early_ready.is_some() && *OVERLAP_DIRECTORY.get_or_init(|| {
+                            std::env::var("MATRIXOBJECT_REPLICA_OVERLAP_FRESH_DIRECTORY").as_deref() == Ok("true")
+                        });
+                        // A ready anchor still requires both syncs. Only their execution overlaps.
+                        let registry_worker = early_ready.as_ref().and_then(|ready| {
+                            ready.start_registry_sync(overlap_directory.then(|| Arc::clone(&directory)))
+                        });
+                        let directory_on_worker = overlap_directory && registry_worker.is_some();
                         #[cfg(test)]
                         let files_start = reservation_time.map(|_| std::time::Instant::now());
                         let synced = batch.sync_files();
                         #[cfg(test)]
                         let files_time = files_start.map(|start| start.elapsed());
                         #[cfg(test)]
-                        let directory_start = reservation_time.map(|_| std::time::Instant::now());
-                        let synced = synced.and_then(|()| sync_directory(&directory)
-                            .map_err(|error| ObjectError::Corruption(error.to_string())));
+                        let directory_start = reservation_time
+                            .filter(|_| !directory_on_worker)
+                            .map(|_| std::time::Instant::now());
+                        let synced = if directory_on_worker {
+                            synced
+                        } else {
+                            synced.and_then(|()| sync_directory(&directory)
+                                .map_err(|error| ObjectError::Corruption(error.to_string())))
+                        };
                         #[cfg(test)]
                         let directory_time = directory_start.map(|start| start.elapsed());
                         #[cfg(test)]
@@ -578,8 +592,14 @@ fn apply_jobs<'a>(
                             .filter(|_| registry_worker.is_some())
                             .map(|_| std::time::Instant::now());
                         let registry_result = registry_worker.map(|worker| worker.finish());
+                        #[cfg(test)]
+                        let directory_time = if directory_on_worker {
+                            registry_result.as_ref().and_then(|result| result.directory_elapsed)
+                        } else {
+                            directory_time
+                        };
                         let registry_synced = registry_result.map_or(Ok(()), |result| {
-                            early_ready.as_mut().unwrap().finish_registry_sync(result)
+                            early_ready.as_mut().unwrap().finish_registry_sync(result.result)
                                 .map_err(|error| ObjectError::Corruption(error.to_string()))
                         });
                         #[cfg(test)]

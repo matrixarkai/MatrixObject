@@ -25,6 +25,10 @@ on:
       baseline_commit:
         description: Optional full commit SHA for a compatible comparison executable
         type: string
+      overlap_fresh_directory:
+        description: Synchronize fresh directory entries while file data syncs
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -47,6 +51,7 @@ jobs:
       MATRIXOBJECT_NATIVE_PREFILL_REPLICA_TIMEOUT_MS: '5000'
       MATRIXOBJECT_NATIVE_PUBLISHER_REPLICA_TIMEOUT_MS: '10000'
       MATRIXOBJECT_REPLICA_RECYCLE_OWNERSHIP_ANCHOR: 'true'
+      MATRIXOBJECT_REPLICA_OVERLAP_FRESH_DIRECTORY: ${{ inputs.overlap_fresh_directory }}
       MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US: ${{ inputs.ownership_dwell_us }}
     steps:
       - uses: actions/checkout@v7
