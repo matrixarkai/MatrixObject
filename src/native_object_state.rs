@@ -369,7 +369,7 @@ impl Stage {
                 .sum::<usize>()
             + 128
     }
-    fn extend(&mut self, owned: NativeOwnedChunk) -> Result<(), ObjectError> {
+    fn extend(&mut self, mut owned: NativeOwnedChunk) -> Result<(), ObjectError> {
         let extent = owned
             .extent
             .as_ref()
@@ -409,19 +409,24 @@ impl Stage {
         // without pretending that unpublished bytes already have sealed checksums.
         let mut sample = self.start.header()?.clone();
         sample.length = extent.length;
-        let mut sample_extent = extent.clone();
+        // The temporary manifest owns the supplied records during validation.
+        // Move them back with their original stage coordinates before storing.
+        let mut sample_extent = owned.extent.take().unwrap();
         sample_extent.object_offset = 0;
         sample_extent.flags = CHUNK_FLAG_TAIL;
         sample.extents.push(sample_extent);
-        let mut sample_binding = binding.clone();
-        sample_binding.extent_index = 0;
-        sample
-            .initialized_log
-            .as_mut()
-            .unwrap()
-            .chunks
-            .push(sample_binding);
+        let mut sample_binding = owned.initialization.take().unwrap();
+        let extent_index = std::mem::replace(&mut sample_binding.extent_index, 0);
+        sample.initialized_log.as_mut().unwrap().chunks.push(sample_binding);
         sample.validate()?;
+
+        let mut extent = sample.extents.pop().unwrap();
+        extent.object_offset = self.next_offset;
+        extent.flags = 0;
+        owned.extent = Some(extent);
+        let mut binding = sample.initialized_log.as_mut().unwrap().chunks.pop().unwrap();
+        binding.extent_index = extent_index;
+
         let mut nonces = self.nonces.clone();
         for replica in &binding.replicas {
             if nonces.contains(&replica.initialization) {
@@ -429,6 +434,7 @@ impl Stage {
             }
             nonces.insert(replica.initialization.clone());
         }
+        owned.initialization = Some(binding);
         self.revision = owned.allocation_id;
         self.next_offset = end;
         self.nonces = nonces;
