@@ -46,6 +46,7 @@ fi
 {
     git rev-parse HEAD
     printf 'overlap_last_file=%s\n' "${MATRIXOBJECT_REPLICA_OVERLAP_LAST_FILE:-false}"
+    printf 'overlap_ownership_sync=%s\n' "${MATRIXOBJECT_REPLICA_OVERLAP_OWNERSHIP_SYNC:-false}"
     sha256sum "$binary"
     if [[ -n "$baseline_binary" ]]; then
         printf 'baseline_commit=%s\n' "$(cat "$logs/baseline-commit")"
