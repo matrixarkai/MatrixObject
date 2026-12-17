@@ -106,6 +106,12 @@ jobs:
           mkdir -p "$RUNNER_TEMP/native-pressure-logs"
           cargo test --release --locked --all-features --lib --no-run --message-format=json \
             > "$RUNNER_TEMP/native-pressure-logs/build.jsonl"
+      - name: Verify canonical metadata replay frames
+        run: |
+          set -eo pipefail
+          cargo test --release --locked --all-features --lib committed_metadata_entry_borrows_only_canonical_outcomes -- --test-threads=1 \
+            | tee "$RUNNER_TEMP/native-pressure-logs/metadata-replay-frames.log"
+          grep -q '^test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/native-pressure-logs/metadata-replay-frames.log"
       - name: Verify registry-first recovery
         if: inputs.ready_registry_first
         run: |
