@@ -277,20 +277,6 @@ leg() {
         "$logs/$label.log" | tee -a "$logs/summary.log"
 }
 
-leg fixed-off-1 16384 off
-leg fixed-on-1 16384 on
-leg fixed-on-2 16384 on
-leg fixed-off-2 16384 off
-for ((pair = 1; pair <= scale_pairs; pair++)); do
-    if ((pair % 2)); then
-        leg "scale-small-$pair" 128 off
-        leg "scale-large-$pair" 16384 off
-    else
-        leg "scale-large-$pair" 16384 off
-        leg "scale-small-$pair" 128 off
-    fi
-done
-
 if [[ "$dwell" != "$comparison_dwell" ]]; then
     comparison_label=reference
     if [[ "$comparison_dwell" == 0 ]]; then
@@ -305,21 +291,14 @@ if [[ "$dwell" != "$comparison_dwell" ]]; then
         fi
         for objects in "${corpora[@]}"; do
             if ((pair % 2)); then
-                leg "dwell-$objects-$comparison_label-$pair" "$objects" on "$comparison_dwell"
-                leg "dwell-$objects-on-$pair" "$objects" on "$dwell"
+                leg "dwell-$objects-$comparison_label-$pair" "$objects" off "$comparison_dwell"
+                leg "dwell-$objects-on-$pair" "$objects" off "$dwell"
             else
-                leg "dwell-$objects-on-$pair" "$objects" on "$dwell"
-                leg "dwell-$objects-$comparison_label-$pair" "$objects" on "$comparison_dwell"
+                leg "dwell-$objects-on-$pair" "$objects" off "$dwell"
+                leg "dwell-$objects-$comparison_label-$pair" "$objects" off "$comparison_dwell"
             fi
         done
     done
-fi
-
-if [[ "${PRESSURE_DRAIN_RESTORE:-false}" == true ]]; then
-    leg drain-off-1 16384 on "$dwell" false
-    leg drain-on-1 16384 on "$dwell" true
-    leg drain-on-2 16384 on "$dwell" true
-    leg drain-off-2 16384 on "$dwell" false
 fi
 
 if [[ "${PRESSURE_COMPARE_LAST_FILE_SYNC:-false}" == true ]]; then
