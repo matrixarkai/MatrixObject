@@ -53,6 +53,12 @@ fn metadata_peer_tuning(
         // Keep application batches at the proposal byte limit rather than the cache fallback.
         max_apply_bytes: Some((PACKET_LIMIT / 2) as u64),
         wal_zero_fill_bytes: super::validate_wal_zero_fill_bytes(wal_zero_fill_bytes).map_err(invalid)?,
+        #[cfg(test)]
+        compact_commit_watermarks: true,
+        #[cfg(test)]
+        short_commit_watermarks: true,
+        #[cfg(test)]
+        compact_command_records: true,
         ..Default::default()
     })
 }
