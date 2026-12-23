@@ -74,8 +74,15 @@ impl InitializedLogManifest {
                 "invalid initialized LOG object identity or extent bindings",
             ));
         }
+        Self::validate_chunks(manifest.format_version, &self.chunks)
+    }
+
+    pub(crate) fn validate_chunks(
+        format_version: u32,
+        chunks: &[InitializedChunk],
+    ) -> Result<(), ObjectError> {
         let mut initializations = BTreeSet::new();
-        for (index, chunk) in self.chunks.iter().enumerate() {
+        for (index, chunk) in chunks.iter().enumerate() {
             if chunk.extent_index as usize != index
                 || chunk.chunk_generation == 0
                 || chunk.writer_epoch == 0
@@ -90,12 +97,12 @@ impl InitializedLogManifest {
                 if !member_name(&replica.member_id)
                     || !identity(&replica.initialization)
                     || earlier.iter().any(|prior| prior.member_id == replica.member_id)
-                    || (self.chunks.len() == 1
+                    || (chunks.len() == 1
                         && earlier.iter().any(|prior| prior.initialization == replica.initialization))
-                    || (self.chunks.len() > 1 && !initializations.insert(&replica.initialization))
-                    || (manifest.format_version == CHUNK_MANIFEST_INITIALIZED_FORMAT
+                    || (chunks.len() > 1 && !initializations.insert(&replica.initialization))
+                    || (format_version == CHUNK_MANIFEST_INITIALIZED_FORMAT
                         && !replica.storage_incarnation.is_empty())
-                    || (manifest.format_version == CHUNK_MANIFEST_PHYSICAL_FORMAT
+                    || (format_version == CHUNK_MANIFEST_PHYSICAL_FORMAT
                         && (!identity(&replica.storage_incarnation)
                             || earlier.iter().any(|prior| prior.storage_incarnation == replica.storage_incarnation)))
                 {

@@ -4,6 +4,51 @@ use super::*;
 
 const PAGE: u64 = 1 << 20;
 
+#[test]
+fn staged_tail_validation_matches_owned_manifest() {
+    use crate::initialized_log_manifest::{
+        CHUNK_MANIFEST_INITIALIZED_FORMAT, CHUNK_MANIFEST_PHYSICAL_FORMAT, InitializedChunk,
+    };
+
+    for format in [CHUNK_MANIFEST_INITIALIZED_FORMAT, CHUNK_MANIFEST_PHYSICAL_FORMAT] {
+        let mut header = crate::initialized_log_manifest_tests::fixture();
+        header.format_version = format;
+        header.length = 0;
+        let mut extent = header.extents.pop().unwrap();
+        extent.object_offset = 0;
+        extent.flags = CHUNK_FLAG_TAIL;
+        extent.footer_crc = 0;
+        extent.footer_sha256.clear();
+        extent.digest.clear();
+        let mut binding = header.initialized_log.as_mut().unwrap().chunks.pop().unwrap();
+        if format == CHUNK_MANIFEST_PHYSICAL_FORMAT {
+            for (index, replica) in binding.replicas.iter_mut().enumerate() {
+                replica.storage_incarnation = vec![index as u8 + 1; 16];
+            }
+        }
+        header.validate().unwrap();
+        for length in [0, 127, 128, 16384] {
+            extent.length = length;
+            let check = |extent: &ChunkExtent, binding: &InitializedChunk| {
+                let mut manifest = header.clone();
+                manifest.length = extent.length;
+                manifest.extents.push(extent.clone());
+                manifest.initialized_log.as_mut().unwrap().chunks.push(binding.clone());
+                let borrowed = header.validate_staged_tail(extent, binding);
+                assert_eq!(borrowed.is_ok(), manifest.validate().is_ok());
+                borrowed
+            };
+            assert!(check(&extent, &binding).is_ok());
+            let mut invalid_extent = extent.clone();
+            invalid_extent.group.clear();
+            assert!(check(&invalid_extent, &binding).is_err());
+            let mut invalid_binding = binding.clone();
+            invalid_binding.replicas[1].initialization = binding.replicas[0].initialization.clone();
+            assert!(check(&extent, &invalid_binding).is_err());
+        }
+    }
+}
+
 fn digest(seed: u8) -> Vec<u8> {
     vec![seed; 32]
 }
