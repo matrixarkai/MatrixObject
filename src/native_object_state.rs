@@ -224,7 +224,7 @@ pub(crate) fn decode_stage_tenant(value: &[u8]) -> Result<[u8; 32], ObjectError>
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Stage {
-    start: NativeStageStart,
+    start: Arc<NativeStageStart>,
     tenant: Option<[u8; 32]>,
     base: Option<Arc<ChunkManifest>>,
     replacement: Option<std::ops::Range<usize>>,
@@ -335,7 +335,7 @@ impl Stage {
         let revision = start.stage_id;
         let next_offset = start.base_length;
         Ok(Self {
-            start,
+            start: Arc::new(start),
             tenant: None,
             base,
             replacement,
@@ -360,7 +360,7 @@ impl Stage {
         if self.replacement.is_some() { self.start.replace_end } else { self.start.target_length }
     }
     fn cost(&self) -> usize {
-        bytes_cost(&self.start) + self.tenant.map_or(0, |_| 32)
+        bytes_cost(self.start.as_ref()) + self.tenant.map_or(0, |_| 32)
             + self.base.as_ref().map_or(0, |m| bytes_cost(m.as_ref()))
             + self
                 .chunks
@@ -443,7 +443,7 @@ impl Stage {
     }
     fn image(&self) -> StageImage {
         StageImage {
-            start: Some(self.start.clone()),
+            start: Some(self.start.as_ref().clone()),
             base: self.base.as_ref().map(|m| (**m).clone()),
             chunks: self.chunks.iter().map(|c| (**c).clone()).collect(),
             revision: self.revision,
@@ -1123,7 +1123,7 @@ impl NativeObjectState {
         self.owners.get(id).and_then(|id| self.stage_start(*id))
     }
     pub fn stage_start(&self, id: u64) -> Option<&NativeStageStart> {
-        self.stages.get(&id).map(|s| &s.start)
+        self.stages.get(&id).map(|stage| stage.start.as_ref())
     }
     pub(crate) fn next_extent_index(&self, id: u64) -> Option<u32> {
         self.stages.get(&id).map(|s| (s.base_count() + s.chunks.len()) as u32)
@@ -1351,7 +1351,7 @@ impl NativeObjectState {
         let tenant = quota.map(|quota| quota.tenant()).transpose()?;
         start.validate()?;
         if let Some(stage) = self.stages.get(&start.stage_id) {
-            return if stage.start == start && stage.tenant == tenant {
+            return if stage.start.as_ref() == &start && stage.tenant == tenant {
                 Ok(false)
             } else {
                 Err(refused("native stage identity is already owned"))

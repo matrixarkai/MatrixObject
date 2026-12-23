@@ -175,8 +175,15 @@ fn measure_native_publication_apply_allocations() {
             let mut after = publication(&stage, std::slice::from_ref(&owned));
             after.extents[0].flags = CHUNK_FLAG_SEALED;
             let mut state = NativeObjectState::default();
+            allocation_measurement::start();
             state.begin(stage, &catalog, 1000).unwrap();
+            let (begin_calls, begin_bytes) = allocation_measurement::finish();
+            allocation_measurement::start();
             state.extend(10, 10, "writer", 1001, owned).unwrap();
+            let (extend_calls, extend_bytes) = allocation_measurement::finish();
+            eprintln!(
+                "NATIVE_METADATA_STAGE_ALLOCATIONS corpus={corpus} replace={replace} begin_calls={begin_calls} begin_bytes={begin_bytes} extend_calls={extend_calls} extend_bytes={extend_bytes}"
+            );
             let (mut min_calls, mut max_calls) = (u64::MAX, 0);
             let (mut min_bytes, mut max_bytes) = (u64::MAX, 0);
             for _ in 0..128 {
