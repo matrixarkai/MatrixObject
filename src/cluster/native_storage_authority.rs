@@ -153,6 +153,8 @@ pub(super) struct FileSync {
 struct RegistrySyncRequest {
     directory: Option<Arc<Path>>,
     last_file: Option<FileSync>,
+    #[cfg(all(target_os = "linux", feature = "replica-server"))]
+    appended: (u64, u64),
 }
 
 fn sync_registry_data(registry: &File) -> io::Result<()> {
@@ -178,7 +180,29 @@ impl RegistrySyncWorker {
         let thread = std::thread::Builder::new()
             .name("native-ready-registry".into())
             .spawn(move || {
-                while let Ok(RegistrySyncRequest { directory, last_file }) = work.recv() {
+                while let Ok(RegistrySyncRequest {
+                    directory,
+                    last_file,
+                    #[cfg(all(target_os = "linux", feature = "replica-server"))]
+                    appended,
+                }) = work.recv() {
+                    #[cfg(all(target_os = "linux", feature = "replica-server"))]
+                    if !registry_first && (directory.is_some() || last_file.is_some()) {
+                        use std::os::fd::AsRawFd;
+
+                        if let (Ok(offset), Ok(length)) =
+                            (i64::try_from(appended.0), i64::try_from(appended.1))
+                        {
+                            // The live registry owns the descriptor. This advisory
+                            // request starts writeback for the new suffix. The
+                            // blocking registry sync below still makes it durable.
+                            unsafe {
+                                libc::sync_file_range(
+                                    registry.as_raw_fd(), offset, length, libc::SYNC_FILE_RANGE_WRITE,
+                                );
+                            }
+                        }
+                    }
                     // This suffix is not authoritative until its anchor is published.
                     // Start its sync while the caller is syncing the other chunk files.
                     let registry_synced =
@@ -281,6 +305,8 @@ pub(super) struct PendingOwnershipSync {
     anchor: [u8; MAX_ANCHOR],
     anchor_len: usize,
     registry_synced: bool,
+    #[cfg(all(target_os = "linux", feature = "replica-server"))]
+    appended: (u64, u64),
 }
 
 impl PendingOwnershipSync {
@@ -323,7 +349,12 @@ impl PendingOwnershipSync {
         self.files.registry_worker
             .get_or_init(|| RegistrySyncWorker::new(&self.files.registry).ok())
             .as_ref()?
-            .start(RegistrySyncRequest { directory, last_file })
+            .start(RegistrySyncRequest {
+                directory,
+                last_file,
+                #[cfg(all(target_os = "linux", feature = "replica-server"))]
+                appended: self.appended,
+            })
     }
 
     pub(super) fn finish_registry_sync(
@@ -702,6 +733,8 @@ impl NativeStorageAuthority {
         &mut self,
         transitions: &[((u64, u64), OwnerState)],
     ) -> io::Result<PendingOwnershipSync> {
+        #[cfg(all(target_os = "linux", feature = "replica-server"))]
+        let previous_length = self.anchor.length;
         self.append_distinct(transitions)?;
         let (anchor, anchor_len) = Self::encode_anchor(&self.anchor)?;
         self.ownership_sync_in_flight = true;
@@ -712,6 +745,8 @@ impl NativeStorageAuthority {
             anchor,
             anchor_len,
             registry_synced: false,
+            #[cfg(all(target_os = "linux", feature = "replica-server"))]
+            appended: (previous_length, self.anchor.length - previous_length),
         })
     }
 
