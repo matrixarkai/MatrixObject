@@ -229,7 +229,7 @@ struct Stage {
     base: Option<Arc<ChunkManifest>>,
     replacement: Option<std::ops::Range<usize>>,
     chunks: Vector<Arc<NativeOwnedChunk>>,
-    nonces: OrdSet<Vec<u8>>,
+    nonces: OrdSet<[u8; 16]>,
     revision: u64,
     next_offset: u64,
 }
@@ -330,8 +330,11 @@ impl Stage {
             .into_iter()
             .flat_map(|m| &m.initialized_log.as_ref().unwrap().chunks)
             .flat_map(|c| &c.replicas)
-            .map(|r| r.initialization.clone())
-            .collect();
+            .map(|replica| {
+                replica.initialization.as_slice().try_into()
+                    .map_err(|_| corrupt("invalid base storage initialization"))
+            })
+            .collect::<Result<_, _>>()?;
         let revision = start.stage_id;
         let next_offset = start.base_length;
         Ok(Self {
@@ -429,10 +432,11 @@ impl Stage {
 
         let mut nonces = self.nonces.clone();
         for replica in &binding.replicas {
-            if nonces.contains(&replica.initialization) {
+            let initialization = replica.initialization.as_slice().try_into()
+                .map_err(|_| corrupt("invalid staged storage initialization"))?;
+            if nonces.insert(initialization).is_some() {
                 return Err(corrupt("native stage reuses a storage initialization"));
             }
-            nonces.insert(replica.initialization.clone());
         }
         owned.initialization = Some(binding);
         self.revision = owned.allocation_id;
