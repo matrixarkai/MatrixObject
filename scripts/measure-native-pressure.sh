@@ -310,6 +310,21 @@ leg() {
         "$logs/$label.log" | tee -a "$logs/summary.log"
 }
 
+# Both arms reuse metadata peer streams and differ only in ready registry overlap.
+for ((pair = 1; pair <= scale_pairs; pair++)); do
+    if ((pair % 2)); then
+        for objects in 128 16384; do
+            MATRIXOBJECT_RAFT_STREAMS=1 leg "revision-$objects-baseline-$pair" "$objects" off "$dwell" true
+            MATRIXOBJECT_RAFT_STREAMS=1 leg "revision-$objects-candidate-$pair" "$objects" on "$dwell" true
+        done
+    else
+        for objects in 16384 128; do
+            MATRIXOBJECT_RAFT_STREAMS=1 leg "revision-$objects-candidate-$pair" "$objects" on "$dwell" true
+            MATRIXOBJECT_RAFT_STREAMS=1 leg "revision-$objects-baseline-$pair" "$objects" off "$dwell" true
+        done
+    fi
+done
+
 leg fixed-off-1 16384 off
 leg fixed-on-1 16384 on
 leg fixed-on-2 16384 on
