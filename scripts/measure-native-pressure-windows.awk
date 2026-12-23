@@ -77,6 +77,10 @@ END {
             partner = label
             sub(/-baseline-/, "-candidate-", partner)
             report_pair(label, partner)
+        } else if (label ~ /^block-[0-9]+-4096-[0-9]+$/) {
+            partner = label
+            sub(/-4096-/, "-1024-", partner)
+            report_pair(label, partner)
         }
     }
 }

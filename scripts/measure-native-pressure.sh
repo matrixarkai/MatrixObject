@@ -5,6 +5,8 @@ logs="$RUNNER_TEMP/native-pressure-logs"
 scratch=$(mktemp -d "${NATIVE_PRESSURE_SCRATCH_ROOT:-$RUNNER_TEMP}/native-pressure.XXXXXX")
 load_root=${NATIVE_PRESSURE_LOAD_ROOT:-$scratch}
 metadata_root=${MATRIXOBJECT_NATIVE_METADATA_RESTORE_ROOT:-}
+small_block_root=${NATIVE_PRESSURE_SMALL_BLOCK_ROOT:?separate small-block replica filesystem is required}
+small_block_restore=$(mktemp -d "$small_block_root/native-pressure.XXXXXX")
 seed=$(mktemp -d /dev/shm/native-pressure.XXXXXX)
 pressure_pid=
 journal_trace=
@@ -20,7 +22,7 @@ cleanup() {
         sudo find "$journal_trace/per_cpu" -name stats -exec cat {} + > "$logs/workload-journal-stats.log" || true
         sudo rmdir "$journal_trace" || true
     fi
-    rm -rf -- "$scratch" "$seed"
+    rm -rf -- "$scratch" "$seed" "$small_block_restore"
 }
 trap cleanup EXIT
 mkdir "$scratch/restore"
@@ -203,10 +205,18 @@ fi
 
 metadata_device_stats=
 journal_filter="dev == $((${device%:*} * 1048576 + ${device#*:}))"
+small_block_device=$(findmnt -T "$small_block_root" -rn -o MAJ:MIN)
+small_block_device_stats="/sys/dev/block/$small_block_device/stat"
+if [[ "$small_block_device" == "$device" || "$small_block_device" == "${load_device:-}" || ! -r "$small_block_device_stats" ]]; then
+    echo 'Expected a separate, readable small-block replica device.' >&2
+    exit 1
+fi
+printf 'replica_4k_device=%s replica_1k_device=%s\n' "$device" "$small_block_device" >> "$logs/host.log"
+journal_filter+=" || dev == $((${small_block_device%:*} * 1048576 + ${small_block_device#*:}))"
 if [[ -n "$metadata_root" ]]; then
     metadata_device=$(findmnt -T "$metadata_root" -rn -o MAJ:MIN)
     metadata_device_stats="/sys/dev/block/$metadata_device/stat"
-    if [[ "$metadata_device" == "$device" || "$metadata_device" == "${load_device:-}" || ! -r "$metadata_device_stats" ]]; then
+    if [[ "$metadata_device" == "$device" || "$metadata_device" == "$small_block_device" || "$metadata_device" == "${load_device:-}" || ! -r "$metadata_device_stats" ]]; then
         echo 'Expected a separate, readable metadata device.' >&2
         exit 1
     fi
@@ -242,6 +252,11 @@ leg() {
     local ownership_overlap=${7:-${MATRIXOBJECT_REPLICA_OVERLAP_OWNERSHIP_SYNC:-false}}
     local wal_layout=${8:-standard}
     local wal_fill= snapshot="$scratch/snapshot-$objects"
+    local restore="$scratch/restore" leg_device="$device_stats"
+    if [[ "${PRESSURE_REPLICA_BLOCK_SIZE:-4096}" == 1024 ]]; then
+        restore="$small_block_restore"
+        leg_device="$small_block_device_stats"
+    fi
     if [[ "$wal_layout" == filled ]]; then
         wal_fill=$metadata_wal_fill_size
         snapshot+=-filled
@@ -256,16 +271,16 @@ leg() {
     local attempt
     for attempt in 1 2 3; do
         # Finish teardown before creating a fresh restore from the same snapshot.
-        sync -f -- "$scratch" ${metadata_root:+"$metadata_root"}
+        sync -f -- "$restore" ${metadata_root:+"$metadata_root"}
         if env -u MATRIXOBJECT_REPLICA_OVERLAP_READY_REGISTRY -u MATRIXOBJECT_NATIVE_DRAIN_PREFILL_RESTORE "${settings[@]}" \
-        TMPDIR="$scratch/restore" MATRIXOBJECT_NATIVE_CONCURRENT_PREFILL_OBJECTS="$objects" \
+        TMPDIR="$restore" MATRIXOBJECT_NATIVE_CONCURRENT_PREFILL_OBJECTS="$objects" \
         MATRIXOBJECT_NATIVE_RESTORE_PREFILL="$snapshot" \
         MATRIXOBJECT_NATIVE_METADATA_WAL_FILL="$wal_fill" \
         MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US="$dwell" \
         MATRIXOBJECT_REPLICA_OVERLAP_OWNERSHIP_SYNC="$ownership_overlap" \
         MATRIXOBJECT_TEST_TRACE_REPLICA_DURABILITY=1 \
         "$executable" "${benchmark_args[@]}" 2>&1 | "${measurement_awk[@]}" \
-            -v label="$label" -v device="$device_stats" -v output="$logs/device.log" \
+            -v label="$label" -v device="$leg_device" -v output="$logs/device.log" \
             -v journal_marker="${journal_trace:+$journal_trace/trace_marker}" \
             -v metadata_device="$metadata_device_stats" -v metadata_output="$logs/metadata-device.log" \
             -v load_device="$load_device_stats" -v load_output="$logs/pressure-device.log" '
@@ -337,12 +352,17 @@ leg fixed-on-2 16384 on
 leg fixed-off-2 16384 off
 for ((pair = 1; pair <= scale_pairs; pair++)); do
     if ((pair % 2)); then
-        leg "scale-small-$pair" 128 off
-        leg "scale-large-$pair" 16384 off
+        corpora=(128 16384)
+        block_sizes=(4096 1024)
     else
-        leg "scale-large-$pair" 16384 off
-        leg "scale-small-$pair" 128 off
+        corpora=(16384 128)
+        block_sizes=(1024 4096)
     fi
+    for objects in "${corpora[@]}"; do
+        for block_size in "${block_sizes[@]}"; do
+            PRESSURE_REPLICA_BLOCK_SIZE="$block_size" leg "block-$objects-$block_size-$pair" "$objects" off
+        done
+    done
 done
 
 if [[ "$dwell" != "$comparison_dwell" ]]; then

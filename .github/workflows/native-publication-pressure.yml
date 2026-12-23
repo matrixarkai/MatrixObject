@@ -218,18 +218,24 @@ jobs:
 
           volume=$(mktemp -d "$RUNNER_TEMP/native-pressure-volume.XXXXXX")
           cleanup_mounts() {
-            for target in "$volume/metadata" "$volume/pressure" "$volume/mount"; do
+            for target in "$volume/small-block" "$volume/metadata" "$volume/pressure" "$volume/mount"; do
               if mountpoint -q "$target"; then sudo umount "$target"; fi
             done
           }
           trap cleanup_mounts EXIT
           mkdir "$volume/mount"
           fallocate -l 4G "$volume/ext4.img"
-          mkfs.ext4 -q -F "$volume/ext4.img"
-          sudo mount -o loop,data=ordered,barrier=1 "$volume/ext4.img" "$volume/mount"
+          mkfs.ext4 -q -F -b 4096 "$volume/ext4.img"
+          sudo mount -o loop,noatime,data=ordered,barrier=1 "$volume/ext4.img" "$volume/mount"
           sudo chown "$(id -u):$(id -g)" "$volume/mount"
           export NATIVE_PRESSURE_SCRATCH_ROOT="$volume/mount"
           if [[ "$SEPARATE_PRESSURE_DEVICE" == true ]]; then
+            mkdir "$volume/small-block"
+            fallocate -l 4G "$volume/small-block.img"
+            mkfs.ext4 -q -F -b 1024 "$volume/small-block.img"
+            sudo mount -o loop,noatime,data=ordered,barrier=1 "$volume/small-block.img" "$volume/small-block"
+            sudo chown "$(id -u):$(id -g)" "$volume/small-block"
+            export NATIVE_PRESSURE_SMALL_BLOCK_ROOT="$volume/small-block"
             mkdir "$volume/metadata"
             fallocate -l 1G "$volume/metadata.img"
             mkfs.ext4 -q -F -b 4096 "$volume/metadata.img"
