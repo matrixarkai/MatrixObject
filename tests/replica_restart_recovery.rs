@@ -49,6 +49,42 @@ fn client(node: &processes::NodeProcess) -> RemoteReplicaClient {
 }
 
 #[test]
+fn segmented_journal_recovers_after_disabling_default_deferred_completion() {
+    let dir = JournalDir::new();
+    let journal = dir.file();
+    let env = [
+        ("MATRIXOBJECT_REPLICA_ADDR", "127.0.0.1:0"),
+        ("MATRIXOBJECT_REPLICA_JOURNAL", journal.to_str().unwrap()),
+        ("MATRIXOBJECT_REPLICA_SEGMENTED_OUTCOMES", "true"),
+        ("MATRIXOBJECT_REPLICA_THREADS", "12"),
+    ];
+    let binary = env!("CARGO_BIN_EXE_chunkserver");
+    let node = processes::start_without_env(
+        binary,
+        &env,
+        &["MATRIXOBJECT_REPLICA_DEFERRED_COMPLETION"],
+    );
+    assert!(node.startup_line.contains("storage=segmented-outcomes"));
+    assert!(node.startup_line.contains("deferred_completion=true"));
+    let payload = b"persisted";
+    client(&node).write_chunk(page(1), 0, payload).unwrap();
+    drop(node);
+
+    let mut env = env.to_vec();
+    env.push(("MATRIXOBJECT_REPLICA_DEFERRED_COMPLETION", "false"));
+    let node = processes::start(binary, &env);
+    assert!(node.startup_line.contains("storage=segmented-outcomes"));
+    assert!(node.startup_line.contains("deferred_completion=false"));
+    assert_eq!(
+        client(&node)
+            .read_chunk(&page(1), 0, payload.len() as u64)
+            .unwrap()
+            .data,
+        payload
+    );
+}
+
+#[test]
 fn acknowledged_writes_and_discards_survive_process_kills() {
     let dir = JournalDir::new();
     let node = start(&dir.file());
