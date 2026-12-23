@@ -153,3 +153,16 @@ fn snapshot_decoding_rebuilds_expiry_index_without_changing_bytes() {
         expired(&service.writer_leases, 15)
     );
 }
+
+#[cfg(feature = "metadata-consensus")]
+#[test]
+fn empty_writer_lease_lookup_does_not_allocate() {
+    use crate::cluster::meta_server::native_object_path_tests::allocation_measurement;
+
+    let table = WriterLeaseTable::default();
+    allocation_measurement::start();
+    let lease = table.get(std::hint::black_box("bucket"), std::hint::black_box("object"));
+    let allocated = allocation_measurement::finish();
+    assert!(lease.is_none());
+    assert_eq!(allocated, (0, 0));
+}
