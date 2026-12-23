@@ -319,13 +319,6 @@ if [[ "$dwell" != "$comparison_dwell" ]]; then
     done
 fi
 
-if [[ "${PRESSURE_DRAIN_RESTORE:-false}" == true ]]; then
-    leg drain-off-1 16384 on "$dwell" false
-    leg drain-on-1 16384 on "$dwell" true
-    leg drain-on-2 16384 on "$dwell" true
-    leg drain-off-2 16384 on "$dwell" false
-fi
-
 if [[ "${PRESSURE_COMPARE_LAST_FILE_SYNC:-false}" == true ]]; then
     for ((pair = 1; pair <= scale_pairs; pair++)); do
         if ((pair % 2)); then
