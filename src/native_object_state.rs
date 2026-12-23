@@ -331,7 +331,7 @@ impl Stage {
             .flat_map(|m| &m.initialized_log.as_ref().unwrap().chunks)
             .flat_map(|c| &c.replicas)
             .map(|replica| {
-                replica.initialization.as_slice().try_into()
+                <[u8; 16]>::try_from(replica.initialization.as_slice())
                     .map_err(|_| corrupt("invalid base storage initialization"))
             })
             .collect::<Result<_, _>>()?;
