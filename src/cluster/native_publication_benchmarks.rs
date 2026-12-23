@@ -470,7 +470,11 @@ fn measure_repair_pacing_across_destinations() {
 #[ignore = "release-mode publication benchmark with concurrent network clients"]
 fn measure_concurrent_native_publication() {
     use crate::cluster::meta_server::native_object_path_tests::allocation_measurement;
-    const PER_CLIENT: usize = 64;
+    let per_client = match std::env::var("MATRIXOBJECT_NATIVE_PUBLICATIONS_PER_CLIENT").as_deref() {
+        Ok("128") => 128,
+        Ok("64") | Err(std::env::VarError::NotPresent) => 64,
+        _ => panic!("expected 64 or 128 publications per benchmark client"),
+    };
     const PAYLOAD: [u8; 4096] = [63; 4096];
     let trace_publication = std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_CONCURRENT_PUBLICATION").is_some();
     let trace_durability = std::env::var_os("MATRIXOBJECT_TEST_TRACE_REPLICA_DURABILITY").is_some();
@@ -618,9 +622,9 @@ fn measure_concurrent_native_publication() {
             let chunk = client.allocate(&mut stage, "native-group", PAYLOAD.len() as u64).unwrap();
             client.write_sealed_chunk(&stage, &chunk, &PAYLOAD, [marker; 16]).unwrap();
             client.publish(&stage, false).unwrap();
-            let mut samples = std::array::from_fn(|_| Vec::with_capacity(PER_CLIENT));
+            let mut samples = std::array::from_fn(|_| Vec::with_capacity(per_client));
             let idle_start = trace_control.then(clock);
-            for _ in 0..PER_CLIENT {
+            for _ in 0..per_client {
                 let (_, times) = measure(client, key, control, "idle");
                 for (values, time) in samples.iter_mut().zip(times) {
                     values.push(time);
@@ -649,10 +653,10 @@ fn measure_concurrent_native_publication() {
                 let start_gate = &start_gate;
                 let writers_left = &writers_left;
                 scope.spawn(move || {
-                    let mut samples = std::array::from_fn(|_| Vec::with_capacity(PER_CLIENT));
+                    let mut samples = std::array::from_fn(|_| Vec::with_capacity(per_client));
                     let mut last_position = 0;
                     start_gate.wait();
-                    for _ in 0..PER_CLIENT {
+                    for _ in 0..per_client {
                         let (position, times) = measure(&mut client, &key, control, "concurrent");
                         assert!(position >= last_position);
                         last_position = position;
@@ -670,11 +674,11 @@ fn measure_concurrent_native_publication() {
                 let start_gate = &start_gate;
                 let writers_left = &writers_left;
                 scope.spawn(move || {
-                    let mut timings = Vec::with_capacity(PER_CLIENT);
+                    let mut timings = Vec::with_capacity(per_client);
                     let mut allocations = (0, 0);
                     start_gate.wait();
-                    for object in 0..PER_CLIENT {
-                        let id = writer * PER_CLIENT + object + 1;
+                    for object in 0..per_client {
+                        let id = writer * per_client + object + 1;
                         let key = format!("concurrent-{id:08}");
                         let mut nonce = [0; 32];
                         let attempt = (id as u128).to_le_bytes();
@@ -743,7 +747,7 @@ fn measure_concurrent_native_publication() {
                     (timings, allocations)
                 })
             }).collect::<Vec<_>>();
-            let mut samples = Vec::with_capacity(width * PER_CLIENT);
+            let mut samples = Vec::with_capacity(width * per_client);
             let mut allocations = (0, 0);
             for task in requests {
                 let (timings, (calls, bytes)) = task.join().unwrap();

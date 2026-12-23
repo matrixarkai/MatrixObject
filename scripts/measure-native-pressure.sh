@@ -39,6 +39,12 @@ if [[ -f "$logs/baseline-build.jsonl" ]]; then
     baseline_binary=$(benchmark_binary "$logs/baseline-build.jsonl")
 fi
 benchmark_args=(measure_concurrent_native_publication --ignored --nocapture --test-threads=1)
+publications_per_client=${MATRIXOBJECT_NATIVE_PUBLICATIONS_PER_CLIENT:-64}
+if [[ "$publications_per_client" != 64 && "$publications_per_client" != 128 ]]; then
+    echo 'MATRIXOBJECT_NATIVE_PUBLICATIONS_PER_CLIENT must be 64 or 128.' >&2
+    exit 1
+fi
+expected_publications=$((8 * publications_per_client))
 pressure_workers=${PRESSURE_WORKERS:-2}
 scale_pairs=${PRESSURE_SCALE_PAIRS:-2}
 dwell=${MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US:-0}
@@ -262,18 +268,18 @@ leg() {
     kill -0 "$pressure_pid"
     grep -q 'NATIVE_CONCURRENT_PUBLICATION_START ' "$logs/$label.log"
     grep -q 'NATIVE_CONCURRENT_PUBLICATION_END ' "$logs/$label.log"
-    test "$(grep -c 'NATIVE_REPLICA_PHASE .*samples=512 ' "$logs/$label.log")" -eq 24
+    test "$(grep -c "NATIVE_REPLICA_PHASE .*samples=$expected_publications " "$logs/$label.log")" -eq 24
     if [[ "$executable" == "$binary" ]]; then
-        test "$(grep -c 'NATIVE_READY_SYNC_PHASE .*samples=512 ' "$logs/$label.log")" -eq 9
+        test "$(grep -c "NATIVE_READY_SYNC_PHASE .*samples=$expected_publications " "$logs/$label.log")" -eq 9
     fi
     if [[ "${MATRIXOBJECT_NATIVE_TRACE_REPLICA_CREATE_DISPATCH:-false}" == true && "$executable" == "$binary" ]]; then
-        test "$(grep -c 'NATIVE_REPLICA_DISPATCH_PHASE .*samples=512 ' "$logs/$label.log")" -eq 6
+        test "$(grep -c "NATIVE_REPLICA_DISPATCH_PHASE .*samples=$expected_publications " "$logs/$label.log")" -eq 6
     fi
     if [[ "$drain" == true ]]; then
         grep -q "NATIVE_CONCURRENT_PREFILL_DRAIN objects=$objects " "$logs/$label.log"
     fi
     printf '%s ' "$label" | tee -a "$logs/summary.log"
-    grep -E "NATIVE_CONCURRENT baseline=false clients=8 objects=512 .*starting_objects=$objects$" \
+    grep -E "NATIVE_CONCURRENT baseline=false clients=8 objects=$expected_publications .*starting_objects=$objects$" \
         "$logs/$label.log" | tee -a "$logs/summary.log"
 }
 
