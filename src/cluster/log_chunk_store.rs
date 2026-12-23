@@ -735,7 +735,15 @@ impl LogChunkStore {
         if paths.len() < requests.len() {
             paths.resize_with(requests.len(), PathBuf::new);
         }
-        let result = self.prepare_fresh_sealed_transitions(requests, &mut prepared, &mut paths);
+        let result = if self.collect_fresh_reservations(requests, &mut prepared, &mut paths) {
+            self.native_authority().and_then(|authority| {
+                authority.prepare_reservation_sync(&prepared)
+                    .map(Some)
+                    .map_err(|error| ObjectError::Corruption(error.to_string()))
+            })
+        } else {
+            Ok(None)
+        };
         self.native_batch_paths = paths;
         if !matches!(result, Ok(Some(_))) {
             prepared.clear();
@@ -744,12 +752,12 @@ impl LogChunkStore {
         result
     }
 
-    fn prepare_fresh_sealed_transitions(
+    fn collect_fresh_reservations(
         &mut self,
         requests: &[&LogOpRequest],
         prepared: &mut Vec<((u64, u64), OwnerState)>,
         paths: &mut [PathBuf],
-    ) -> Result<Option<PendingOwnershipSync>, ObjectError> {
+    ) -> bool {
         use super::log_op::FLAG_CREATE_SEALED;
 
         prepared.reserve(requests.len());
@@ -759,23 +767,23 @@ impl LogChunkStore {
                 || request.flags != FLAG_CREATE_SEALED
                 || request.validate().is_err()
             {
-                return Ok(None);
+                return false;
             }
             let key = (request.volume, request.chunk);
             if prepared.iter().any(|(previous, _)| *previous == key)
                 || self.chunks.contains_key(&key)
             {
-                return Ok(None);
+                return false;
             }
             self.write_path(path, key.0, key.1);
             let Ok(authority) = self.native_authority() else {
-                return Ok(None);
+                return false;
             };
             if authority.verify_incarnation(request.storage_incarnation().unwrap()).is_err() {
-                return Ok(None);
+                return false;
             }
             let Ok(exists) = path.try_exists() else {
-                return Ok(None);
+                return false;
             };
             let Ok(Some(owner)) = authority.prepare_reservation(
                 key,
@@ -784,13 +792,11 @@ impl LogChunkStore {
                 request.initialization_tag().unwrap(),
                 exists,
             ) else {
-                return Ok(None);
+                return false;
             };
             prepared.push((key, owner));
         }
-        self.native_authority()?.prepare_reservation_sync(prepared)
-            .map(Some)
-            .map_err(|error| ObjectError::Corruption(error.to_string()))
+        true
     }
 
     pub(super) fn finish_fresh_batch_reservations(
@@ -809,6 +815,14 @@ impl LogChunkStore {
             return Err(error);
         }
 
+        Ok(self.stage_reserved_fresh_batch(requests, prepared))
+    }
+
+    fn stage_reserved_fresh_batch(
+        &mut self,
+        requests: &[&LogOpRequest],
+        mut prepared: Vec<((u64, u64), OwnerState)>,
+    ) -> PendingFreshBatch {
         let paths = std::mem::take(&mut self.native_batch_paths);
         let mut replies = std::mem::take(&mut self.completing_native_replies);
         replies.extend(requests.iter().zip(paths.iter()).map(|(request, path)| {
@@ -839,7 +853,7 @@ impl LogChunkStore {
             });
         }
         self.completing_native_batch = prepared;
-        Ok(PendingFreshBatch { files, files_synced: false })
+        PendingFreshBatch { files, files_synced: false }
     }
 
     pub(super) fn prepare_fresh_batch_ready_sync(
@@ -906,6 +920,68 @@ impl LogChunkStore {
             return Err(error);
         }
         Ok(self.completing_native_replies.drain(..))
+    }
+
+    #[cfg(test)]
+    pub(super) fn prepare_fresh_batch_handoff(
+        &mut self,
+        batch: &PendingFreshBatch,
+        next: &[&LogOpRequest],
+    ) -> Result<Option<(PendingOwnershipSync, usize, Vec<PathBuf>)>, ObjectError> {
+        if !(1..=MAX_GROUP_REQUESTS).contains(&next.len()) || self.completing_native_batch.is_empty() {
+            return Ok(None);
+        }
+        self.note_synced_fresh_files(batch)?;
+        let mut reservations = Vec::with_capacity(next.len());
+        let mut paths = vec![PathBuf::new(); next.len()];
+        if !self.collect_fresh_reservations(next, &mut reservations, &mut paths) {
+            return Ok(None);
+        }
+        let mut ready = std::mem::take(&mut self.completing_native_batch);
+        let ready_count = ready.len();
+        let result = self.native_authority().and_then(|authority| {
+            authority.prepare_fresh_handoff_sync(&ready, &reservations)
+                .map_err(|error| ObjectError::Corruption(error.to_string()))
+        });
+        if result.is_ok() {
+            ready.append(&mut reservations);
+        }
+        self.completing_native_batch = ready;
+        result.map(|sync| Some((sync, ready_count, paths)))
+    }
+
+    #[cfg(test)]
+    pub(super) fn finish_fresh_batch_handoff(
+        &mut self,
+        mut batch: PendingFreshBatch,
+        ready_count: usize,
+        paths: Vec<PathBuf>,
+        synced: std::io::Result<()>,
+    ) -> Result<std::vec::Drain<'_, Result<LogOpReply, ObjectError>>, ObjectError> {
+        let mut transitions = std::mem::take(&mut self.completing_native_batch);
+        let result = self.native_authority().and_then(|authority| {
+            authority.finish_ownership_sync(&transitions, synced)
+                .map_err(|error| ObjectError::Corruption(error.to_string()))
+        });
+        batch.files.clear();
+        self.native_batch_syncs = batch.files;
+        if let Err(error) = result {
+            transitions.clear();
+            self.completing_native_batch = transitions;
+            self.completing_native_replies.clear();
+            return Err(error);
+        }
+        transitions.drain(..ready_count);
+        self.completing_native_batch = transitions;
+        self.native_batch_paths = paths;
+        self.trim_sealed(None);
+        Ok(self.completing_native_replies.drain(..))
+    }
+
+    #[cfg(test)]
+    pub(super) fn stage_handed_off_reservations(&mut self, requests: &[&LogOpRequest]) -> PendingFreshBatch {
+        let prepared = std::mem::take(&mut self.completing_native_batch);
+        self.stage_reserved_fresh_batch(requests, prepared)
     }
 
     pub(super) fn abandon_fresh_sealed_batch(&mut self) {
