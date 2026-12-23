@@ -277,20 +277,20 @@ leg() {
         "$logs/$label.log" | tee -a "$logs/summary.log"
 }
 
-# Compare both ready anchor writeback modes on the same restored corpus and alternate which
+# Compare caller and worker file synchronization on the same restored corpus and alternate which
 # mode runs first, keeping all other replica settings on the same defaults.
 for ((pair = 1; pair <= scale_pairs; pair++)); do
     if ((pair % 2)); then
         corpora=(128 16384)
-        writeback_modes=(false true)
+        file_sync_modes=(false true)
     else
         corpora=(16384 128)
-        writeback_modes=(true false)
+        file_sync_modes=(true false)
     fi
     for objects in "${corpora[@]}"; do
-        for writeback in "${writeback_modes[@]}"; do
-            MATRIXOBJECT_REPLICA_EARLY_READY_ANCHOR_WRITEBACK="$writeback" \
-                leg "writeback-$objects-$writeback-$pair" "$objects" on
+        for move_file_sync in "${file_sync_modes[@]}"; do
+            MATRIXOBJECT_REPLICA_OVERLAP_LAST_FILE="$move_file_sync" \
+                leg "last-file-$objects-$move_file_sync-$pair" "$objects" on
         done
     done
 done

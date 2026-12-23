@@ -77,12 +77,12 @@ END {
             partner = label
             sub(/-baseline-/, "-candidate-", partner)
             report_pair(label, partner)
-        } else if (label ~ /^writeback-[0-9]+-false-[0-9]+$/) {
+        } else if (label ~ /^last-file-[0-9]+-false-[0-9]+$/) {
             partner = label
             sub(/-false-/, "-true-", partner)
             report_pair(label, partner)
         }
-        if (label ~ /^writeback-128-(false|true)-[0-9]+$/) {
+        if (label ~ /^last-file-128-(false|true)-[0-9]+$/) {
             partner = label
             sub(/-128-/, "-16384-", partner)
             report_pair(label, partner)
