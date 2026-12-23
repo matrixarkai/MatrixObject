@@ -156,9 +156,17 @@ fn main() {
             std::process::exit(2);
         }
     };
+    let segmented = match std::env::var("MATRIXOBJECT_REPLICA_SEGMENTED_OUTCOMES").as_deref() {
+        Ok("1" | "true") => true,
+        Ok("0" | "false") | Err(std::env::VarError::NotPresent) => false,
+        _ => {
+            eprintln!("MATRIXOBJECT_REPLICA_SEGMENTED_OUTCOMES must be true or false");
+            std::process::exit(2);
+        }
+    };
     let journal_deferred_completion =
         match std::env::var("MATRIXOBJECT_REPLICA_DEFERRED_COMPLETION") {
-            Err(std::env::VarError::NotPresent) => false,
+            Err(std::env::VarError::NotPresent) => segmented,
             Ok(raw) => raw.trim().parse::<bool>().unwrap_or_else(|_| {
                 eprintln!("MATRIXOBJECT_REPLICA_DEFERRED_COMPLETION must be true or false");
                 std::process::exit(2);
@@ -199,14 +207,6 @@ fn main() {
     };
     let journal = std::env::var_os("MATRIXOBJECT_REPLICA_JOURNAL");
     let raft_peers = std::env::var_os("MATRIXOBJECT_CHUNK_RAFT_PEERS");
-    let segmented = match std::env::var("MATRIXOBJECT_REPLICA_SEGMENTED_OUTCOMES").as_deref() {
-        Ok("1" | "true") => true,
-        Ok("0" | "false") | Err(std::env::VarError::NotPresent) => false,
-        _ => {
-            eprintln!("MATRIXOBJECT_REPLICA_SEGMENTED_OUTCOMES must be true or false");
-            std::process::exit(2);
-        }
-    };
     if !segmented
         && [
             "MATRIXOBJECT_REPLICA_SEGMENT_BYTES",
