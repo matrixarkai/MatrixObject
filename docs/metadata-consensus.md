@@ -694,3 +694,11 @@ A failed connection or frame write retires that stream. The transport does not
 replay a packet after an uncertain write; Raft handles retransmission through its
 own protocol state. This bounds connection setup during steady traffic while
 preserving the existing mutation and quorum rules.
+
+A matched benchmark at 16,384 existing objects used 12 replica executors and
+200 background syncs per second on a separate ext4 device. Peer stream reuse
+lowered the median paired publication latency by 6.01 ms at p50 and 9.81 ms at
+p95 and reduced sectors written on the workload device by 7.42%. All six pairs
+improved on all three measures. The benchmark used the same executable and
+replica sync settings in both arms.
+[Benchmark results](https://github.com/matrixarkai/MatrixObject/actions/runs/51422636943)
