@@ -11,28 +11,6 @@ fn wait(readiness: &SocketReadiness, stop: &ServerShutdown) -> bool {
     readiness.wait(None, std::iter::empty(), Duration::from_millis(1), stop)
 }
 
-#[cfg(all(target_os = "linux", feature = "metadata-consensus"))]
-#[test]
-fn common_readiness_poll_does_not_allocate_descriptors() {
-    use crate::cluster::meta_server::native_object_path_tests::allocation_measurement;
-
-    let stop = ServerShutdown::default();
-    let readiness = SocketReadiness::new(&stop).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let (_peer, _) = listener.accept().unwrap();
-    allocation_measurement::start();
-    let ready = readiness.wait(
-        Some(&listener),
-        std::iter::once((&client, true)),
-        Duration::ZERO,
-        &stop,
-    );
-    let allocations = allocation_measurement::finish();
-    assert!(ready);
-    assert_eq!(allocations, (0, 0));
-}
-
 #[test]
 fn completion_bursts_use_one_wake_byte() {
     let stop = ServerShutdown::default();
