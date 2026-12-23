@@ -83,6 +83,8 @@ fn native_object_process_node() {
     if role == "data" {
         let mut options = ReplicaNodeOptions {
             publication_writes: true,
+            journal_deferred_completion: std::env::var("MATRIXOBJECT_REPLICA_DEFERRED_COMPLETION")
+                .as_deref().is_ok_and(|value| value.trim() == "true"),
             max_payload_bytes: 64 * 1024,
             ..Default::default()
         };
