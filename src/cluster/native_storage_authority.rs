@@ -137,6 +137,8 @@ struct OwnershipFiles {
     paths: AnchorPaths,
     registry: File,
     registry_worker: OnceLock<Option<RegistrySyncWorker>>,
+    #[cfg(all(target_os = "linux", feature = "replica-server"))]
+    recycle_anchor: OnceLock<bool>,
 }
 
 struct RegistrySyncWorker {
@@ -319,10 +321,23 @@ pub(super) struct OwnershipSyncTimings {
 
 impl PendingOwnershipSync {
     #[cfg(all(target_os = "linux", feature = "replica-server"))]
-    fn recycle_anchor_enabled() -> bool {
-        static RECYCLE: OnceLock<bool> = OnceLock::new();
-        *RECYCLE.get_or_init(|| {
-            std::env::var("MATRIXOBJECT_REPLICA_RECYCLE_OWNERSHIP_ANCHOR").as_deref() == Ok("true")
+    fn recycle_anchor_enabled(&self) -> bool {
+        use std::os::fd::AsRawFd;
+
+        *self.files.recycle_anchor.get_or_init(|| {
+            match std::env::var_os("MATRIXOBJECT_REPLICA_RECYCLE_OWNERSHIP_ANCHOR") {
+                Some(value) => value == "true",
+                None => {
+                    let mut stats = std::mem::MaybeUninit::<libc::statfs>::uninit();
+                    // The registry keeps its descriptor open for this call, and
+                    // a successful fstatfs initializes the result.
+                    let result = unsafe {
+                        libc::fstatfs(self.files.registry.as_raw_fd(), stats.as_mut_ptr())
+                    };
+                    result == 0 && unsafe { stats.assume_init().f_type as u64 }
+                        == libc::EXT4_SUPER_MAGIC as u64
+                }
+            }
         })
     }
 
@@ -332,7 +347,7 @@ impl PendingOwnershipSync {
             use std::os::fd::AsRawFd;
 
             static EARLY_WRITEBACK: OnceLock<bool> = OnceLock::new();
-            if Self::recycle_anchor_enabled() && *EARLY_WRITEBACK.get_or_init(|| {
+            if self.recycle_anchor_enabled() && *EARLY_WRITEBACK.get_or_init(|| {
                 std::env::var("MATRIXOBJECT_REPLICA_EARLY_READY_ANCHOR_WRITEBACK").as_deref() == Ok("true")
             }) {
                 let spare = NativeStorageAuthority::write_spare_anchor(
@@ -399,7 +414,7 @@ impl PendingOwnershipSync {
                     #[cfg(test)] timings,
                 );
             }
-            if Self::recycle_anchor_enabled() {
+            if self.recycle_anchor_enabled() {
                 return NativeStorageAuthority::recycle_anchor_frame(
                     &self.files.paths, &self.anchor[..self.anchor_len], before_publish,
                     #[cfg(test)] timings,
@@ -592,7 +607,13 @@ impl NativeStorageAuthority {
         }
         registry.seek(SeekFrom::Start(position))?;
         Ok(Self {
-            files: Arc::new(OwnershipFiles { paths, registry, registry_worker: OnceLock::new() }),
+            files: Arc::new(OwnershipFiles {
+                paths,
+                registry,
+                registry_worker: OnceLock::new(),
+                #[cfg(all(target_os = "linux", feature = "replica-server"))]
+                recycle_anchor: OnceLock::new(),
+            }),
             anchor,
             entry_buffer: Entry {
                 version: 1,
