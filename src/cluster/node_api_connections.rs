@@ -56,6 +56,8 @@ impl Drop for Charge {
 struct Reply {
     bytes: Vec<u8>,
     charge: Charge,
+    #[cfg(test)]
+    create_completed: Option<((u64, u64), Instant)>,
 }
 struct Job {
     code: u8,
@@ -131,6 +133,8 @@ impl Completion {
         let response = self.budget.reserve(output.len()).map(|charge| Reply {
             bytes: output,
             charge,
+            #[cfg(test)]
+            create_completed: timing.map(|(coordinates, _, _)| (coordinates, Instant::now())),
         });
         if let Some(reply) = self.reply.take() {
             let _ = reply.try_send(response);
@@ -191,6 +195,8 @@ struct Connection {
     deadline: Instant,
     close_after_write: bool,
     pending: Option<Receiver<Option<Reply>>>,
+    #[cfg(test)]
+    create_output: Option<((u64, u64), Duration, Instant)>,
 }
 fn deadline(timeout: Duration) -> Instant {
     Instant::now()
@@ -221,6 +227,8 @@ impl Connection {
             deadline: deadline(options.read_timeout),
             close_after_write: false,
             pending: None,
+            #[cfg(test)]
+            create_output: None,
         })
     }
     fn respond(&mut self, output: Vec<u8>, budget: &Budget, options: &Options) -> bool {
@@ -252,6 +260,13 @@ impl Connection {
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
                 Ok(Some(reply)) => {
+                    #[cfg(test)]
+                    {
+                        self.create_output = reply.create_completed.map(|(coordinates, completed)| {
+                            let received = Instant::now();
+                            (coordinates, received.duration_since(completed), received)
+                        });
+                    }
                     self.output = reply.bytes;
                     self.charge = Some(reply.charge);
                     self.output_written = 0;
@@ -294,6 +309,13 @@ impl Connection {
                 }
                 if self.close_after_write {
                     return false;
+                }
+                #[cfg(test)]
+                if let Some(((volume, chunk), handoff, received)) = self.create_output.take() {
+                    eprintln!(
+                        "NATIVE_REPLICA_SOCKET_REPLY volume={volume} chunk={chunk} reply_handoff_ns={} reply_flush_ns={}",
+                        handoff.as_nanos(), received.elapsed().as_nanos(),
+                    );
                 }
                 self.output = Vec::new();
                 self.charge = None;
@@ -857,6 +879,7 @@ mod tests {
         tx.send(Reply {
             bytes: vec![0; 32],
             charge: first,
+            create_completed: None,
         })
         .unwrap_or_else(|_| panic!("receiver is open"));
         // A client closing before consuming its reply returns the reserved memory.
