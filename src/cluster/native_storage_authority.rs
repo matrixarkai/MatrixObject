@@ -870,7 +870,8 @@ impl NativeStorageAuthority {
             return Err(invalid("expected a nonempty batch of reservations"));
         }
         let mut pending = self.prepare_ownership_sync(transitions)?;
-        pending.reservation = true;
+        // Single-request reservations retain the serial sync path in this comparison.
+        pending.reservation = transitions.len() > 1;
         Ok(pending)
     }
 
