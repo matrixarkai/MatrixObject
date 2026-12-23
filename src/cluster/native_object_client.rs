@@ -2381,7 +2381,12 @@ fn append_to_members(
                 Err(error) => results[member] = Some(Err(error)),
             }
         }
-        collect_member_replies(&mut pending, &mut results, #[cfg(test)] replica_acks);
+        collect_member_replies(
+            &mut pending,
+            &mut results,
+            #[cfg(test)]
+            replica_acks.map(|(acks, start)| (acks, start, (binding.volume_id, binding.chunk_id))),
+        );
     }
     let mut first = None;
     for member in 0..3 {
@@ -2480,8 +2485,23 @@ fn member_log_reply(
 fn collect_member_replies(
     pending: &mut [Option<super::client::PendingReplicaReply<'_>>; 3],
     results: &mut [Option<Result<super::message::ReplicaReply, ObjectError>>; 3],
-    #[cfg(test)] mut replica_acks: Option<(&mut [Duration; 3], Instant)>,
+    #[cfg(test)] mut replica_acks: Option<(&mut [Duration; 3], Instant, (u64, u64))>,
 ) {
+    #[cfg(test)]
+    let trace = replica_acks.is_some() && {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var("MATRIXOBJECT_NATIVE_TRACE_REPLICA_CREATE_DISPATCH").as_deref() == Ok("true")
+        })
+    };
+    #[cfg(test)]
+    let mut receipts = [None; 3];
+    #[cfg(test)]
+    if trace {
+        for reply in pending.iter_mut().flatten() {
+            reply.trace_receipt();
+        }
+    }
     while pending.iter().any(Option::is_some) {
         let mut progress = false;
         for (member, slot) in pending.iter_mut().enumerate() {
@@ -2493,8 +2513,19 @@ fn collect_member_replies(
             });
             if let Some(result) = result {
                 #[cfg(test)]
-                if let Some((elapsed, start)) = replica_acks.as_mut() {
-                    elapsed[member] = start.elapsed();
+                if let Some((elapsed, start, _)) = replica_acks.as_mut() {
+                    let completed = Instant::now();
+                    elapsed[member] = completed.duration_since(*start);
+                    if trace && result.is_ok() {
+                        receipts[member] = slot.as_ref().and_then(|reply| {
+                            let (sent, first_read) = reply.receipt_milestones()?;
+                            Some((
+                                sent.duration_since(*start),
+                                first_read.duration_since(sent),
+                                completed.duration_since(first_read),
+                            ))
+                        });
+                    }
                 }
                 results[member] = Some(result);
                 *slot = None;
@@ -2502,6 +2533,17 @@ fn collect_member_replies(
         }
         if !progress {
             super::replica_set::wait_for_pending(pending);
+        }
+    }
+    #[cfg(test)]
+    if let Some((_, _, (volume, chunk))) = replica_acks {
+        for (member, receipt) in receipts.into_iter().enumerate() {
+            if let Some((send, first_read, decode)) = receipt {
+                eprintln!(
+                    "NATIVE_CLIENT_REPLICA_RECEIPT volume={volume} chunk={chunk} member={} send_ns={} wait_for_first_read_ns={} read_and_decode_ns={}",
+                    member + 1, send.as_nanos(), first_read.as_nanos(), decode.as_nanos(),
+                );
+            }
         }
     }
 }
