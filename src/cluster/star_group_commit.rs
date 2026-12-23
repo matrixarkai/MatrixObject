@@ -240,7 +240,7 @@ impl Committer {
                             guard = apply_jobs(
                                 &self.replica, guard, std::slice::from_mut(&mut job),
                                 self.max_payload_bytes, &health, crate::log_chunk::sync_log_directory,
-                                crate::cluster::native_storage_authority::PendingOwnershipSync::sync,
+                                crate::cluster::native_storage_authority::PendingOwnershipSync::sync_with_timings,
                             )?;
                             job.result.unwrap()
                         } else {
@@ -544,7 +544,13 @@ fn apply_jobs<'a>(
     max_payload: usize,
     health: &ReplicaHealth,
     sync_directory: impl Fn(&std::path::Path) -> std::io::Result<()>,
+    #[cfg(not(test))]
     sync_ready: impl Fn(crate::cluster::native_storage_authority::PendingOwnershipSync) -> std::io::Result<()>,
+    #[cfg(test)]
+    sync_ready: impl Fn(
+        crate::cluster::native_storage_authority::PendingOwnershipSync,
+        Option<&OwnershipSyncTimings>,
+    ) -> std::io::Result<()>,
 ) -> Result<std::sync::MutexGuard<'a, NodeReplica>, ObjectError> {
     let fail = |error| {
         health.fail();
@@ -681,6 +687,11 @@ fn apply_jobs<'a>(
                         drop(guard);
                         #[cfg(test)]
                         let ready_start = reservation_time.map(|_| std::time::Instant::now());
+                        #[cfg(test)]
+                        let ready_timings = ready_start.map(|_| OwnershipSyncTimings::default());
+                        #[cfg(test)]
+                        let synced = sync_ready(ready, ready_timings.as_ref());
+                        #[cfg(not(test))]
                         let synced = sync_ready(ready);
                         #[cfg(test)]
                         if let Some(start) = ready_start {
@@ -688,10 +699,17 @@ fn apply_jobs<'a>(
                             let files = files_time.unwrap().as_nanos();
                             let directory = directory_time.unwrap().as_nanos();
                             let ready = start.elapsed().as_nanos();
+                            let ready_timings = ready_timings.as_ref().unwrap();
                             for request in requests {
                                 let (volume, chunk) = (request.volume, request.chunk);
                                 eprintln!(
                                     "NATIVE_FRESH_SYNC volume={volume} chunk={chunk} jobs={count} reservation_ns={reservation} files_ns={files} directory_ns={directory} registry_wait_ns={registry_wait} ready_lock_ns={ready_lock} ready_ns={ready}",
+                                );
+                                eprintln!(
+                                    "NATIVE_READY_SYNC volume={volume} chunk={chunk} ready_registry_sync_ns={} ready_anchor_file_ns={} ready_anchor_publish_ns={}",
+                                    ready_timings.registry.get().as_nanos(),
+                                    ready_timings.anchor_file.get().as_nanos(),
+                                    ready_timings.anchor_publish.get().as_nanos(),
                                 );
                                 let timings = reservation_timings.as_ref().unwrap();
                                 eprintln!(
@@ -781,7 +799,7 @@ fn commit_jobs_with_ready(
             let health = Arc::clone(&guard.health);
             let outcome = apply_jobs(
                 replica, guard, jobs, max_payload_bytes, &health, crate::log_chunk::sync_log_directory,
-                crate::cluster::native_storage_authority::PendingOwnershipSync::sync,
+                crate::cluster::native_storage_authority::PendingOwnershipSync::sync_with_timings,
             )
                 .and_then(|mut guard| {
                     let result = finish_mutations(&mut guard, before, sync)

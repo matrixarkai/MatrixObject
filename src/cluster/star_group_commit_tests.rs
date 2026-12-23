@@ -229,7 +229,7 @@ fn native_batch_sync_allows_committed_probes_and_fences_pending_creates() {
                 return Err(std::io::Error::other("injected directory sync failure"));
             }
             crate::log_chunk::sync_log_directory(path)
-        }, |ready| {
+        }, |ready, timings| {
             let mut guard = fixture.node.try_lock().expect("ready sync holds the replica lock");
             let store = guard.log_chunks.as_mut().unwrap();
             assert_eq!(store.apply(&LogOpRequest::storage_probe()).unwrap().storage_incarnation(), Some(root));
@@ -241,7 +241,7 @@ fn native_batch_sync_allows_committed_probes_and_fences_pending_creates() {
             if ready_fails {
                 return Err(std::io::Error::other("injected ready sync failure"));
             }
-            ready.sync()
+            ready.sync_with_timings(timings)
         });
         if sync_fails || ready_fails {
             assert!(result.is_err());
