@@ -303,11 +303,11 @@ if [[ "$dwell" != "$comparison_dwell" ]]; then
         fi
         for objects in "${corpora[@]}"; do
             if ((pair % 2)); then
-                leg "dwell-$objects-$comparison_label-$pair" "$objects" on "$comparison_dwell"
-                leg "dwell-$objects-on-$pair" "$objects" on "$dwell"
+                leg "dwell-$objects-$comparison_label-$pair" "$objects" off "$comparison_dwell"
+                leg "dwell-$objects-on-$pair" "$objects" off "$dwell"
             else
-                leg "dwell-$objects-on-$pair" "$objects" on "$dwell"
-                leg "dwell-$objects-$comparison_label-$pair" "$objects" on "$comparison_dwell"
+                leg "dwell-$objects-on-$pair" "$objects" off "$dwell"
+                leg "dwell-$objects-$comparison_label-$pair" "$objects" off "$comparison_dwell"
             fi
         done
     done

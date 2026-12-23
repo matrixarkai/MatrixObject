@@ -77,6 +77,10 @@ END {
             partner = label
             sub(/-baseline-/, "-candidate-", partner)
             report_pair(label, partner)
+        } else if (label ~ /^dwell-[0-9]+-(off|reference)-[0-9]+$/) {
+            partner = label
+            sub(/-(off|reference)-/, "-on-", partner)
+            report_pair(label, partner)
         }
     }
 }
