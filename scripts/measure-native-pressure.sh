@@ -102,6 +102,13 @@ fixture_bind_collision() {
         grep -Fq 'kind: AddrInUse' "$1"
 }
 
+fixture_startup_failure() {
+    if grep -q 'NATIVE_CONCURRENT_PUBLICATION_START ' "$1"; then
+        return 1
+    fi
+    fixture_bind_collision "$1" ||
+        grep -Eq 'the replica at .* failed while connecting: connection timed out' "$1"
+}
 save_prefill() {
     local objects=$1 suffix=$2 wal_fill=$3
     local snapshot="$scratch/snapshot-$objects$suffix" log="$logs/seed-$objects$suffix.log"
@@ -278,14 +285,12 @@ leg() {
         ' > "$logs/$label.log"; then
             break
         fi
-        if [[ "$attempt" == 3 ]] ||
-            grep -q 'NATIVE_CONCURRENT_PUBLICATION_START ' "$logs/$label.log" ||
-            ! fixture_bind_collision "$logs/$label.log"; then
+        if [[ "$attempt" == 3 ]] || ! fixture_startup_failure "$logs/$label.log"; then
             return 1
         fi
         kill -0 "$pressure_pid"
-        mv -- "$logs/$label.log" "$logs/$label.bind-retry-$attempt.log"
-        printf 'Retrying %s after a fixture bind collision (attempt %s)\n' "$label" "$attempt" >&2
+        mv -- "$logs/$label.log" "$logs/$label.startup-retry-$attempt.log"
+        printf 'Retrying %s after a fixture startup failure (attempt %s)\n' "$label" "$attempt" >&2
     done
     kill -0 "$pressure_pid"
     grep -q 'NATIVE_CONCURRENT_PUBLICATION_START ' "$logs/$label.log"
