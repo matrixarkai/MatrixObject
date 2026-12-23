@@ -102,32 +102,41 @@ impl SocketReadiness {
                 self.drain_notifications();
                 return true;
             }
-            let mut descriptors = Vec::new();
-            let mut add = |fd, events| {
-                descriptors.push(libc::pollfd {
-                    fd,
-                    events,
-                    revents: 0,
-                })
+            let descriptor = |fd, events| libc::pollfd {
+                fd,
+                events,
+                revents: 0,
             };
-            add(self.receive.as_raw_fd(), libc::POLLIN);
-            if let Some(listener) = listener {
-                add(listener.as_raw_fd(), libc::POLLIN);
-            }
-            for (stream, writable) in sockets {
-                add(
-                    stream.as_raw_fd(),
-                    if writable {
+            let mut pending = std::iter::once(descriptor(self.receive.as_raw_fd(), libc::POLLIN))
+                .chain(listener.map(|listener| descriptor(listener.as_raw_fd(), libc::POLLIN)))
+                .chain(sockets.into_iter().map(|(stream, writable)| {
+                    let events = if writable {
                         libc::POLLOUT
                     } else {
                         libc::POLLIN
-                    },
-                );
+                    };
+                    descriptor(stream.as_raw_fd(), events)
+                }));
+            let mut inline = [descriptor(-1, 0); 16];
+            let mut len = 0;
+            for (slot, fd) in inline.iter_mut().zip(&mut pending) {
+                *slot = fd;
+                len += 1;
             }
+            let mut overflow;
+            let descriptors = if let Some(fd) = pending.next() {
+                overflow = Vec::with_capacity(inline.len() * 2);
+                overflow.extend_from_slice(&inline[..len]);
+                overflow.push(fd);
+                overflow.extend(pending);
+                overflow.as_mut_slice()
+            } else {
+                &mut inline[..len]
+            };
             let timeout = timeout.min(Duration::from_millis(50));
             let milliseconds = timeout.as_millis().saturating_add(1).min(50) as libc::c_int;
-            // SAFETY: descriptors owns this initialized contiguous array for the
-            // duration of poll. All descriptors remain owned by this I/O loop.
+            // SAFETY: the initialized array remains live for the duration of poll.
+            // All descriptors remain owned by this I/O loop.
             let result = unsafe {
                 libc::poll(
                     descriptors.as_mut_ptr(),
