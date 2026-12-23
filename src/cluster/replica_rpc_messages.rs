@@ -1511,6 +1511,13 @@ pub fn encode_request(request: &ReplicaRequest) -> Vec<u8> {
 
 /// Lay out a complete reply frame.
 pub fn encode_reply(reply: &ReplicaReply) -> Vec<u8> {
+    if let ReplicaReply::LogOp(reply) = reply {
+        let payload_len = reply.encoded_len();
+        let mut frame = Vec::with_capacity(crate::cluster::wire::HEADER_BYTES + payload_len);
+        crate::cluster::wire::put_header(&mut frame, StatusCode::Ok as u8, payload_len);
+        reply.encode_raw(&mut frame);
+        return frame;
+    }
     let payload = reply.encode_payload();
     let mut frame = Vec::with_capacity(crate::cluster::wire::HEADER_BYTES + payload.len());
     let status = if matches!(reply, ReplicaReply::NotLeader) {

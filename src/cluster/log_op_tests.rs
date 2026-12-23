@@ -92,6 +92,54 @@ fn the_verb_round_trips_on_the_wire_and_an_older_replica_would_not_know_it() {
 }
 
 #[test]
+fn log_operation_reply_frames_keep_the_canonical_payload() {
+    use crate::cluster::message::encode_reply;
+    use crate::cluster::wire::{HEADER_BYTES, StatusCode, put_header};
+    #[cfg(all(target_os = "linux", feature = "metadata-consensus"))]
+    use crate::cluster::meta_server::native_object_path_tests::allocation_measurement;
+
+    for reply in [
+        LogOpReply::default(),
+        LogOpReply {
+            length: 4096,
+            durable_length: 4096,
+            epoch: 5,
+            sealed: true,
+            crc: 77,
+            ..LogOpReply::default()
+        },
+        LogOpReply {
+            data: bytes(2, 4096),
+            ..LogOpReply::default()
+        },
+    ] {
+        let reply = ReplicaReply::LogOp(reply);
+        #[cfg(all(target_os = "linux", feature = "metadata-consensus"))]
+        allocation_measurement::start();
+        let payload = reply.encode_payload();
+        let mut expected = Vec::with_capacity(HEADER_BYTES + payload.len());
+        put_header(&mut expected, StatusCode::Ok as u8, payload.len());
+        expected.extend_from_slice(&payload);
+        #[cfg(all(target_os = "linux", feature = "metadata-consensus"))]
+        let baseline = allocation_measurement::finish();
+
+        #[cfg(all(target_os = "linux", feature = "metadata-consensus"))]
+        allocation_measurement::start();
+        let encoded = encode_reply(&reply);
+        #[cfg(all(target_os = "linux", feature = "metadata-consensus"))]
+        {
+            let (calls, requested) = allocation_measurement::finish();
+            assert_eq!((calls, requested), (1, expected.len() as u64));
+            assert_eq!(
+                baseline,
+                (1 + u64::from(!payload.is_empty()), (expected.len() + payload.len()) as u64),
+            );
+        }
+        assert_eq!(encoded, expected);
+    }
+}
+
+#[test]
 fn malformed_operations_are_refused_before_they_reach_a_chunk() {
     let bad = [
         LogOpRequest { version: 2, ..LogOpRequest::tail(V, C, 1) },
