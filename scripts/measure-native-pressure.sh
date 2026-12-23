@@ -314,13 +314,13 @@ if [[ -n "$baseline_binary" ]]; then
     for ((pair = 1; pair <= scale_pairs; pair++)); do
         if ((pair % 2)); then
             for objects in 128 16384; do
-                leg "revision-$objects-baseline-$pair" "$objects" off "$dwell" true "$baseline_binary"
-                leg "revision-$objects-candidate-$pair" "$objects" on "$dwell" true
+                leg "revision-$objects-baseline-$pair" "$objects" off "$comparison_dwell" true "$baseline_binary"
+                MATRIXOBJECT_REPLICA_EARLY_READY_ANCHOR_WRITEBACK=true leg "revision-$objects-candidate-$pair" "$objects" on "$dwell" true
             done
         else
             for objects in 16384 128; do
-                leg "revision-$objects-candidate-$pair" "$objects" on "$dwell" true
-                leg "revision-$objects-baseline-$pair" "$objects" off "$dwell" true "$baseline_binary"
+                MATRIXOBJECT_REPLICA_EARLY_READY_ANCHOR_WRITEBACK=true leg "revision-$objects-candidate-$pair" "$objects" on "$dwell" true
+                leg "revision-$objects-baseline-$pair" "$objects" off "$comparison_dwell" true "$baseline_binary"
             done
         fi
     done
