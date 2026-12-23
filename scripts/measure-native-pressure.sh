@@ -6,10 +6,20 @@ scratch=$(mktemp -d "${NATIVE_PRESSURE_SCRATCH_ROOT:-$RUNNER_TEMP}/native-pressu
 load_root=${NATIVE_PRESSURE_LOAD_ROOT:-$scratch}
 seed=$(mktemp -d /dev/shm/native-pressure.XXXXXX)
 pressure_pid=
+report_pressure_windows() {
+    awk -v target_rate="$PRESSURE_RATE" -v expected_workers="$pressure_workers" \
+        -f scripts/measure-native-pressure-windows.awk "$logs/device.log" "$logs/pressure.log" |
+        tee -a "$logs/summary.log"
+}
 cleanup() {
+    local status=$?
     if [[ -n "$pressure_pid" ]]; then
         kill "$pressure_pid" 2>/dev/null || true
         wait "$pressure_pid" 2>/dev/null || true
+    fi
+    if ((status != 0)) && [[ -n "${PRESSURE_RATE:-}" && -n "${pressure_workers:-}" &&
+        -s "$logs/device.log" && -s "$logs/pressure.log" ]]; then
+        report_pressure_windows || true
     fi
     rm -rf -- "$scratch" "$seed"
 }
@@ -407,6 +417,4 @@ fi
 # Allow the pressure counters to produce samples after the final timing marker.
 sleep 1
 
-awk -v target_rate="$PRESSURE_RATE" -v expected_workers="$pressure_workers" \
-    -f scripts/measure-native-pressure-windows.awk "$logs/device.log" "$logs/pressure.log" |
-    tee -a "$logs/summary.log"
+report_pressure_windows
