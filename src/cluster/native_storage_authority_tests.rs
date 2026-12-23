@@ -300,8 +300,8 @@ fn fresh_batch_handoff_makes_only_the_completed_batch_readable() {
     sync_directory(&directory.0).unwrap();
     assert!(chunks.prepare_fresh_batch_handoff(&current, &[&first]).unwrap().is_none());
 
-    let (sync, completed, paths) = chunks.prepare_fresh_batch_handoff(&current, &[&next]).unwrap().unwrap();
-    let completed: Vec<_> = chunks.finish_fresh_batch_handoff(current, completed, paths, sync.sync())
+    let (sync, completed) = chunks.prepare_fresh_batch_handoff(&current, &[&next]).unwrap().unwrap();
+    let completed: Vec<_> = chunks.finish_fresh_batch_handoff(current, completed, sync.sync())
         .unwrap().collect();
     assert_eq!(chunks.native_anchor_commits(), 2);
     assert_eq!(completed.len(), 1);

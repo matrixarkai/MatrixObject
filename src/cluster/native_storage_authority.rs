@@ -877,19 +877,19 @@ impl NativeStorageAuthority {
     #[cfg(test)]
     pub(super) fn prepare_fresh_handoff_sync(
         &mut self,
-        ready: &[((u64, u64), OwnerState)],
-        reservations: &[((u64, u64), OwnerState)],
+        transitions: &[((u64, u64), OwnerState)],
+        ready_count: usize,
     ) -> io::Result<PendingOwnershipSync> {
-        if ready.is_empty() || reservations.is_empty()
-            || ready.iter().any(|(_, owner)| owner.state != READY)
-            || reservations.iter().any(|(_, owner)| owner.state != PENDING)
-        {
+        if ready_count == 0 || ready_count >= transitions.len() {
             return Err(invalid("expected ready owners followed by fresh reservations"));
         }
-        let mut transitions = Vec::with_capacity(ready.len() + reservations.len());
-        transitions.extend_from_slice(ready);
-        transitions.extend_from_slice(reservations);
-        self.prepare_ownership_sync(&transitions)
+        let (ready, reservations) = transitions.split_at(ready_count);
+        if ready.iter().any(|(_, owner)| owner.state != READY)
+            || reservations.iter().any(|(_, owner)| owner.state != PENDING)
+        {
+            return Err(invalid("invalid state in fresh ownership handoff"));
+        }
+        self.prepare_ownership_sync(transitions)
     }
 
     fn prepare_ownership_sync(
