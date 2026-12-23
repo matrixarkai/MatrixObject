@@ -109,9 +109,9 @@ fn trace_native_create_dispatch(code: u8, payload: &[u8]) -> Option<((u64, u64),
     Some((coordinates, Instant::now()))
 }
 /// A response may finish after its request executor is available again.
-pub(super) enum Response {
+pub(super) enum Response<D> {
     Immediate(Vec<u8>),
-    Deferred(Box<dyn FnOnce(Completion) + Send>),
+    Deferred(D),
 }
 
 /// Retains the input reservation until persistence completes or the task is abandoned.
@@ -428,7 +428,7 @@ pub(super) fn accept_loop_with_authenticated_responders(
     let responders = responders
         .into_iter()
         .map(|mut respond| move |code, payload: Vec<u8>, peer| {
-            Response::Immediate(respond(code, &payload, peer))
+            Response::<fn(Completion)>::Immediate(respond(code, &payload, peer))
         })
         .collect();
     accept_loop_with_peer_context(
@@ -437,11 +437,11 @@ pub(super) fn accept_loop_with_authenticated_responders(
 }
 
 #[cfg(test)]
-fn accept_loop_with_deferred_responders(
+fn accept_loop_with_deferred_responders<D: FnOnce(Completion)>(
     listener: TcpListener,
     requests: &AtomicU64,
     failures: &AtomicU64,
-    responders: Vec<impl FnMut(u8, &[u8]) -> Response + Send>,
+    responders: Vec<impl FnMut(u8, &[u8]) -> Response<D> + Send>,
     stop: Arc<ServerShutdown>,
     options: Options,
     dispatch: Dispatch,
@@ -455,11 +455,11 @@ fn accept_loop_with_deferred_responders(
 }
 
 /// The input reservation outlives decoding even when its buffer moves into a request.
-pub(super) fn accept_loop_with_owned_deferred_responders(
+pub(super) fn accept_loop_with_owned_deferred_responders<D: FnOnce(Completion)>(
     listener: TcpListener,
     requests: &AtomicU64,
     failures: &AtomicU64,
-    responders: Vec<impl FnMut(u8, Vec<u8>) -> Response + Send>,
+    responders: Vec<impl FnMut(u8, Vec<u8>) -> Response<D> + Send>,
     stop: Arc<ServerShutdown>,
     options: Options,
     dispatch: Dispatch,
@@ -472,11 +472,11 @@ pub(super) fn accept_loop_with_owned_deferred_responders(
     );
 }
 
-fn accept_loop_with_peer_context(
+fn accept_loop_with_peer_context<D: FnOnce(Completion)>(
     listener: TcpListener,
     requests: &AtomicU64,
     failures: &AtomicU64,
-    responders: Vec<impl FnMut(u8, Vec<u8>, Option<[u8; 32]>) -> Response + Send>,
+    responders: Vec<impl FnMut(u8, Vec<u8>, Option<[u8; 32]>) -> Response<D> + Send>,
     stop: Arc<ServerShutdown>,
     options: Options,
     dispatch: Dispatch,
@@ -796,9 +796,9 @@ mod tests {
                 vec![move |code, _: &[u8]| {
                     if code == 1 {
                         let pending = pending.clone();
-                        Response::Deferred(Box::new(move |completion| {
+                        Response::Deferred(move |completion: Completion| {
                             let _ = pending.send(completion);
-                        }))
+                        })
                     } else {
                         Response::Immediate(vec![code])
                     }
