@@ -135,6 +135,31 @@ fn an_unpublished_ownership_batch_recovers_to_the_previous_anchor() {
     }
 }
 
+#[cfg(all(target_os = "linux", feature = "replica-server"))]
+#[test]
+fn recovery_ignores_a_synced_spare_ready_anchor() {
+    let directory = Directory::new();
+    let mut authority = NativeStorageAuthority::open(&directory.0).unwrap();
+    authority.begin(owner(), false).unwrap();
+    let key = (3, 11);
+    let ready = OwnerState::from_wire(&owner()).unwrap().ready();
+    let mut prepared = authority.prepare_ready_sync(&[(key, ready)]).unwrap();
+    let spare = NativeStorageAuthority::write_spare_anchor(
+        &prepared.files.paths, &prepared.anchor[..prepared.anchor_len],
+    ).unwrap();
+    spare.sync_data().unwrap();
+    prepared.spare_anchor = Some(spare);
+    sync_registry_data(&prepared.files.registry).unwrap();
+    drop(prepared);
+    drop(authority);
+
+    let mut recovered = NativeStorageAuthority::open(&directory.0).unwrap();
+    assert_eq!(recovered.anchor.sequence, 1);
+    assert!(recovered.authorize(3, 11, 1, [7; 16]).is_err());
+    recovered.complete(3, 11).unwrap();
+    recovered.authorize(3, 11, 1, [7; 16]).unwrap();
+}
+
 #[test]
 fn ready_sync_failure_preserves_the_previous_recovery_anchor() {
     let directory = Directory::new();
