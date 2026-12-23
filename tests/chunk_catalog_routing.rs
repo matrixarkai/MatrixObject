@@ -56,9 +56,10 @@ fn chunk_catalog_routes_only_typed_unadmitted_mutations() {
     for operation in 0..4 {
         let unavailable = TcpListener::bind("127.0.0.1:0").unwrap();
         let absent = unavailable.local_addr().unwrap().to_string();
-        drop(unavailable);
         let (follower, one) = server(Some(encode_reply(&ReplicaReply::NotLeader)));
         let (leader, two) = server(Some(encode_reply(&ReplicaReply::Applied)));
+        // Keep the unused address reserved until both live listeners have bound.
+        drop(unavailable);
         let mut client =
             RemoteReplicaClient::connect_catalog(&[absent, follower, leader.clone()], &options())
                 .unwrap();
