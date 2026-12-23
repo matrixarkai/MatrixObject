@@ -1,6 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 MatrixArkAI
 # Read the benchmark device markers, followed by the pressure worker log.
+function report_pair(left, right,    left_rate, right_rate, difference, status) {
+    # Compare the same two-decimal rates shown in the individual measurements.
+    left_rate = sprintf("%.2f", rates[left]) + 0
+    right_rate = sprintf("%.2f", rates[right]) + 0
+    difference = left_rate - right_rate
+    if (difference < 0) {
+        difference = -difference
+    }
+    if (!(left in ends) || !(right in ends) ||
+        observed[left] != expected_workers || observed[right] != expected_workers) {
+        status = "incomplete"
+    } else if (left_rate < 0.99 * target_rate || right_rate < 0.99 * target_rate ||
+               sprintf("%.2f", difference) + 0 > 1) {
+        status = "unmatched"
+    } else {
+        status = "matched"
+    }
+    printf "NATIVE_PRESSURE_PAIR left=%s right=%s left_syncs_per_second=%.2f right_syncs_per_second=%.2f status=%s\n", \
+        left, right, left_rate, right_rate, status
+}
+
 NR == FNR {
     if ($2 == "start") {
         labels[++window_count] = $1
@@ -44,6 +65,18 @@ END {
         if (label in ends) {
             printf "%s NATIVE_PRESSURE_RATE observed_syncs_per_second=%.2f target_syncs_per_second=%d workers_observed=%d workers_expected=%d\n", \
                 label, rates[label], target_rate, observed[label], expected_workers
+        }
+    }
+    for (index_of_window = 1; index_of_window <= window_count; index_of_window++) {
+        label = labels[index_of_window]
+        if (label ~ /^scale-small-[0-9]+$/) {
+            partner = label
+            sub(/-small-/, "-large-", partner)
+            report_pair(label, partner)
+        } else if (label ~ /^revision-[0-9]+-baseline-[0-9]+$/) {
+            partner = label
+            sub(/-baseline-/, "-candidate-", partner)
+            report_pair(label, partner)
         }
     }
 }
