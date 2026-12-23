@@ -143,6 +143,7 @@ pub struct NativeObjectClient {
     sealed_write_connections: Option<SealedWriteConnections>,
     publication_connections: Option<PublicationConnections>,
     stage_holder_scratch: String,
+    stage_nonce_scratch: Vec<u8>,
 }
 
 struct PublicationConnections {
@@ -201,6 +202,7 @@ impl NativeObjectClient {
             sealed_write_connections: None,
             publication_connections: None,
             stage_holder_scratch: String::new(),
+            stage_nonce_scratch: Vec::new(),
         }
     }
     pub fn with_chunk_bytes(mut self, bytes: u64) -> Result<Self, ObjectError> {
@@ -305,8 +307,6 @@ impl NativeObjectClient {
         let start = NativeStageStart {
             kind: STAGE_REPLACE,
             header: Some(header),
-            holder: holder.into(),
-            request_nonce: nonce.to_vec(),
             target_length: length,
             expected_generation: generation - 1,
             expected_manifest_digest: expected
@@ -315,7 +315,7 @@ impl NativeObjectClient {
                 .unwrap_or_default(),
             ..Default::default()
         };
-        self.begin_stage(start, ttl_ms)
+        self.begin_stage(start, holder, nonce, ttl_ms)
     }
 
     /// Begin replacing an extent-aligned range of a sealed object at its expected generation.
@@ -347,8 +347,6 @@ impl NativeObjectClient {
         let start = NativeStageStart {
             kind: STAGE_REPLACE_RANGE,
             header: Some(header),
-            holder: holder.into(),
-            request_nonce: nonce.to_vec(),
             target_length: base.length,
             base_length: range.start,
             replace_end: range.end,
@@ -357,7 +355,7 @@ impl NativeObjectClient {
             ..Default::default()
         };
         start.replacement_span(base)?;
-        self.begin_stage(start, ttl_ms)
+        self.begin_stage(start, holder, nonce, ttl_ms)
     }
 
     /// Admit a fixed-length overwrite of a pinned sealed object. The stage covers every extent
@@ -453,18 +451,34 @@ impl NativeObjectClient {
 
     fn begin_stage(
         &mut self,
-        start: NativeStageStart,
+        mut start: NativeStageStart,
+        holder: &str,
+        nonce: [u8; 32],
         ttl_ms: u64,
     ) -> Result<NativeStageHandle, NativeObjectError> {
-        let reply = self
-            .call(NativeObjectRequest::mutation(
-                Operation::Begin(NativeBegin {
-                    start: Some(start),
-                    ..Default::default()
-                }),
-                ttl_ms,
-            ))?
-            .0;
+        start.holder = std::mem::take(&mut self.stage_holder_scratch);
+        start.holder.clear();
+        start.holder.push_str(holder);
+        start.request_nonce = std::mem::take(&mut self.stage_nonce_scratch);
+        start.request_nonce.clear();
+        start.request_nonce.extend_from_slice(&nonce);
+        let request = MetaRequest::NativeObject(NativeObjectRequest::mutation(
+            Operation::Begin(NativeBegin {
+                start: Some(start),
+                ..Default::default()
+            }),
+            ttl_ms,
+        ));
+        let result = self.call_native_request(&request);
+        let MetaRequest::NativeObject(native) = request else { unreachable!() };
+        let Some(Operation::Begin(NativeBegin { start: Some(start), .. })) = native.operation else {
+            unreachable!();
+        };
+        if start.holder.len() <= 256 {
+            self.stage_holder_scratch = start.holder;
+        }
+        self.stage_nonce_scratch = start.request_nonce;
+        let (reply, _) = result?;
         Ok(NativeStageHandle {
             start: reply
                 .start
