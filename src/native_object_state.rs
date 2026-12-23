@@ -372,7 +372,7 @@ impl Stage {
                 .sum::<usize>()
             + 128
     }
-    fn extend(&mut self, mut owned: NativeOwnedChunk) -> Result<(), ObjectError> {
+    fn extend(mut self, mut owned: NativeOwnedChunk) -> Result<Self, ObjectError> {
         let extent = owned
             .extent
             .as_ref()
@@ -430,20 +430,20 @@ impl Stage {
         let mut binding = sample.initialized_log.as_mut().unwrap().chunks.pop().unwrap();
         binding.extent_index = extent_index;
 
-        let mut nonces = self.nonces.clone();
+        // The caller owns this candidate stage. A failed insertion discards it,
+        // so the persistent set can be updated directly.
         for replica in &binding.replicas {
             let initialization = replica.initialization.as_slice().try_into()
                 .map_err(|_| corrupt("invalid staged storage initialization"))?;
-            if nonces.insert(initialization).is_some() {
+            if self.nonces.insert(initialization).is_some() {
                 return Err(corrupt("native stage reuses a storage initialization"));
             }
         }
         owned.initialization = Some(binding);
         self.revision = owned.allocation_id;
         self.next_offset = end;
-        self.nonces = nonces;
         self.chunks.push_back(Arc::new(owned));
-        Ok(())
+        Ok(self)
     }
     fn image(&self) -> StageImage {
         StageImage {
@@ -467,7 +467,7 @@ impl Stage {
             stage.tenant = Some(decode_stage_tenant(&image.tenant)?);
         }
         for chunk in image.chunks {
-            stage.extend(chunk)?;
+            stage = stage.extend(chunk)?;
         }
         if stage.revision != image.revision {
             return Err(corrupt("native stage revision mismatch"));
@@ -1462,8 +1462,7 @@ impl NativeObjectState {
         let old = self.live_stage(id, expected_revision, holder, now)?;
         let position = chunk.allocation_id;
         let revision = self.next_revision(position)?;
-        let mut stage = (**old).clone();
-        stage.extend(chunk)?;
+        let stage = (**old).clone().extend(chunk)?;
         // The persistent vector and nonce set share old prefixes. Admission accounts only
         // for this new record, without scanning or serializing a growing stage.
         let add = bytes_cost(stage.chunks.back().unwrap().as_ref());
