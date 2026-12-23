@@ -155,8 +155,8 @@ def write_and_sync(worker):
         if worker_count == 4:
             time.sleep(worker / rate)
         count = 0
+        next_start = time.monotonic()
         while True:
-            start = time.monotonic()
             offset = count % 64 * len(payload)
             if os.pwrite(fd, payload, offset) != len(payload):
                 raise OSError("short pressure write")
@@ -165,7 +165,11 @@ def write_and_sync(worker):
             if count == 1 or count % 16 == 0:
                 with log_lock:
                     print(f"{time.monotonic():.6f} worker={worker} completed={count}")
-            time.sleep(max(0, interval - (time.monotonic() - start)))
+            # Preserve the schedule across ordinary wakeup delay. After an
+            # overrun, start a new interval instead of catching up in a burst.
+            now = time.monotonic()
+            next_start = max(next_start + interval, now)
+            time.sleep(next_start - now)
 
 with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as pool:
     workers = [pool.submit(write_and_sync, worker) for worker in range(worker_count)]
