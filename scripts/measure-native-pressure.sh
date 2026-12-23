@@ -66,6 +66,7 @@ fi
     printf 'sync_target=%s ownership_dwell_us=%s drain_restore=%s\n' "$PRESSURE_RATE" \
         "$dwell" "${PRESSURE_DRAIN_RESTORE:-false}"
     printf 'comparison_dwell_us=%s\n' "$comparison_dwell"
+    printf 'trace_replica_create_dispatch=%s\n' "${MATRIXOBJECT_NATIVE_TRACE_REPLICA_CREATE_DISPATCH:-false}"
     printf 'pressure_workers=%s\n' "$pressure_workers"
     printf 'scale_pairs=%s\n' "$scale_pairs"
     printf 'compare_metadata_wal_fill=%s\n' "${PRESSURE_COMPARE_METADATA_WAL_FILL:-false}"
@@ -257,6 +258,9 @@ leg() {
     grep -q 'NATIVE_CONCURRENT_PUBLICATION_START ' "$logs/$label.log"
     grep -q 'NATIVE_CONCURRENT_PUBLICATION_END ' "$logs/$label.log"
     test "$(grep -c 'NATIVE_REPLICA_PHASE .*samples=512 ' "$logs/$label.log")" -eq 24
+    if [[ "${MATRIXOBJECT_NATIVE_TRACE_REPLICA_CREATE_DISPATCH:-false}" == true && "$executable" == "$binary" ]]; then
+        test "$(grep -c 'NATIVE_REPLICA_DISPATCH_PHASE .*samples=512 ' "$logs/$label.log")" -eq 6
+    fi
     if [[ "$drain" == true ]]; then
         grep -q "NATIVE_CONCURRENT_PREFILL_DRAIN objects=$objects " "$logs/$label.log"
     fi
