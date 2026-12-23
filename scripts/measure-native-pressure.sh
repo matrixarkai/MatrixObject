@@ -54,6 +54,7 @@ if [[ "$scale_pairs" != 2 && "$scale_pairs" != 6 ]]; then
 fi
 {
     git rev-parse HEAD
+    printf 'recycle_ownership_anchor=%s\n' "${MATRIXOBJECT_REPLICA_RECYCLE_OWNERSHIP_ANCHOR:-false}"
     printf 'overlap_last_file=%s\n' "${MATRIXOBJECT_REPLICA_OVERLAP_LAST_FILE:-false}"
     printf 'overlap_ownership_sync=%s\n' "${MATRIXOBJECT_REPLICA_OVERLAP_OWNERSHIP_SYNC:-false}"
     printf 'overlap_reservation_sync=%s\n' "${MATRIXOBJECT_REPLICA_OVERLAP_RESERVATION_SYNC:-false}"
