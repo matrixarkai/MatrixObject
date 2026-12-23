@@ -78,6 +78,62 @@ pub(super) struct PendingFreshBatch {
     files_synced: bool,
 }
 
+#[cfg(test)]
+type FreshFileWork = [Option<FileSync>; MAX_GROUP_REQUESTS / 2];
+
+#[cfg(test)]
+struct FreshFileWorker {
+    requests: Option<std::sync::mpsc::SyncSender<FreshFileWork>>,
+    replies: std::sync::mpsc::Receiver<std::io::Result<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static FRESH_FILE_WORKER: std::cell::RefCell<Option<FreshFileWorker>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+impl FreshFileWorker {
+    fn start() -> Result<Self, ObjectError> {
+        let (requests, work) = std::sync::mpsc::sync_channel::<FreshFileWork>(1);
+        let (reply, replies) = std::sync::mpsc::sync_channel(1);
+        let thread = std::thread::Builder::new().name("native-chunk-sync".into()).spawn(move || {
+            while let Ok(files) = work.recv() {
+                let synced = files.into_iter().flatten().try_for_each(|file| (file.syncer)(&file.file));
+                if reply.send(synced).is_err() {
+                    break;
+                }
+            }
+        }).map_err(|error| ObjectError::Corruption(format!("could not start fresh file sync worker: {error}")))?;
+        Ok(Self { requests: Some(requests), replies, thread: Some(thread) })
+    }
+
+    fn sync(&self, first: &[PendingSync], second: &[PendingSync]) -> Result<(), ObjectError> {
+        let work = std::array::from_fn(|index| second.get(index).map(|pending| FileSync {
+            file: Arc::clone(&pending.file),
+            syncer: pending.syncer,
+        }));
+        let stopped = || ObjectError::Corruption("fresh file synchronization worker stopped".into());
+        self.requests.as_ref().unwrap().send(work).map_err(|_| stopped())?;
+        let first = sync_pending(first);
+        let second = self.replies.recv().map_err(|_| stopped())?
+            .map_err(|error| ObjectError::Corruption(format!("log chunk sync failed: {error}")));
+        first.and(second)
+    }
+}
+
+#[cfg(test)]
+impl Drop for FreshFileWorker {
+    fn drop(&mut self) {
+        drop(self.requests.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 impl PendingFreshBatch {
     pub(super) fn needs_directory_sync(&self) -> bool {
         !self.files.is_empty()
@@ -115,13 +171,11 @@ impl PendingFreshBatch {
             std::env::var("MATRIXOBJECT_TEST_PARALLEL_FRESH_SYNC").as_deref() == Ok("true")
         }) {
             let (first, second) = self.files.split_at(count.div_ceil(2));
-            std::thread::scope(|scope| {
-                let worker = scope.spawn(|| sync_pending(second));
-                let first_result = sync_pending(first);
-                let second_result = worker.join().map_err(|_| {
-                    ObjectError::Corruption("fresh file synchronization worker stopped".into())
-                })?;
-                first_result.and(second_result)
+            FRESH_FILE_WORKER.with_borrow_mut(|worker| {
+                if worker.is_none() {
+                    *worker = Some(FreshFileWorker::start()?);
+                }
+                worker.as_ref().unwrap().sync(first, second)
             })?;
             self.files_synced = true;
             return Ok(());
