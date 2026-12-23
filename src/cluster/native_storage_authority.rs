@@ -154,7 +154,7 @@ struct RegistrySyncRequest {
     directory: Option<Arc<Path>>,
     last_file: Option<FileSync>,
     #[cfg(all(target_os = "linux", feature = "replica-server"))]
-    appended: (u64, u64),
+    writeback_range: Option<(i64, i64)>,
 }
 
 fn sync_registry_data(registry: &File) -> io::Result<()> {
@@ -184,23 +184,20 @@ impl RegistrySyncWorker {
                     directory,
                     last_file,
                     #[cfg(all(target_os = "linux", feature = "replica-server"))]
-                    appended,
+                    writeback_range,
                 }) = work.recv() {
                     #[cfg(all(target_os = "linux", feature = "replica-server"))]
-                    if !registry_first && (directory.is_some() || last_file.is_some()) {
+                    if let Some((offset, length)) = writeback_range.filter(|_| {
+                        !registry_first && (directory.is_some() || last_file.is_some())
+                    }) {
                         use std::os::fd::AsRawFd;
 
-                        if let (Ok(offset), Ok(length)) =
-                            (i64::try_from(appended.0), i64::try_from(appended.1))
-                        {
-                            // The live registry owns the descriptor. This advisory
-                            // request starts writeback for the new suffix. The
-                            // blocking registry sync below still makes it durable.
-                            unsafe {
-                                libc::sync_file_range(
-                                    registry.as_raw_fd(), offset, length, libc::SYNC_FILE_RANGE_WRITE,
-                                );
-                            }
+                        // The live registry owns the descriptor. The blocking
+                        // registry sync below still makes the suffix durable.
+                        unsafe {
+                            libc::sync_file_range(
+                                registry.as_raw_fd(), offset, length, libc::SYNC_FILE_RANGE_WRITE,
+                            );
                         }
                     }
                     // This suffix is not authoritative until its anchor is published.
@@ -306,7 +303,7 @@ pub(super) struct PendingOwnershipSync {
     anchor_len: usize,
     registry_synced: bool,
     #[cfg(all(target_os = "linux", feature = "replica-server"))]
-    appended: (u64, u64),
+    writeback_range: Option<(i64, i64)>,
 }
 
 #[cfg(test)]
@@ -385,7 +382,7 @@ impl PendingOwnershipSync {
                 directory,
                 last_file,
                 #[cfg(all(target_os = "linux", feature = "replica-server"))]
-                appended: self.appended,
+                writeback_range: self.writeback_range,
             })
     }
 
@@ -796,6 +793,15 @@ impl NativeStorageAuthority {
         #[cfg(all(target_os = "linux", feature = "replica-server"))]
         let previous_length = self.anchor.length;
         self.append_distinct(transitions)?;
+        // Reserve early writeback for ready batches with multiple files to sync.
+        #[cfg(all(target_os = "linux", feature = "replica-server"))]
+        let writeback_range = if transitions.len() > 1 && transitions[0].1.state == READY {
+            i64::try_from(previous_length).ok().zip(
+                i64::try_from(self.anchor.length - previous_length).ok(),
+            )
+        } else {
+            None
+        };
         let (anchor, anchor_len) = Self::encode_anchor(&self.anchor)?;
         self.ownership_sync_in_flight = true;
         // The committed owner map is still valid for reads. A second writer must wait.
@@ -806,7 +812,7 @@ impl NativeStorageAuthority {
             anchor_len,
             registry_synced: false,
             #[cfg(all(target_os = "linux", feature = "replica-server"))]
-            appended: (previous_length, self.anchor.length - previous_length),
+            writeback_range,
         })
     }
 
