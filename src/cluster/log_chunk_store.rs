@@ -988,6 +988,18 @@ impl LogChunkStore {
     }
 
     #[cfg(test)]
+    pub(super) fn reserve_initial_pipeline_test_batch(&mut self, requests: &[&LogOpRequest]) -> Result<(), ObjectError> {
+        let pending = self.prepare_fresh_batch_reservations(requests)?
+            .expect("test requests are fresh");
+        let result = pending.sync();
+        let transitions = std::mem::take(&mut self.completing_native_batch);
+        let result = self.native_authority()?.finish_ownership_sync(&transitions, result)
+            .map_err(|error| ObjectError::Corruption(error.to_string()));
+        self.completing_native_batch = transitions;
+        result
+    }
+
+    #[cfg(test)]
     pub(super) fn stage_handed_off_reservations(&mut self, requests: &[&LogOpRequest]) -> PendingFreshBatch {
         let prepared = std::mem::take(&mut self.completing_native_batch);
         self.stage_reserved_fresh_batch(requests, prepared)
