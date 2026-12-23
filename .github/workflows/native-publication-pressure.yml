@@ -224,7 +224,7 @@ jobs:
           trap cleanup_mounts EXIT
           mkdir "$volume/mount"
           fallocate -l 4G "$volume/ext4.img"
-          mkfs.ext4 -q -F -b 1024 "$volume/ext4.img"
+          mkfs.ext4 -q -F -b 4096 "$volume/ext4.img"
           sudo mount -o loop,data=ordered,barrier=1 "$volume/ext4.img" "$volume/mount"
           sudo chown "$(id -u):$(id -g)" "$volume/mount"
           export NATIVE_PRESSURE_SCRATCH_ROOT="$volume/mount"
