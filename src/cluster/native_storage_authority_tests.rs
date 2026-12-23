@@ -324,6 +324,48 @@ fn fresh_batch_handoff_makes_only_the_completed_batch_readable() {
     assert_eq!(authority.anchor.sequence, 4);
 }
 
+#[cfg(all(target_os = "linux", feature = "metadata-consensus"))]
+#[test]
+fn warmed_fresh_handoff_preparation_uses_no_heap_allocations() {
+    use crate::cluster::meta_server::native_object_path_tests::allocation_measurement;
+    use super::super::log_op::{LogOpRequest, FLAG_CREATE_SEALED};
+
+    let directory = Directory::new();
+    let mut chunks = store(&directory.0);
+    let root = probe_storage(&mut chunks);
+    let create = |chunk| {
+        let mut request = LogOpRequest::append_published(
+            3, chunk, 1, 9, 0, b"data".to_vec(), [3; 16], 4, [7; 16],
+        ).for_storage(root, [7; 16]);
+        request.flags = FLAG_CREATE_SEALED;
+        request
+    };
+    let first = create(11);
+    let second = create(12);
+    let third = create(13);
+    let mut batch = chunks.prepare_fresh_sealed_batch(&[&first]).unwrap().unwrap();
+
+    for (next, measure) in [(&second, false), (&third, true)] {
+        batch.sync_files(false).unwrap();
+        sync_directory(&directory.0).unwrap();
+        if measure {
+            allocation_measurement::start();
+        }
+        let prepared = chunks.prepare_fresh_batch_handoff(&batch, &[next]);
+        if measure {
+            assert_eq!(allocation_measurement::finish(), (0, 0));
+        }
+        let (sync, ready) = prepared.unwrap().unwrap();
+        assert!(chunks.finish_fresh_batch_handoff(batch, ready, sync.sync()).unwrap()
+            .all(|reply| reply.unwrap().sealed));
+        batch = chunks.stage_handed_off_reservations(&[next]);
+    }
+
+    batch.sync_files(false).unwrap();
+    sync_directory(&directory.0).unwrap();
+    assert!(chunks.finish_fresh_sealed_batch(batch).unwrap().all(|reply| reply.unwrap().sealed));
+}
+
 #[test]
 fn fresh_sealed_batch_commits_distinct_owners_and_preserves_retry_checks() {
     use super::super::log_op::{LogOpRequest, FLAG_CREATE_SEALED};
