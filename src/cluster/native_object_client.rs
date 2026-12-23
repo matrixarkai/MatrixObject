@@ -617,6 +617,37 @@ impl NativeObjectClient {
         Ok(stage.chunks[index].clone())
     }
 
+    fn placed_group(
+        &mut self,
+        stage: &NativeStageHandle,
+        length: u64,
+    ) -> Result<ChunkGroupConfig, NativeObjectError> {
+        let mut holder = std::mem::take(&mut self.stage_holder_scratch);
+        holder.clone_from(&stage.start.holder);
+        let mut request_nonce = std::mem::take(&mut self.stage_nonce_scratch);
+        request_nonce.clone_from(&stage.start.request_nonce);
+        let request = MetaRequest::NativeObject(NativeObjectRequest::query(NativeObjectRead {
+            kind: 7,
+            stage_id: stage.start.stage_id,
+            holder,
+            request_nonce,
+            placement_length: length,
+            ..Default::default()
+        }));
+        let result = self.call_native_request(&request);
+        let MetaRequest::NativeObject(NativeObjectRequest { read: Some(read), .. }) = request else {
+            unreachable!();
+        };
+        if read.holder.len() <= 256 {
+            self.stage_holder_scratch = read.holder;
+        }
+        self.stage_nonce_scratch = read.request_nonce;
+        let route = result?.0.placement_route
+            .ok_or_else(|| invalid("native placement reply omitted its route"))?;
+        route.membership_fence()?;
+        Self::native_group(route)
+    }
+
     #[cfg(all(test, feature = "metadata-consensus"))]
     pub(crate) fn measure_allocate(
         &mut self,
@@ -691,18 +722,7 @@ impl NativeObjectClient {
                 self.group(group_id)?
             }
         } else {
-            let reply = self.call(NativeObjectRequest::query(NativeObjectRead {
-                kind: 7,
-                stage_id: stage.start.stage_id,
-                holder: stage.start.holder.clone(),
-                request_nonce: stage.start.request_nonce.clone(),
-                placement_length: length,
-                ..Default::default()
-            }))?.0;
-            let route = reply.placement_route
-                .ok_or_else(|| invalid("native placement reply omitted its route"))?;
-            route.membership_fence()?;
-            Self::native_group(route)?
+            self.placed_group(stage, length)?
         };
         #[cfg(test)]
         let routing = routing.map(|start| start.elapsed());
