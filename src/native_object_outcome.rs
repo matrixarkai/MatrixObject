@@ -730,8 +730,7 @@ impl NativeObjectChange {
                 let start = draft
                     .state
                     .stage_start(reference.stage_id)
-                    .ok_or_else(|| refused("native publication stage is missing"))?
-                    .clone();
+                    .ok_or_else(|| refused("native publication stage is missing"))?;
                 let id = start.header()?.object_id();
                 if service.object_manifests.get(&id).is_some()
                     || service.object_manifests.names_key(&id)
@@ -743,6 +742,15 @@ impl NativeObjectChange {
                     return Err(refused("native publication writer lease changed"));
                 }
                 let manifest = command.manifest.as_ref().unwrap();
+                let lease = manifest
+                    .extents
+                    .last()
+                    .is_some_and(|extent| extent.flags == CHUNK_FLAG_TAIL)
+                    .then(|| WriterLease {
+                        holder: start.holder.clone(),
+                        epoch: start.writer_epoch,
+                        expires_at_ms: start.expires_at_ms,
+                    });
                 draft.publication = draft.state.prepare_publish(
                     reference.stage_id,
                     reference.expected_revision,
@@ -755,21 +763,12 @@ impl NativeObjectChange {
                     service.cluster_features.has(crate::cluster_features::FEATURE_NATIVE_PARTIAL_REPLACEMENT),
                     service.cluster_features.has(crate::cluster_features::FEATURE_NATIVE_PARTIAL_PUBLICATION_RECEIPTS),
                 )?;
-                if manifest
-                    .extents
-                    .last()
-                    .is_some_and(|e| e.flags == CHUNK_FLAG_TAIL)
-                {
+                if let Some(lease) = lease {
                     if command.expected_lease.is_none()
                         && draft.leases.len() >= crate::log_chunk_outcome::MAX_WRITER_LEASES
                     {
                         return Err(refused("native writer lease table is full"));
                     }
-                    let lease = WriterLease {
-                        holder: start.holder,
-                        epoch: start.writer_epoch,
-                        expires_at_ms: start.expires_at_ms,
-                    };
                     lease.validate()?;
                     draft.leases.set(&id.bucket, &id.key, &lease);
                 } else {
