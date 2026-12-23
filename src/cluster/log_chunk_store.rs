@@ -980,7 +980,11 @@ impl LogChunkStore {
         let key = (request.volume, request.chunk);
         let writes_enabled = self.publication_writes;
         let payload_limit = self.publication_payload_limit;
-        let completed_creation = request.version==5 && request.initializes_chunk()
+        // A fresh reservation has just installed a pending owner, so only
+        // initialization retries need to check for a previously ready owner.
+        let completed_creation = request.version == 5
+            && request.initializes_chunk()
+            && !initialization.is_some_and(|(_, fresh)| fresh)
             && self.native_authority.as_ref().is_some_and(|a| a.is_ready(request.volume,request.chunk));
         let create = request.is_mutation() && (request.version < 4 || request.initializes_chunk());
         let Some(chunk) = self.chunk(request, create, initialization)?
