@@ -305,6 +305,8 @@ pub(super) struct PendingOwnershipSync {
     reservation: bool,
     #[cfg(all(target_os = "linux", feature = "replica-server"))]
     writeback_range: Option<(i64, i64)>,
+    #[cfg(all(target_os = "linux", feature = "replica-server"))]
+    spare_anchor: Option<File>,
 }
 
 #[cfg(test)]
@@ -316,6 +318,37 @@ pub(super) struct OwnershipSyncTimings {
 }
 
 impl PendingOwnershipSync {
+    #[cfg(all(target_os = "linux", feature = "replica-server"))]
+    fn recycle_anchor_enabled() -> bool {
+        static RECYCLE: OnceLock<bool> = OnceLock::new();
+        *RECYCLE.get_or_init(|| {
+            std::env::var("MATRIXOBJECT_REPLICA_RECYCLE_OWNERSHIP_ANCHOR").as_deref() == Ok("true")
+        })
+    }
+
+    pub(super) fn start_ready_anchor_writeback(&mut self) -> io::Result<()> {
+        #[cfg(all(target_os = "linux", feature = "replica-server"))]
+        {
+            use std::os::fd::AsRawFd;
+
+            static EARLY_WRITEBACK: OnceLock<bool> = OnceLock::new();
+            if Self::recycle_anchor_enabled() && *EARLY_WRITEBACK.get_or_init(|| {
+                std::env::var("MATRIXOBJECT_REPLICA_EARLY_READY_ANCHOR_WRITEBACK").as_deref() == Ok("true")
+            }) {
+                let spare = NativeStorageAuthority::write_spare_anchor(
+                    &self.files.paths, &self.anchor[..self.anchor_len],
+                )?;
+                // This is only a writeback hint. Publication still follows a
+                // blocking data sync and successful chunk and registry syncs.
+                unsafe {
+                    libc::sync_file_range(spare.as_raw_fd(), 0, 0, libc::SYNC_FILE_RANGE_WRITE);
+                }
+                self.spare_anchor = Some(spare);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn sync(self) -> io::Result<()> {
         self.sync_with_timings(#[cfg(test)] None)
     }
@@ -360,10 +393,13 @@ impl PendingOwnershipSync {
         });
         #[cfg(all(target_os = "linux", feature = "replica-server"))]
         {
-            static RECYCLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if *RECYCLE.get_or_init(|| {
-                std::env::var("MATRIXOBJECT_REPLICA_RECYCLE_OWNERSHIP_ANCHOR").as_deref() == Ok("true")
-            }) {
+            if let Some(spare) = &self.spare_anchor {
+                return NativeStorageAuthority::sync_and_publish_spare_anchor(
+                    &self.files.paths, || spare.sync_data(), before_publish,
+                    #[cfg(test)] timings,
+                );
+            }
+            if Self::recycle_anchor_enabled() {
                 return NativeStorageAuthority::recycle_anchor_frame(
                     &self.files.paths, &self.anchor[..self.anchor_len], before_publish,
                     #[cfg(test)] timings,
@@ -657,18 +693,42 @@ impl NativeStorageAuthority {
         before_publish: impl FnOnce() -> io::Result<()>,
         #[cfg(test)] timings: Option<&OwnershipSyncTimings>,
     ) -> io::Result<()> {
-        use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        // Linux data sync also persists the frame length after a resize.
+        Self::sync_and_publish_spare_anchor(
+            paths, || Self::write_spare_anchor(paths, frame)?.sync_data(), before_publish,
+            #[cfg(test)] timings,
+        )
+    }
 
+    #[cfg(all(target_os = "linux", feature = "replica-server"))]
+    fn sync_and_publish_spare_anchor(
+        paths: &AnchorPaths,
+        sync: impl FnOnce() -> io::Result<()>,
+        before_publish: impl FnOnce() -> io::Result<()>,
+        #[cfg(test)] timings: Option<&OwnershipSyncTimings>,
+    ) -> io::Result<()> {
         #[cfg(test)]
         let file_started = timings.map(|_| std::time::Instant::now());
-        let (pending, published) = paths.exchange_paths.get_or_init(|| {
-            let pending = std::ffi::CString::new(paths.pending.as_os_str().as_bytes()).ok()?;
-            let published = std::ffi::CString::new(paths.published.as_os_str().as_bytes()).ok()?;
-            Some((pending, published))
-        }).as_ref().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "invalid ownership anchor path")
-        })?;
+        sync()?;
+        #[cfg(test)]
+        if let Some((timings, started)) = timings.zip(file_started) {
+            timings.anchor_file.set(started.elapsed());
+        }
+        before_publish()?;
+        #[cfg(test)]
+        let publish_started = timings.map(|_| std::time::Instant::now());
+        Self::publish_spare_anchor(paths)?;
+        #[cfg(test)]
+        if let Some((timings, started)) = timings.zip(publish_started) {
+            timings.anchor_publish.set(started.elapsed());
+        }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "replica-server"))]
+    fn write_spare_anchor(paths: &AnchorPaths, frame: &[u8]) -> io::Result<File> {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
         let mut file = OpenOptions::new()
             .write(true)
             .create(true)
@@ -683,16 +743,20 @@ impl NativeStorageAuthority {
         if metadata.len() > frame.len() as u64 {
             file.set_len(frame.len() as u64)?;
         }
-        // Linux data sync also persists the frame length after a resize.
-        file.sync_data()?;
-        drop(file);
-        #[cfg(test)]
-        if let Some((timings, started)) = timings.zip(file_started) {
-            timings.anchor_file.set(started.elapsed());
-        }
-        before_publish()?;
-        #[cfg(test)]
-        let publish_started = timings.map(|_| std::time::Instant::now());
+        Ok(file)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "replica-server"))]
+    fn publish_spare_anchor(paths: &AnchorPaths) -> io::Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+
+        let (pending, published) = paths.exchange_paths.get_or_init(|| {
+            let pending = std::ffi::CString::new(paths.pending.as_os_str().as_bytes()).ok()?;
+            let published = std::ffi::CString::new(paths.published.as_os_str().as_bytes()).ok()?;
+            Some((pending, published))
+        }).as_ref().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "invalid ownership anchor path")
+        })?;
         // Both path buffers are live for the call. The authority's writer
         // owns the unpublished slot until the directory sync completes.
         let exchanged = unsafe {
@@ -709,12 +773,7 @@ impl NativeStorageAuthority {
             }
             std::fs::rename(&paths.pending, &paths.published)?;
         }
-        sync_directory(&paths.directory)?;
-        #[cfg(test)]
-        if let Some((timings, started)) = timings.zip(publish_started) {
-            timings.anchor_publish.set(started.elapsed());
-        }
-        Ok(())
+        sync_directory(&paths.directory)
     }
     fn check_transition(
         previous: Option<&OwnerState>,
@@ -822,6 +881,8 @@ impl NativeStorageAuthority {
             reservation: false,
             #[cfg(all(target_os = "linux", feature = "replica-server"))]
             writeback_range,
+            #[cfg(all(target_os = "linux", feature = "replica-server"))]
+            spare_anchor: None,
         })
     }
 

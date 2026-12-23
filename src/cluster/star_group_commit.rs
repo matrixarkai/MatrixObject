@@ -604,6 +604,11 @@ fn apply_jobs<'a>(
                             None
                         };
                         drop(guard);
+                        if let Some(ready) = early_ready.as_mut() {
+                            ready.start_ready_anchor_writeback()
+                                .map_err(|error| ObjectError::Corruption(error.to_string()))
+                                .map_err(fail)?;
+                        }
                         static OVERLAP_DIRECTORY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                         let overlap_directory = early_ready.is_some() && *OVERLAP_DIRECTORY.get_or_init(|| {
                             std::env::var("MATRIXOBJECT_REPLICA_OVERLAP_FRESH_DIRECTORY").as_deref() == Ok("true")

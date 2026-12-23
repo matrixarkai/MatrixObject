@@ -57,6 +57,7 @@ fi
     printf 'overlap_last_file=%s\n' "${MATRIXOBJECT_REPLICA_OVERLAP_LAST_FILE:-false}"
     printf 'overlap_ownership_sync=%s\n' "${MATRIXOBJECT_REPLICA_OVERLAP_OWNERSHIP_SYNC:-false}"
     printf 'overlap_reservation_sync=%s\n' "${MATRIXOBJECT_REPLICA_OVERLAP_RESERVATION_SYNC:-false}"
+    printf 'early_ready_anchor_writeback=%s\n' "${MATRIXOBJECT_REPLICA_EARLY_READY_ANCHOR_WRITEBACK:-false}"
     printf 'ready_registry_first=%s\n' "${MATRIXOBJECT_REPLICA_READY_REGISTRY_FIRST:-false}"
     printf 'compare_ownership_sync=%s\n' "${PRESSURE_COMPARE_OWNERSHIP_SYNC:-false}"
     sha256sum "$binary"
