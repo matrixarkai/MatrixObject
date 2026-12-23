@@ -77,6 +77,15 @@ END {
             partner = label
             sub(/-baseline-/, "-candidate-", partner)
             report_pair(label, partner)
+        } else if (label ~ /^layout-[0-9]+-shared-[0-9]+$/) {
+            partner = label
+            sub(/-shared-/, "-isolated-", partner)
+            report_pair(label, partner)
+        }
+        if (label ~ /^layout-128-(shared|isolated)-[0-9]+$/) {
+            partner = label
+            sub(/-128-/, "-16384-", partner)
+            report_pair(label, partner)
         }
     }
 }
