@@ -206,15 +206,15 @@ impl RegistrySyncWorker {
                         (registry_first && (directory.is_some() || last_file.is_some()))
                             .then(|| sync_registry_data(&registry));
                     #[cfg(test)]
-                    let file_start = last_file.as_ref().map(|_| std::time::Instant::now());
-                    let file_synced = last_file.as_ref().map_or(Ok(()), |work| (work.syncer)(&work.file));
-                    #[cfg(test)]
-                    let file_elapsed = file_start.map(|start| start.elapsed());
-                    #[cfg(test)]
                     let start = directory.as_ref().map(|_| std::time::Instant::now());
                     let synced = directory.as_deref().map_or(Ok(()), sync_directory);
                     #[cfg(test)]
                     let directory_elapsed = start.map(|start| start.elapsed());
+                    #[cfg(test)]
+                    let file_start = last_file.as_ref().map(|_| std::time::Instant::now());
+                    let file_synced = last_file.as_ref().map_or(Ok(()), |work| (work.syncer)(&work.file));
+                    #[cfg(test)]
+                    let file_elapsed = file_start.map(|start| start.elapsed());
                     let result = file_synced.and(synced).and_then(|()| {
                         registry_synced.unwrap_or_else(|| sync_registry_data(&registry))
                     });
