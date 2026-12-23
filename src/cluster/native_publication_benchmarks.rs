@@ -470,7 +470,7 @@ fn measure_repair_pacing_across_destinations() {
 #[ignore = "release-mode publication benchmark with concurrent network clients"]
 fn measure_concurrent_native_publication() {
     use crate::cluster::meta_server::native_object_path_tests::allocation_measurement;
-    const PER_CLIENT: usize = 64;
+    const PER_CLIENT: usize = 128;
     const PAYLOAD: [u8; 4096] = [63; 4096];
     let trace_publication = std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_CONCURRENT_PUBLICATION").is_some();
     let trace_durability = std::env::var_os("MATRIXOBJECT_TEST_TRACE_REPLICA_DURABILITY").is_some();

@@ -283,12 +283,18 @@ leg fixed-on-2 16384 on
 leg fixed-off-2 16384 off
 for ((pair = 1; pair <= scale_pairs; pair++)); do
     if ((pair % 2)); then
-        leg "scale-small-$pair" 128 off
-        leg "scale-large-$pair" 16384 off
+        corpora=(128 16384)
+        reuse_modes=(false true)
     else
-        leg "scale-large-$pair" 16384 off
-        leg "scale-small-$pair" 128 off
+        corpora=(16384 128)
+        reuse_modes=(true false)
     fi
+    for objects in "${corpora[@]}"; do
+        for reuse in "${reuse_modes[@]}"; do
+            MATRIXOBJECT_REPLICA_RECYCLE_OWNERSHIP_ANCHOR="$reuse" \
+                leg "recycle-$objects-$reuse-$pair" "$objects" off
+        done
+    done
 done
 
 if [[ "$dwell" != "$comparison_dwell" ]]; then
