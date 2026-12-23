@@ -77,6 +77,10 @@ END {
             partner = label
             sub(/-baseline-/, "-candidate-", partner)
             report_pair(label, partner)
+        } else if (label ~ /^recycle-[0-9]+-false-[0-9]+$/) {
+            partner = label
+            sub(/-false-/, "-true-", partner)
+            report_pair(label, partner)
         }
     }
 }
