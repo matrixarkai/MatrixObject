@@ -4,6 +4,7 @@ set -euo pipefail
 logs="$RUNNER_TEMP/native-pressure-logs"
 scratch=$(mktemp -d "${NATIVE_PRESSURE_SCRATCH_ROOT:-$RUNNER_TEMP}/native-pressure.XXXXXX")
 load_root=${NATIVE_PRESSURE_LOAD_ROOT:-$scratch}
+metadata_root=${MATRIXOBJECT_NATIVE_METADATA_RESTORE_ROOT:-}
 seed=$(mktemp -d /dev/shm/native-pressure.XXXXXX)
 pressure_pid=
 journal_trace=
@@ -200,6 +201,19 @@ if [[ "$load_root" != "$scratch" ]]; then
     fi
 fi
 
+metadata_device_stats=
+journal_filter="dev == $((${device%:*} * 1048576 + ${device#*:}))"
+if [[ -n "$metadata_root" ]]; then
+    metadata_device=$(findmnt -T "$metadata_root" -rn -o MAJ:MIN)
+    metadata_device_stats="/sys/dev/block/$metadata_device/stat"
+    if [[ "$metadata_device" == "$device" || "$metadata_device" == "${load_device:-}" || ! -r "$metadata_device_stats" ]]; then
+        echo 'Expected a separate, readable metadata device.' >&2
+        exit 1
+    fi
+    printf 'replica_device=%s metadata_device=%s\n' "$device" "$metadata_device" >> "$logs/host.log"
+    journal_filter+=" || dev == $((${metadata_device%:*} * 1048576 + ${metadata_device#*:}))"
+fi
+
 if [[ "${PRESSURE_TRACE_WORKLOAD_JOURNAL:-false}" == true ]]; then
     if [[ -z "$load_device_stats" || "$(findmnt -T "$scratch" -rn -o FSTYPE)" != ext4 ]]; then
         echo 'Workload journal tracing requires separate ext4 workload and pressure devices.' >&2
@@ -212,11 +226,11 @@ if [[ "${PRESSURE_TRACE_WORKLOAD_JOURNAL:-false}" == true ]]; then
     sudo mkdir "$trace_instance"
     journal_trace=$trace_instance
     journal_event="$journal_trace/events/jbd2/jbd2_run_stats"
-    printf 'dev == %d\n' "$((${device%:*} * 1048576 + ${device#*:}))" |
+    printf '%s\n' "$journal_filter" |
         sudo tee "$journal_event/filter" >/dev/null
     printf '4096\n' | sudo tee "$journal_trace/buffer_size_kb" >/dev/null
     printf '1\n' | sudo tee "$journal_event/enable" "$journal_trace/tracing_on" >/dev/null
-    touch "$logs/device.log" "$logs/pressure-device.log"
+    touch "$logs/device.log" "$logs/pressure-device.log" "$logs/metadata-device.log"
     measurement_awk=(sudo awk)
 fi
 
@@ -242,7 +256,7 @@ leg() {
     local attempt
     for attempt in 1 2 3; do
         # Finish teardown before creating a fresh restore from the same snapshot.
-        sync -f -- "$scratch"
+        sync -f -- "$scratch" ${metadata_root:+"$metadata_root"}
         if env -u MATRIXOBJECT_REPLICA_OVERLAP_READY_REGISTRY -u MATRIXOBJECT_NATIVE_DRAIN_PREFILL_RESTORE "${settings[@]}" \
         TMPDIR="$scratch/restore" MATRIXOBJECT_NATIVE_CONCURRENT_PREFILL_OBJECTS="$objects" \
         MATRIXOBJECT_NATIVE_RESTORE_PREFILL="$snapshot" \
@@ -253,6 +267,7 @@ leg() {
         "$executable" "${benchmark_args[@]}" 2>&1 | "${measurement_awk[@]}" \
             -v label="$label" -v device="$device_stats" -v output="$logs/device.log" \
             -v journal_marker="${journal_trace:+$journal_trace/trace_marker}" \
+            -v metadata_device="$metadata_device_stats" -v metadata_output="$logs/metadata-device.log" \
             -v load_device="$load_device_stats" -v load_output="$logs/pressure-device.log" '
         /NATIVE_CONCURRENT_PUBLICATION_(START|END) / {
             if ((getline uptime < "/proc/uptime") != 1 || (getline stats < device) != 1) {
@@ -267,6 +282,14 @@ leg() {
             }
             print label, marker, uptime, stats >> output
             fflush(output)
+            if (metadata_device != "") {
+                if ((getline metadata_stats < metadata_device) != 1) {
+                    exit 1
+                }
+                close(metadata_device)
+                print label, marker, uptime, metadata_stats >> metadata_output
+                fflush(metadata_output)
+            }
             if (load_device != "") {
                 if ((getline load_stats < load_device) != 1) {
                     exit 1
