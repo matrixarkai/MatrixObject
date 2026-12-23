@@ -2641,8 +2641,8 @@ jobs:
           unset RUST_TEST_NOCAPTURE
           cargo test --locked --features metadata-consensus --lib native_object_path_tests -- --test-threads=1 --color never 2>&1 | tee /tmp/native-object-processes.log
           log=/tmp/native-object-processes.log
-          [ "$(grep -Fxc 'running 19 tests' "$log" || true)" = 1 ]
-          [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 19 ]
+          [ "$(grep -Fxc 'running 20 tests' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 20 ]
           for name in \
             native_allocation_and_publication_fan_out_before_waiting_for_replies \
             native_chunk_recovers_after_durable_write_replies_are_lost \
@@ -2651,6 +2651,7 @@ jobs:
             native_placement_publishes_to_the_healthy_group_during_drain \
             native_publication_reconnects_after_a_lost_probe_reply \
             native_publication_reconnects_after_a_sealed_write_replica_restarts \
+            native_reused_allocation_probes_each_replica_once \
             native_stage_prefixes_are_sealed_before_more_chunks_are_written \
             native_staged_write_reaches_every_member_before_waiting_for_any_acknowledgment \
             native_writer_renewal_keeps_original_attempts_across_process_restarts
@@ -2671,7 +2672,7 @@ jobs:
             [ "$(grep -Fc "test cluster::meta_server::native_object_path_tests::$name ... ignored" "$log" || true)" = 1 ]
           done
           [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
-          [ "$(grep -Ec '^test result: ok\. 10 passed; 0 failed; 9 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test result: ok\. 11 passed; 0 failed; 9 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
       - name: retain initialized object process controls
         if: always()
         uses: actions/upload-artifact@v4
