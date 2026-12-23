@@ -46,7 +46,7 @@ fn metadata_peer_tuning(
     #[cfg(test)]
     let log_cache_bytes = std::env::var("MATRIXOBJECT_NATIVE_TEST_LOG_CACHE_BYTES")
         .map(|bytes| bytes.parse::<u64>().map_err(invalid))
-        .unwrap_or(Ok(log_cache_bytes))?;
+        .unwrap_or(Ok(log_cache_bytes * 8))?;
     Ok(matrixraft::peer_runtime::PeerTuning {
         // Retain cold committed history in the journal independently of checkpoint cadence.
         max_log_cache_bytes: Some(log_cache_bytes),
