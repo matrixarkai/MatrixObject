@@ -87,8 +87,8 @@ fi
     nproc
 } | tee "$logs/host.log"
 
-metadata_bind_collision() {
-    grep -Eq 'meta [0-9]+ did not start:' "$1" &&
+fixture_bind_collision() {
+    grep -Eq '(meta|data) [0-9]+ did not start:' "$1" &&
         grep -Fq 'kind: AddrInUse' "$1"
 }
 
@@ -103,11 +103,11 @@ save_prefill() {
             "$binary" "${benchmark_args[@]}" > "$log" 2>&1; then
             break
         fi
-        if [[ "$attempt" == 3 || -e "$snapshot" ]] || ! metadata_bind_collision "$log"; then
+        if [[ "$attempt" == 3 || -e "$snapshot" ]] || ! fixture_bind_collision "$log"; then
             return 1
         fi
         mv -- "$log" "$logs/seed-$objects$suffix.bind-retry-$attempt.log"
-        printf 'Retrying seed-%s%s after a metadata fixture bind collision (attempt %s)\n' \
+        printf 'Retrying seed-%s%s after a fixture bind collision (attempt %s)\n' \
             "$objects" "$suffix" "$attempt" >&2
     done
     grep -F "NATIVE_CONCURRENT_PREFILL_SAVED objects=$objects" "$log"
@@ -270,12 +270,12 @@ leg() {
         fi
         if [[ "$attempt" == 3 ]] ||
             grep -q 'NATIVE_CONCURRENT_PUBLICATION_START ' "$logs/$label.log" ||
-            ! metadata_bind_collision "$logs/$label.log"; then
+            ! fixture_bind_collision "$logs/$label.log"; then
             return 1
         fi
         kill -0 "$pressure_pid"
         mv -- "$logs/$label.log" "$logs/$label.bind-retry-$attempt.log"
-        printf 'Retrying %s after a metadata fixture bind collision (attempt %s)\n' "$label" "$attempt" >&2
+        printf 'Retrying %s after a fixture bind collision (attempt %s)\n' "$label" "$attempt" >&2
     done
     kill -0 "$pressure_pid"
     grep -q 'NATIVE_CONCURRENT_PUBLICATION_START ' "$logs/$label.log"
