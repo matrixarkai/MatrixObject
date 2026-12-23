@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 use super::*;
+use crate::cluster::connections::Completion;
 use crate::cluster::log_chunk_store::MAX_GROUP_REQUESTS;
 #[cfg(test)]
 use crate::cluster::native_storage_authority::OwnershipSyncTimings;
@@ -33,10 +34,16 @@ impl Job {
     }
 }
 
-enum ReplyTarget {
+pub(super) enum ReplyTarget {
     Inline,
     Channel(SyncSender<ResultReply>),
-    Deferred(Box<dyn FnOnce(ResultReply) + Send>),
+    Deferred {
+        completion: Completion,
+        counters: Arc<NodeCounters>,
+        max_payload_bytes: usize,
+    },
+    #[cfg(test)]
+    TestCallback(Box<dyn FnOnce(ResultReply) + Send>),
 }
 impl ReplyTarget {
     fn finish(self, result: ResultReply) {
@@ -45,7 +52,15 @@ impl ReplyTarget {
             Self::Channel(reply) => {
                 let _ = reply.send(result);
             }
-            Self::Deferred(reply) => reply(result),
+            Self::Deferred {
+                completion,
+                counters,
+                max_payload_bytes,
+            } => {
+                completion.finish(encode_frame_result(result, &counters, max_payload_bytes));
+            }
+            #[cfg(test)]
+            Self::TestCallback(reply) => reply(result),
         }
     }
 }
@@ -319,19 +334,19 @@ impl Committer {
             .then(|| std::time::Instant::now() + self.ownership_dwell)
     }
 
-    /// Submit without waiting for durability; the callback runs only after sync.
+    /// Submit without waiting for durability. Deliver the reply only after sync.
     /// Queue saturation still blocks admission, retaining the connection byte charge.
     pub(super) fn submit(
         &self,
         request: ReplicaRequest,
         wire_bytes: usize,
-        reply: impl FnOnce(ResultReply) + Send + 'static,
+        reply: ReplyTarget,
     ) {
         if wire_bytes > self.max_payload_bytes
             || !eligible(&request)
             || mutation_count(&request) > MAX_GROUP_MUTATIONS
         {
-            reply(Err(ObjectError::InvalidArgument(
+            reply.finish(Err(ObjectError::InvalidArgument(
                 "invalid grouped replica request".into(),
             )));
             return;
@@ -341,7 +356,7 @@ impl Committer {
             .as_ref()
             .is_none_or(|worker| worker.is_finished())
         {
-            reply(Err(self.stopped("replica journal worker stopped")));
+            reply.finish(Err(self.stopped("replica journal worker stopped")));
             return;
         }
         #[cfg(test)]
@@ -351,7 +366,7 @@ impl Committer {
             request: Some(request),
             result: None,
             wire_bytes,
-            reply: ReplyTarget::Deferred(Box::new(reply)),
+            reply,
             offer: Some(Offer::new(&self.offered_requests)),
             #[cfg(test)]
             offered_at,
