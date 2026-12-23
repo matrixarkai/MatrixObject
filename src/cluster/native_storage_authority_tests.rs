@@ -278,6 +278,53 @@ fn mixed_completion_and_reservation_share_one_recovery_boundary() {
 }
 
 #[test]
+fn fresh_batch_handoff_makes_only_the_completed_batch_readable() {
+    use super::super::log_op::{LogOpRequest, FLAG_CREATE_SEALED};
+
+    let directory = Directory::new();
+    let mut chunks = store(&directory.0);
+    let root = probe_storage(&mut chunks);
+    let create = |chunk| {
+        let mut request = LogOpRequest::append_published(
+            3, chunk, 1, 9, 0, b"data".to_vec(), [3; 16], 4, [7; 16],
+        ).for_storage(root, [7; 16]);
+        request.flags = FLAG_CREATE_SEALED;
+        request
+    };
+    let first = create(11);
+    let next = create(12);
+    let mut current = chunks.prepare_fresh_sealed_batch(&[&first]).unwrap().unwrap();
+    assert_eq!(chunks.native_anchor_commits(), 1);
+    assert!(chunks.prepare_fresh_batch_handoff(&current, &[&next]).is_err());
+    current.sync_files(false).unwrap();
+    sync_directory(&directory.0).unwrap();
+    assert!(chunks.prepare_fresh_batch_handoff(&current, &[&first]).unwrap().is_none());
+
+    let (sync, completed, paths) = chunks.prepare_fresh_batch_handoff(&current, &[&next]).unwrap().unwrap();
+    let completed: Vec<_> = chunks.finish_fresh_batch_handoff(current, completed, paths, sync.sync())
+        .unwrap().collect();
+    assert_eq!(chunks.native_anchor_commits(), 2);
+    assert_eq!(completed.len(), 1);
+    assert!(completed[0].as_ref().unwrap().sealed);
+    assert!(!directory.0.join("0000000000000003-000000000000000c.log").exists());
+
+    let mut staged = chunks.stage_handed_off_reservations(&[&next]);
+    staged.sync_files(false).unwrap();
+    sync_directory(&directory.0).unwrap();
+    let mut replies = chunks.finish_fresh_sealed_batch(staged).unwrap();
+    assert!(replies.next().unwrap().unwrap().sealed);
+    assert!(replies.next().is_none());
+    drop(replies);
+    assert_eq!(chunks.native_anchor_commits(), 3);
+    drop(chunks);
+
+    let authority = NativeStorageAuthority::open(&directory.0).unwrap();
+    assert!(authority.is_ready(3, 11));
+    assert!(authority.is_ready(3, 12));
+    assert_eq!(authority.anchor.sequence, 4);
+}
+
+#[test]
 fn fresh_sealed_batch_commits_distinct_owners_and_preserves_retry_checks() {
     use super::super::log_op::{LogOpRequest, FLAG_CREATE_SEALED};
 
