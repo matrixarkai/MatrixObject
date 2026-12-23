@@ -65,6 +65,7 @@ if [[ "$scale_pairs" != 2 && "$scale_pairs" != 6 ]]; then
 fi
 {
     git rev-parse HEAD
+    printf 'recycle_ownership_anchor=%s\n' "${MATRIXOBJECT_REPLICA_RECYCLE_OWNERSHIP_ANCHOR:-false}"
     printf 'overlap_last_file=%s\n' "${MATRIXOBJECT_REPLICA_OVERLAP_LAST_FILE:-false}"
     printf 'overlap_ownership_sync=%s\n' "${MATRIXOBJECT_REPLICA_OVERLAP_OWNERSHIP_SYNC:-false}"
     printf 'overlap_reservation_sync=%s\n' "${MATRIXOBJECT_REPLICA_OVERLAP_RESERVATION_SYNC:-false}"
@@ -238,7 +239,7 @@ if [[ "${PRESSURE_TRACE_WORKLOAD_JOURNAL:-false}" == true ]]; then
     journal_event="$journal_trace/events/jbd2/jbd2_run_stats"
     printf '%s\n' "$journal_filter" |
         sudo tee "$journal_event/filter" >/dev/null
-    printf '4096\n' | sudo tee "$journal_trace/buffer_size_kb" >/dev/null
+    printf '16384\n' | sudo tee "$journal_trace/buffer_size_kb" >/dev/null
     printf '1\n' | sudo tee "$journal_event/enable" "$journal_trace/tracing_on" >/dev/null
     touch "$logs/device.log" "$logs/pressure-device.log" "$logs/metadata-device.log"
     measurement_awk=(sudo awk)
