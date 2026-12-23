@@ -578,6 +578,9 @@ fn run(
     let mut recovered = false;
     let mut pending_membership: Option<(LogId, Request)> = None;
     let liveness = LeaderLiveness::new(liveness_enabled);
+    #[cfg(test)]
+    let trace_ready = std::env::var("MATRIXOBJECT_NATIVE_TRACE_PUBLICATION_MUTATIONS").as_deref()
+        == Ok("true");
     while !stop.is_stopped() {
         progress.mark(WorkerPhase::PeerPackets);
         let mut admitted = false;
@@ -596,8 +599,24 @@ fn run(
         liveness.observe_term(peer.term(), peer.is_leader(), wall_clock_ms());
         let application = RefCell::new(&mut *service);
         progress.mark(WorkerPhase::ApplyReady);
+        #[cfg(test)]
+        let ready_start = trace_ready.then(|| {
+            (super::consensus_checkpoint::checkpoint_clock_ns(), Instant::now(), peer.is_leader())
+        });
+        #[cfg(test)]
+        let mut ready_apply = (0_u64, 0_u64, Duration::ZERO, Duration::ZERO);
         let output = peer.process_ready_with_snapshot_reader(
             |id, bytes| {
+                #[cfg(test)]
+                let apply_start = ready_start.map(|(_, start, _)| {
+                    let now = Instant::now();
+                    if ready_apply.0 == 0 {
+                        ready_apply.2 = now.duration_since(start);
+                    }
+                    ready_apply.0 += 1;
+                    ready_apply.1 = id.index;
+                    now
+                });
                 let _observation = progress.applying_outcome();
                 applied_term.set(id.term);
                 apply_committed(
@@ -608,6 +627,10 @@ fn run(
                     id,
                     bytes,
                 )?;
+                #[cfg(test)]
+                if let Some(start) = apply_start {
+                    ready_apply.3 += start.elapsed();
+                }
                 Ok(())
             },
             |id, reader, length| {
@@ -625,6 +648,17 @@ fn run(
                 Ok(())
             },
         )?;
+        #[cfg(test)]
+        if let Some((wall, started, leader)) = ready_start {
+            let total = started.elapsed();
+            let (applied, last_index, before_apply, apply) = ready_apply;
+            if applied != 0 || total >= Duration::from_micros(100) {
+                eprintln!(
+                    "NATIVE_METADATA_READY_TRACE peer={} leader={leader} wall_ns={wall} total_ns={} applied={applied} last_apply_index={last_index} before_apply_ns={} apply_ns={}",
+                    peer.node_id(), total.as_nanos(), before_apply.as_nanos(), apply.as_nanos(),
+                );
+            }
+        }
         progress.mark(WorkerPhase::Requests);
         drop(application);
         recovered = true;
