@@ -344,24 +344,28 @@ impl PendingOwnershipSync {
     pub(super) fn start_ready_anchor_writeback(&mut self) -> io::Result<()> {
         #[cfg(all(target_os = "linux", feature = "replica-server"))]
         {
-            use std::os::fd::AsRawFd;
-
             static EARLY_WRITEBACK: OnceLock<bool> = OnceLock::new();
             if self.recycle_anchor_enabled() && *EARLY_WRITEBACK.get_or_init(|| {
                 std::env::var("MATRIXOBJECT_REPLICA_EARLY_READY_ANCHOR_WRITEBACK").as_deref() == Ok("true")
             }) {
-                let spare = NativeStorageAuthority::write_spare_anchor(
-                    &self.files.paths, &self.anchor[..self.anchor_len],
-                )?;
-                // This is only a writeback hint. Publication still follows a
-                // blocking data sync and successful chunk and registry syncs.
-                unsafe {
-                    libc::sync_file_range(spare.as_raw_fd(), 0, 0, libc::SYNC_FILE_RANGE_WRITE);
-                }
-                self.spare_anchor = Some(spare);
+                self.spare_anchor = Some(self.start_spare_anchor_writeback()?);
             }
         }
         Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "replica-server"))]
+    fn start_spare_anchor_writeback(&self) -> io::Result<File> {
+        use std::os::fd::AsRawFd;
+
+        let spare = NativeStorageAuthority::write_spare_anchor(
+            &self.files.paths, &self.anchor[..self.anchor_len],
+        )?;
+        // Publication still follows blocking syncs for the spare and registry.
+        unsafe {
+            libc::sync_file_range(spare.as_raw_fd(), 0, 0, libc::SYNC_FILE_RANGE_WRITE);
+        }
+        Ok(spare)
     }
 
     pub(super) fn sync(self) -> io::Result<()> {
@@ -372,6 +376,20 @@ impl PendingOwnershipSync {
         self,
         #[cfg(test)] timings: Option<&OwnershipSyncTimings>,
     ) -> io::Result<()> {
+        #[cfg(all(target_os = "linux", feature = "replica-server"))]
+        let reservation_spare = {
+            static EARLY_RESERVATION_WRITEBACK: OnceLock<bool> = OnceLock::new();
+            if self.reservation && self.recycle_anchor_enabled()
+                && *EARLY_RESERVATION_WRITEBACK.get_or_init(|| {
+                    std::env::var("MATRIXOBJECT_REPLICA_EARLY_RESERVATION_ANCHOR_WRITEBACK")
+                        .as_deref() == Ok("true")
+                })
+            {
+                Some(self.start_spare_anchor_writeback()?)
+            } else {
+                None
+            }
+        };
         static OVERLAP: OnceLock<bool> = OnceLock::new();
         static OVERLAP_RESERVATION: OnceLock<bool> = OnceLock::new();
         let registry_worker = if !self.registry_synced
@@ -408,7 +426,7 @@ impl PendingOwnershipSync {
         });
         #[cfg(all(target_os = "linux", feature = "replica-server"))]
         {
-            if let Some(spare) = &self.spare_anchor {
+            if let Some(spare) = self.spare_anchor.as_ref().or(reservation_spare.as_ref()) {
                 return NativeStorageAuthority::sync_and_publish_spare_anchor(
                     &self.files.paths, || spare.sync_data(), before_publish,
                     #[cfg(test)] timings,

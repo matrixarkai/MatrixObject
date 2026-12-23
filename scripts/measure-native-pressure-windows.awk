@@ -77,12 +77,12 @@ END {
             partner = label
             sub(/-baseline-/, "-candidate-", partner)
             report_pair(label, partner)
-        } else if (label ~ /^deferred-[0-9]+-false-[0-9]+$/) {
+        } else if (label ~ /^reservation-[0-9]+-false-[0-9]+$/) {
             partner = label
             sub(/-false-/, "-true-", partner)
             report_pair(label, partner)
         }
-        if (label ~ /^deferred-128-(false|true)-[0-9]+$/) {
+        if (label ~ /^reservation-128-(false|true)-[0-9]+$/) {
             partner = label
             sub(/-128-/, "-16384-", partner)
             report_pair(label, partner)

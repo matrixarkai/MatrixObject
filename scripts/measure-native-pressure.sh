@@ -277,20 +277,20 @@ leg() {
         "$logs/$label.log" | tee -a "$logs/summary.log"
 }
 
-# Compare both completion modes on the same restored corpus and alternate which
+# Compare both reservation writeback modes on the same restored corpus and alternate which
 # mode runs first, keeping all other replica settings on the same defaults.
 for ((pair = 1; pair <= scale_pairs; pair++)); do
     if ((pair % 2)); then
         corpora=(128 16384)
-        completion_modes=(false true)
+        reservation_modes=(false true)
     else
         corpora=(16384 128)
-        completion_modes=(true false)
+        reservation_modes=(true false)
     fi
     for objects in "${corpora[@]}"; do
-        for deferred in "${completion_modes[@]}"; do
-            MATRIXOBJECT_REPLICA_DEFERRED_COMPLETION="$deferred" \
-                leg "deferred-$objects-$deferred-$pair" "$objects" off
+        for writeback in "${reservation_modes[@]}"; do
+            MATRIXOBJECT_REPLICA_EARLY_RESERVATION_ANCHOR_WRITEBACK="$writeback" \
+                leg "reservation-$objects-$writeback-$pair" "$objects" off
         done
     done
 done
