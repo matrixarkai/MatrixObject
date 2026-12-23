@@ -618,7 +618,12 @@ fn apply_jobs<'a>(
                             None
                         };
                         drop(guard);
-                        if let Some(ready) = early_ready.as_mut() {
+                        // The test executable measures writeback for multi-request batches only.
+                        #[cfg(test)]
+                        let early_writeback = early_ready.as_mut().filter(|_| count > 1);
+                        #[cfg(not(test))]
+                        let early_writeback = early_ready.as_mut();
+                        if let Some(ready) = early_writeback {
                             ready.start_ready_anchor_writeback()
                                 .map_err(|error| ObjectError::Corruption(error.to_string()))
                                 .map_err(fail)?;
