@@ -80,6 +80,7 @@ fi
     printf 'metadata_checkpoint_interval=%s\n' "${MATRIXOBJECT_NATIVE_PROCESS_CHECKPOINT_BYTES:-1024}"
     printf 'overlap_fresh_directory=%s\n' "${MATRIXOBJECT_REPLICA_OVERLAP_FRESH_DIRECTORY:-false}"
     findmnt -T "$scratch" -o SOURCE,FSTYPE,OPTIONS
+    stat -f -c 'workload_filesystem_block_size=%S' "$scratch"
     if [[ "$load_root" != "$scratch" ]]; then
         findmnt -T "$load_root" -o SOURCE,FSTYPE,OPTIONS
     fi
