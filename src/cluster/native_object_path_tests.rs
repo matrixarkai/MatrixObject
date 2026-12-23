@@ -374,9 +374,24 @@ impl Cluster {
                 &cluster.root.join(format!("data-{id}")), "data", id, address, "", "",
             ));
         }
-        for id in 1..=3 {
+        // The fixture uses static voter IDs, so its persisted metadata can be
+        // reopened on fresh peer ports. Data addresses remain in the catalog.
+        let reserve = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer_listeners: Vec<_> = (0..3).map(|_| reserve()).collect();
+        let api_listeners: Vec<_> = (0..3).map(|_| reserve()).collect();
+        let peers = peer_listeners.iter()
+            .map(|listener| listener.local_addr().unwrap().to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        for (index, (peer_listener, api_listener)) in
+            peer_listeners.into_iter().zip(api_listeners).enumerate()
+        {
+            let id = index + 1;
+            let api = api_listener.local_addr().unwrap().to_string();
+            drop(peer_listener);
+            drop(api_listener);
             cluster.meta.push(ServerProcess::start(
-                &cluster.root.join(format!("meta-{id}")), "meta", id, "127.0.0.1:0", data, peers,
+                &cluster.root.join(format!("meta-{id}")), "meta", id, &api, data, &peers,
             ));
         }
         cluster
