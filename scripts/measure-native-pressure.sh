@@ -88,13 +88,29 @@ fi
     nproc
 } | tee "$logs/host.log"
 
+metadata_bind_collision() {
+    grep -Eq 'meta [0-9]+ did not start:' "$1" &&
+        grep -Fq 'kind: AddrInUse' "$1"
+}
+
 save_prefill() {
     local objects=$1 suffix=$2 wal_fill=$3
     local snapshot="$scratch/snapshot-$objects$suffix" log="$logs/seed-$objects$suffix.log"
-    TMPDIR="$seed" MATRIXOBJECT_NATIVE_CONCURRENT_PREFILL_OBJECTS="$objects" \
-        MATRIXOBJECT_NATIVE_METADATA_WAL_FILL="$wal_fill" \
-        MATRIXOBJECT_NATIVE_SAVE_PREFILL="$snapshot" \
-        "$binary" "${benchmark_args[@]}" > "$log" 2>&1
+    local attempt
+    for attempt in 1 2 3; do
+        if TMPDIR="$seed" MATRIXOBJECT_NATIVE_CONCURRENT_PREFILL_OBJECTS="$objects" \
+            MATRIXOBJECT_NATIVE_METADATA_WAL_FILL="$wal_fill" \
+            MATRIXOBJECT_NATIVE_SAVE_PREFILL="$snapshot" \
+            "$binary" "${benchmark_args[@]}" > "$log" 2>&1; then
+            break
+        fi
+        if [[ "$attempt" == 3 || -e "$snapshot" ]] || ! metadata_bind_collision "$log"; then
+            return 1
+        fi
+        mv -- "$log" "$logs/seed-$objects$suffix.bind-retry-$attempt.log"
+        printf 'Retrying seed-%s%s after a metadata fixture bind collision (attempt %s)\n' \
+            "$objects" "$suffix" "$attempt" >&2
+    done
     grep -F "NATIVE_CONCURRENT_PREFILL_SAVED objects=$objects" "$log"
     if [[ "${PRESSURE_COMPARE_METADATA_WAL_FILL:-false}" == true ]]; then
         local expected=MRPW node wal
@@ -251,8 +267,7 @@ leg() {
         fi
         if [[ "$attempt" == 3 ]] ||
             grep -q 'NATIVE_CONCURRENT_PUBLICATION_START ' "$logs/$label.log" ||
-            ! grep -Eq 'meta [0-9]+ did not start:' "$logs/$label.log" ||
-            ! grep -Fq 'kind: AddrInUse' "$logs/$label.log"; then
+            ! metadata_bind_collision "$logs/$label.log"; then
             return 1
         fi
         kill -0 "$pressure_pid"
