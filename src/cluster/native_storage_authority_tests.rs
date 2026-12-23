@@ -243,6 +243,41 @@ fn a_synced_ready_registry_suffix_requires_anchor_publication() {
 }
 
 #[test]
+fn mixed_completion_and_reservation_share_one_recovery_boundary() {
+    let directory = Directory::new();
+    let mut authority = NativeStorageAuthority::open(&directory.0).unwrap();
+    let pending = OwnerState::from_wire(&owner()).unwrap();
+    let previous = (3, 11);
+    let next = (3, 12);
+
+    authority.commit_distinct(&[(previous, pending)]).unwrap();
+    let reserved_length = authority.anchor.length;
+    let transitions = [(previous, pending.ready()), (next, pending)];
+    let mut prepared = authority.prepare_ownership_sync(&transitions).unwrap();
+    let registry = prepared.start_registry_sync(None, None).unwrap().finish().result;
+    prepared.finish_registry_sync(registry).unwrap();
+    assert!(!authority.is_ready(previous.0, previous.1));
+    assert!(!authority.owners.contains_key(&next));
+    drop(prepared);
+    drop(authority);
+
+    let mut authority = NativeStorageAuthority::open(&directory.0).unwrap();
+    assert_eq!(authority.files.registry.metadata().unwrap().len(), reserved_length);
+    assert!(!authority.is_ready(previous.0, previous.1));
+    assert!(!authority.owners.contains_key(&next));
+
+    let prepared = authority.prepare_ownership_sync(&transitions).unwrap();
+    authority.finish_ownership_sync(&transitions, prepared.sync()).unwrap();
+    drop(authority);
+
+    let authority = NativeStorageAuthority::open(&directory.0).unwrap();
+    assert!(authority.is_ready(previous.0, previous.1));
+    assert_eq!(authority.owners.get(&next).unwrap().state, PENDING);
+    assert!(!authority.is_ready(next.0, next.1));
+    assert_eq!(authority.anchor.sequence, 3);
+}
+
+#[test]
 fn fresh_sealed_batch_commits_distinct_owners_and_preserves_retry_checks() {
     use super::super::log_op::{LogOpRequest, FLAG_CREATE_SEALED};
 
