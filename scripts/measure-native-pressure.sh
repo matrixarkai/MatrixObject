@@ -310,6 +310,21 @@ leg() {
         "$logs/$label.log" | tee -a "$logs/summary.log"
 }
 
+# Hold metadata peer streams and group settings fixed across both arms.
+for ((pair = 1; pair <= scale_pairs; pair++)); do
+    if ((pair % 2)); then
+        for objects in 128 16384; do
+            MATRIXOBJECT_RAFT_STREAMS=1 MATRIXOBJECT_TEST_FRESH_ANCHOR_HANDOFF=false leg "revision-$objects-baseline-$pair" "$objects" off "$dwell" true
+            MATRIXOBJECT_RAFT_STREAMS=1 MATRIXOBJECT_TEST_FRESH_ANCHOR_HANDOFF=true leg "revision-$objects-candidate-$pair" "$objects" off "$dwell" true
+        done
+    else
+        for objects in 16384 128; do
+            MATRIXOBJECT_RAFT_STREAMS=1 MATRIXOBJECT_TEST_FRESH_ANCHOR_HANDOFF=true leg "revision-$objects-candidate-$pair" "$objects" off "$dwell" true
+            MATRIXOBJECT_RAFT_STREAMS=1 MATRIXOBJECT_TEST_FRESH_ANCHOR_HANDOFF=false leg "revision-$objects-baseline-$pair" "$objects" off "$dwell" true
+        done
+    fi
+done
+
 leg fixed-off-1 16384 off
 leg fixed-on-1 16384 on
 leg fixed-on-2 16384 on

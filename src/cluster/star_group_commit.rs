@@ -452,6 +452,10 @@ fn run(
     writer: Arc<Mutex<()>>,
     max_payload_bytes: usize,
 ) {
+    #[cfg(test)]
+    if std::env::var("MATRIXOBJECT_TEST_FRESH_ANCHOR_HANDOFF").as_deref() == Ok("true") {
+        return run_pipelined_fresh(receiver, replica, writer, max_payload_bytes);
+    }
     let mut pending = None;
     let mut jobs = Vec::with_capacity(MAX_GROUP_REQUESTS);
     let mut sync_handles = Vec::new();
@@ -512,6 +516,159 @@ fn run(
             );
         }
     }
+}
+
+#[cfg(test)]
+fn run_pipelined_fresh(
+    receiver: Receiver<Job>,
+    replica: Arc<Mutex<NodeReplica>>,
+    writer: Arc<Mutex<()>>,
+    limit: usize,
+) {
+    let mut pending = None;
+    let mut jobs = Vec::with_capacity(MAX_GROUP_REQUESTS);
+    let mut next = Vec::with_capacity(MAX_GROUP_REQUESTS);
+    let mut sync_handles = Vec::new();
+    let mut reserved = false;
+    loop {
+        if jobs.is_empty() {
+            let Some(first) = pending.take().or_else(|| receiver.recv().ok()) else {
+                return;
+            };
+            jobs.push(first);
+        }
+        let Ok(_turn) = writer.lock() else { return };
+        match commit_pipelined_fresh(&replica, &mut jobs, &mut next, &receiver, &mut pending, reserved, limit) {
+            Ok(Some(next_reserved)) => {
+                reserved = next_reserved;
+                std::mem::swap(&mut jobs, &mut next);
+            }
+            Ok(None) => {
+                commit_jobs_with_ready(&replica, &mut jobs, limit, &mut sync_handles, |_| {}, finish_deferred_journal);
+            }
+            Err(error) => {
+                if let Ok(guard) = replica.lock() {
+                    guard.health.fail();
+                }
+                for job in jobs.drain(..).chain(next.drain(..)).chain(pending.take()) {
+                    job.finish(Err(ObjectError::Corruption(error.to_string())));
+                }
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn commit_pipelined_fresh(
+    replica: &Mutex<NodeReplica>,
+    jobs: &mut Vec<Job>,
+    next: &mut Vec<Job>,
+    receiver: &Receiver<Job>,
+    pending: &mut Option<Job>,
+    reserved: bool,
+    limit: usize,
+) -> Result<Option<bool>, ObjectError> {
+    let lock = || replica.lock().map_err(|_| ObjectError::Corruption("replica state lock is poisoned".into()));
+    let io_error = |error: std::io::Error| ObjectError::Corruption(error.to_string());
+    let locking = std::time::Instant::now();
+    let mut guard = lock()?;
+    let lock_time = locking.elapsed();
+    if !reserved {
+        *pending = collect_ready(receiver, pending.take(), jobs, limit);
+    }
+    let requests: Vec<_> = jobs.iter().filter_map(|job| fresh_create(job.request.as_ref().unwrap())).collect();
+    if requests.len() != jobs.len() {
+        return Ok(None);
+    }
+    if !reserved && (guard.health.maintenance() || guard.log_chunks.is_none()) {
+        return Ok(None);
+    }
+    check_replica_health(&mut guard)?;
+    let timings = OwnershipSyncTimings::default();
+    let start = std::time::Instant::now();
+    let mut batch = if reserved {
+        guard.log_chunks.as_mut().unwrap().stage_handed_off_reservations(&requests)
+    } else {
+        let Some(reservation) = guard.log_chunks.as_mut().unwrap().prepare_fresh_batch_reservations(&requests)? else {
+            return Ok(None);
+        };
+        drop(guard);
+        let synced = reservation.sync_with_timings(Some(&timings));
+        guard = lock()?;
+        check_replica_health(&mut guard)?;
+        guard.log_chunks.as_mut().unwrap().finish_fresh_batch_reservations(&requests, synced)?
+    };
+    let reservation = start.elapsed();
+    let ready_timings = OwnershipSyncTimings::default();
+    let mut files = std::time::Duration::ZERO;
+    let mut directory_time = std::time::Duration::ZERO;
+    let mut ready_time = std::time::Duration::ZERO;
+    let mut next_reserved = false;
+    let replies = if batch.needs_directory_sync() {
+        let directory = guard.log_chunks.as_ref().unwrap().fresh_batch_directory();
+        drop(guard);
+        let start = std::time::Instant::now();
+        batch.sync_files(false)?;
+        files = start.elapsed();
+        let start = std::time::Instant::now();
+        crate::log_chunk::sync_log_directory(&directory).map_err(io_error)?;
+        directory_time = start.elapsed();
+        if let Some(first) = pending.take().or_else(|| receiver.try_recv().ok()) {
+            next.push(first);
+            *pending = collect_ready(receiver, None, next, limit);
+        }
+        guard = lock()?;
+        check_replica_health(&mut guard)?;
+        let next_requests: Vec<_> = next.iter().filter_map(|job| fresh_create(job.request.as_ref().unwrap())).collect();
+        let store = guard.log_chunks.as_mut().unwrap();
+        let handoff = if !next_requests.is_empty() && next_requests.len() == next.len() {
+            store.prepare_fresh_batch_handoff(&batch, &next_requests)?
+        } else {
+            None
+        };
+        let (ready, handoff) = match handoff {
+            Some((sync, count, paths)) => (sync, Some((count, paths))),
+            None => (store.prepare_fresh_batch_ready_sync(&batch)?, None),
+        };
+        drop(guard);
+        let start = std::time::Instant::now();
+        let synced = ready.sync_with_timings(Some(&ready_timings));
+        ready_time = start.elapsed();
+        guard = lock()?;
+        let store = guard.log_chunks.as_mut().unwrap();
+        if let Some((count, paths)) = handoff {
+            let replies = store.finish_fresh_batch_handoff(batch, count, paths, synced)?;
+            next_reserved = true;
+            replies
+        } else {
+            store.finish_fresh_batch_ready_sync(batch, Some(synced))?
+        }
+    } else {
+        guard.log_chunks.as_mut().unwrap().finish_fresh_batch_ready_sync(batch, None)?
+    };
+    let count = requests.len();
+    let replies: Vec<_> = replies.collect();
+    check_replica_health(&mut guard)?;
+    drop(guard);
+    if trace_durability_start().is_some() {
+        for (request, job) in requests.iter().zip(jobs.iter()) {
+            let (volume, chunk) = (request.volume, request.chunk);
+            let pre_apply = job.offered_at.map_or(lock_time, |offered| start.saturating_duration_since(offered));
+            trace_replica_durability((volume, chunk), count, pre_apply, lock_time, start.elapsed(), std::time::Duration::ZERO, true);
+            eprintln!("NATIVE_FRESH_SYNC volume={volume} chunk={chunk} jobs={count} reservation_ns={} files_ns={} directory_ns={} registry_wait_ns=0 ready_lock_ns=0 ready_ns={}", reservation.as_nanos(), files.as_nanos(), directory_time.as_nanos(), ready_time.as_nanos());
+            eprintln!("NATIVE_READY_SYNC volume={volume} chunk={chunk} ready_registry_sync_ns={} ready_anchor_file_ns={} ready_anchor_publish_ns={}", ready_timings.registry.get().as_nanos(), ready_timings.anchor_file.get().as_nanos(), ready_timings.anchor_publish.get().as_nanos());
+            eprintln!("NATIVE_RESERVATION_SYNC volume={volume} chunk={chunk} reservation_registry_wait_ns={} anchor_file_ns={} anchor_publish_ns={}", timings.registry.get().as_nanos(), timings.anchor_file.get().as_nanos(), timings.anchor_publish.get().as_nanos());
+        }
+    }
+    assert_eq!(replies.len(), count);
+    for (job, reply) in jobs.drain(..).zip(replies) {
+        job.finish(reply.and_then(|reply| {
+            crate::cluster::message::check_reply_size(prost::Message::encoded_len(&reply), limit)?;
+            Ok(ReplicaReply::LogOp(reply))
+        }));
+    }
+    Ok(Some(next_reserved))
 }
 
 fn apply_queued(

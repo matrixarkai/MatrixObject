@@ -762,6 +762,9 @@ impl Cluster {
                 if let Some(group) = line.strip_prefix("NATIVE_OWNERSHIP_GROUP ") {
                     *groups.entry(group.parse::<usize>().unwrap()).or_insert(0) += 1;
                 }
+                if let Some(fields) = line.strip_prefix("NATIVE_OWNERSHIP_HANDOFF ") {
+                    eprintln!("NATIVE_CONCURRENT_OWNERSHIP_HANDOFF clients={width} node={} {fields}", node.id);
+                }
                 if let Some(fields) = line.strip_prefix("NATIVE_OWNERSHIP_PERSISTENCE ") {
                     eprintln!("NATIVE_CONCURRENT_OWNERSHIP_PERSISTENCE clients={width} node={} {fields}", node.id);
                 }

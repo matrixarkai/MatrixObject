@@ -971,6 +971,12 @@ impl LogChunkStore {
             self.completing_native_replies.clear();
             return Err(error);
         }
+        if std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_BATCHES").is_some() {
+            eprintln!("NATIVE_OWNERSHIP_HANDOFF ready={ready_count} reservations={}", transitions.len() - ready_count);
+            if ready_count > 1 {
+                eprintln!("NATIVE_OWNERSHIP_GROUP {ready_count}");
+            }
+        }
         transitions.drain(..ready_count);
         self.completing_native_batch = transitions;
         self.native_batch_paths = paths;
