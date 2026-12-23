@@ -232,6 +232,17 @@ fi
 
 leg() {
     local label=$1 objects=$2 overlap=$3
+    local metadata_root=${MATRIXOBJECT_NATIVE_METADATA_RESTORE_ROOT:-}
+    local metadata_device_stats=
+    if [[ -n "$metadata_root" ]]; then
+        local metadata_device
+        metadata_device=$(findmnt -T "$metadata_root" -rn -o MAJ:MIN)
+        metadata_device_stats="/sys/dev/block/$metadata_device/stat"
+        if [[ "$metadata_device" == "$device" || ! -r "$metadata_device_stats" ]]; then
+            printf 'Metadata mount must use a separate measurable device\n' >&2
+            return 1
+        fi
+    fi
     local dwell=${4:-${MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US:-0}}
     local drain=${5:-${PRESSURE_DRAIN_RESTORE:-false}}
     local executable=${6:-$binary}
@@ -252,7 +263,7 @@ leg() {
     local attempt
     for attempt in 1 2 3; do
         # Finish teardown before creating a fresh restore from the same snapshot.
-        sync -f -- "$scratch"
+        sync -f -- "$scratch" ${metadata_root:+"$metadata_root"}
         if env -u MATRIXOBJECT_REPLICA_OVERLAP_READY_REGISTRY -u MATRIXOBJECT_NATIVE_DRAIN_PREFILL_RESTORE "${settings[@]}" \
         TMPDIR="$scratch/restore" MATRIXOBJECT_NATIVE_CONCURRENT_PREFILL_OBJECTS="$objects" \
         MATRIXOBJECT_NATIVE_RESTORE_PREFILL="$snapshot" \
@@ -262,7 +273,8 @@ leg() {
         MATRIXOBJECT_TEST_TRACE_REPLICA_DURABILITY=1 \
         "$executable" "${benchmark_args[@]}" 2>&1 | awk \
             -v label="$label" -v device="$device_stats" -v output="$logs/device.log" \
-            -v load_device="$load_device_stats" -v load_output="$logs/pressure-device.log" '
+            -v load_device="$load_device_stats" -v load_output="$logs/pressure-device.log" \
+            -v metadata_device="$metadata_device_stats" -v metadata_output="$logs/metadata-device.log" '
         /NATIVE_CONCURRENT_PUBLICATION_(START|END) / {
             if ((getline uptime < "/proc/uptime") != 1 || (getline stats < device) != 1) {
                 exit 1
@@ -272,6 +284,14 @@ leg() {
             marker = /NATIVE_CONCURRENT_PUBLICATION_START / ? "start" : "end"
             print label, marker, uptime, stats >> output
             fflush(output)
+            if (metadata_device != "") {
+                if ((getline metadata_stats < metadata_device) != 1) {
+                    exit 1
+                }
+                close(metadata_device)
+                print label, marker, uptime, metadata_stats >> metadata_output
+                fflush(metadata_output)
+            }
             if (load_device != "") {
                 if ((getline load_stats < load_device) != 1) {
                     exit 1
@@ -310,18 +330,24 @@ leg() {
         "$logs/$label.log" | tee -a "$logs/summary.log"
 }
 
-leg fixed-off-1 16384 off
-leg fixed-on-1 16384 on
-leg fixed-on-2 16384 on
-leg fixed-off-2 16384 off
 for ((pair = 1; pair <= scale_pairs; pair++)); do
     if ((pair % 2)); then
-        leg "scale-small-$pair" 128 on
-        leg "scale-large-$pair" 16384 on
+        corpora=(128 16384)
+        layouts=(shared isolated)
     else
-        leg "scale-large-$pair" 16384 on
-        leg "scale-small-$pair" 128 on
+        corpora=(16384 128)
+        layouts=(isolated shared)
     fi
+    for objects in "${corpora[@]}"; do
+        for layout in "${layouts[@]}"; do
+            if [[ "$layout" == isolated ]]; then
+                MATRIXOBJECT_NATIVE_METADATA_RESTORE_ROOT="${NATIVE_PRESSURE_METADATA_ROOT:?}" \
+                    leg "layout-$objects-isolated-$pair" "$objects" off
+            else
+                leg "layout-$objects-shared-$pair" "$objects" off
+            fi
+        done
+    done
 done
 
 if [[ "$dwell" != "$comparison_dwell" ]]; then

@@ -128,6 +128,9 @@ jobs:
       MATRIXOBJECT_NATIVE_PROCESS_CHECKPOINT_BYTES: ${{ inputs.metadata_checkpoint_profile == 'server-default' && '67108864' || '1024' }}
       PRESSURE_DRAIN_RESTORE: ${{ inputs.drain_restore }}
       MATRIXOBJECT_NATIVE_REPLICA_EXECUTORS: '12'
+      MATRIXOBJECT_RAFT_STREAMS: '1'
+      MATRIXOBJECT_NATIVE_TRACE_WORKER: '1'
+      MATRIXOBJECT_NATIVE_TRACE_CHECKPOINTS: '1'
       MATRIXOBJECT_NATIVE_CONCURRENT_PUBLISHERS: '8'
       MATRIXOBJECT_NATIVE_CONCURRENT_PREFILL_CLIENTS: '8'
       MATRIXOBJECT_NATIVE_CONTROL_CLIENTS: '4'
@@ -216,17 +219,23 @@ jobs:
 
           volume=$(mktemp -d "$RUNNER_TEMP/native-pressure-volume.XXXXXX")
           cleanup_mounts() {
-            for target in "$volume/pressure" "$volume/mount"; do
+            for target in "$volume/pressure" "$volume/metadata" "$volume/mount"; do
               if mountpoint -q "$target"; then sudo umount "$target"; fi
             done
           }
           trap cleanup_mounts EXIT
           mkdir "$volume/mount"
           fallocate -l 4G "$volume/ext4.img"
-          mkfs.ext4 -q -F "$volume/ext4.img"
+          mkfs.ext4 -q -F -b 4096 "$volume/ext4.img"
           sudo mount -o loop,data=ordered,barrier=1 "$volume/ext4.img" "$volume/mount"
           sudo chown "$(id -u):$(id -g)" "$volume/mount"
           export NATIVE_PRESSURE_SCRATCH_ROOT="$volume/mount"
+          mkdir "$volume/metadata"
+          fallocate -l 1G "$volume/metadata.img"
+          mkfs.ext4 -q -F -b 4096 "$volume/metadata.img"
+          sudo mount -o loop,data=ordered,barrier=1 "$volume/metadata.img" "$volume/metadata"
+          sudo chown "$(id -u):$(id -g)" "$volume/metadata"
+          export NATIVE_PRESSURE_METADATA_ROOT="$volume/metadata"
           if [[ "$SEPARATE_PRESSURE_DEVICE" == true ]]; then
             mkdir "$volume/pressure"
             fallocate -l 128M "$volume/pressure.img"
