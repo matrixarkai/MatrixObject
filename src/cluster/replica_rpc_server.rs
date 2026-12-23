@@ -767,7 +767,7 @@ fn frame_response(
     #[cfg(feature = "metadata-consensus")]
     retirement_metadata: Option<&ReplicaHeartbeatOptions>,
     #[cfg(feature = "chunk-consensus")] consensus: Option<&consensus::ChunkConsensus>,
-) -> super::connections::Response {
+) -> super::connections::Response<impl FnOnce(super::connections::Completion) + Send> {
     let wire_bytes = payload.len();
     let encode_failure = |status, message: &str| {
         crate::cluster::message::encode_bounded_failure(status, message, options.max_payload_bytes)
@@ -817,8 +817,8 @@ fn frame_response(
                         let committer = Arc::clone(committer);
                         let counters = Arc::clone(counters);
                         let max_payload_bytes = options.max_payload_bytes;
-                        return super::connections::Response::Deferred(Box::new(
-                            move |completion| {
+                        return super::connections::Response::Deferred(
+                            move |completion: super::connections::Completion| {
                                 committer.submit(request, wire_bytes, move |result| {
                                     completion.finish(encode_frame_result(
                                         result,
@@ -827,7 +827,7 @@ fn frame_response(
                                     ));
                                 });
                             },
-                        ));
+                        );
                     }
                 }
 
