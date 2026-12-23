@@ -1523,6 +1523,13 @@ fn propose_batch_with(
     let (payloads, prepared) =
         prepare_batch(service, groups, limit, queued, live, &peer.membership())?;
     if !payloads.is_empty() {
+        #[cfg(test)]
+        {
+            let submitting = Instant::now();
+            for (request, _) in &prepared {
+                request.progress.mutation_proposal_started(submitting);
+            }
+        }
         match peer.propose_batch(payloads) {
             Ok(ids) => {
                 for (id, (request, reply)) in ids.into_iter().zip(prepared) {
