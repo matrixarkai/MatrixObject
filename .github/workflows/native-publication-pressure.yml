@@ -98,6 +98,10 @@ on:
         description: Record executor queue and dispatch-to-reply time for sealed creates
         default: false
         type: boolean
+      overlap_reservation_sync:
+        description: Overlap reservation registry sync with anchor file sync
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -132,6 +136,7 @@ jobs:
       MATRIXOBJECT_NATIVE_TRACE_PUBLICATION_MUTATIONS: ${{ inputs.trace_publication_mutations }}
       MATRIXOBJECT_NATIVE_TRACE_REPLICA_CREATE_DISPATCH: ${{ inputs.trace_replica_create_dispatch }}
       MATRIXOBJECT_REPLICA_OVERLAP_OWNERSHIP_SYNC: ${{ inputs.overlap_ownership_sync }}
+      MATRIXOBJECT_REPLICA_OVERLAP_RESERVATION_SYNC: ${{ inputs.overlap_reservation_sync }}
       MATRIXOBJECT_REPLICA_READY_REGISTRY_FIRST: ${{ inputs.ready_registry_first }}
       PRESSURE_COMPARE_LAST_FILE_SYNC: ${{ inputs.compare_last_file_sync }}
       PRESSURE_COMPARE_REGISTRY_FIRST: ${{ inputs.compare_registry_first }}

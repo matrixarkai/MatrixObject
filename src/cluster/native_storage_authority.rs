@@ -302,6 +302,7 @@ pub(super) struct PendingOwnershipSync {
     anchor: [u8; MAX_ANCHOR],
     anchor_len: usize,
     registry_synced: bool,
+    reservation: bool,
     #[cfg(all(target_os = "linux", feature = "replica-server"))]
     writeback_range: Option<(i64, i64)>,
 }
@@ -324,9 +325,14 @@ impl PendingOwnershipSync {
         #[cfg(test)] timings: Option<&OwnershipSyncTimings>,
     ) -> io::Result<()> {
         static OVERLAP: OnceLock<bool> = OnceLock::new();
-        let registry_worker = if !self.registry_synced && *OVERLAP.get_or_init(|| {
-            std::env::var("MATRIXOBJECT_REPLICA_OVERLAP_OWNERSHIP_SYNC").as_deref() == Ok("true")
-        }) {
+        static OVERLAP_RESERVATION: OnceLock<bool> = OnceLock::new();
+        let registry_worker = if !self.registry_synced
+            && (*OVERLAP.get_or_init(|| {
+                std::env::var("MATRIXOBJECT_REPLICA_OVERLAP_OWNERSHIP_SYNC").as_deref() == Ok("true")
+            }) || (self.reservation && *OVERLAP_RESERVATION.get_or_init(|| {
+                std::env::var("MATRIXOBJECT_REPLICA_OVERLAP_RESERVATION_SYNC").as_deref() == Ok("true")
+            })))
+        {
             self.start_registry_sync(None, None)
         } else {
             None
@@ -783,7 +789,9 @@ impl NativeStorageAuthority {
         if transitions.is_empty() || transitions.iter().any(|(_, owner)| owner.state != PENDING) {
             return Err(invalid("expected a nonempty batch of reservations"));
         }
-        self.prepare_ownership_sync(transitions)
+        let mut pending = self.prepare_ownership_sync(transitions)?;
+        pending.reservation = true;
+        Ok(pending)
     }
 
     fn prepare_ownership_sync(
@@ -811,6 +819,7 @@ impl NativeStorageAuthority {
             anchor,
             anchor_len,
             registry_synced: false,
+            reservation: false,
             #[cfg(all(target_os = "linux", feature = "replica-server"))]
             writeback_range,
         })
