@@ -289,8 +289,12 @@ for ((pair = 1; pair <= scale_pairs; pair++)); do
     fi
     for objects in "${corpora[@]}"; do
         for writeback in "${writeback_modes[@]}"; do
+            registry_overlap=off
+            if [[ "$writeback" == true ]]; then
+                registry_overlap=on
+            fi
             MATRIXOBJECT_REPLICA_EARLY_READY_ANCHOR_WRITEBACK="$writeback" \
-                leg "writeback-$objects-$writeback-$pair" "$objects" on
+                leg "writeback-$objects-$writeback-$pair" "$objects" "$registry_overlap"
         done
     done
 done
