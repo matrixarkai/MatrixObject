@@ -26,8 +26,10 @@ NR == FNR {
     if ($2 == "start") {
         labels[++window_count] = $1
         starts[$1] = $3
+        if (NF >= 11) write_start[$1] = $11
     } else if ($2 == "end") {
         ends[$1] = $3
+        if (NF >= 11) write_end[$1] = $11
     }
     next
 }
@@ -65,6 +67,9 @@ END {
         if (label in ends) {
             printf "%s NATIVE_PRESSURE_RATE observed_syncs_per_second=%.2f target_syncs_per_second=%d workers_observed=%d workers_expected=%d\n", \
                 label, rates[label], target_rate, observed[label], expected_workers
+            if (label in write_start && label in write_end && write_end[label] >= write_start[label]) {
+                printf "%s NATIVE_PRESSURE_DEVICE_WRITE sectors_written=%.0f\n", label, write_end[label] - write_start[label]
+            }
         }
     }
     for (index_of_window = 1; index_of_window <= window_count; index_of_window++) {
