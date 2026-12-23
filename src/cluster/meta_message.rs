@@ -1599,12 +1599,12 @@ fn reusable_chunk_route_request_frame_matches_fresh_payload_encoding() {
 
 /// Lay out a complete success frame.
 pub fn encode_meta_reply(reply: &MetaReply) -> Vec<u8> {
-    if let MetaReply::NativeObject(native) = reply {
-        let length = native.encoded_len();
-        let mut frame = Vec::with_capacity(crate::cluster::wire::HEADER_BYTES + length);
-        crate::cluster::wire::put_header(&mut frame, StatusCode::Ok as u8, length);
-        native.encode_raw(&mut frame);
-        return frame;
+    match reply {
+        MetaReply::NativeObject(native) => return encode_protobuf_success_frame(native),
+        MetaReply::ChunkRoute(route) => return encode_protobuf_success_frame(route),
+        MetaReply::ChunkRoutes(routes) => return encode_protobuf_success_frame(routes),
+        MetaReply::ChunkRoutePage(page) => return encode_protobuf_success_frame(page),
+        _ => {}
     }
     let manifest_length = match reply {
         MetaReply::ManifestRoutes { manifest, routes, publication_fence } =>
@@ -1636,6 +1636,14 @@ pub fn encode_meta_reply(reply: &MetaReply) -> Vec<u8> {
     frame
 }
 
+fn encode_protobuf_success_frame(reply: &impl Message) -> Vec<u8> {
+    let length = reply.encoded_len();
+    let mut frame = Vec::with_capacity(crate::cluster::wire::HEADER_BYTES + length);
+    crate::cluster::wire::put_header(&mut frame, StatusCode::Ok as u8, length);
+    reply.encode_raw(&mut frame);
+    frame
+}
+
 #[cfg(test)]
 #[test]
 fn native_reply_frame_matches_fresh_payload_encoding() {
@@ -1648,6 +1656,51 @@ fn native_reply_frame_matches_fresh_payload_encoding() {
     crate::cluster::wire::put_header(&mut expected, StatusCode::Ok as u8, payload.len());
     expected.extend_from_slice(&payload);
     assert_eq!(encode_meta_reply(&reply), expected);
+}
+
+#[cfg(test)]
+#[test]
+fn chunk_route_reply_frames_encode_directly_and_preserve_the_wire() {
+    use super::chunk_group_route::{RouteBatch, RoutePage};
+    #[cfg(all(target_os = "linux", feature = "metadata-consensus"))]
+    use super::meta_server::native_object_path_tests::allocation_measurement;
+    use crate::cluster::wire::HEADER_BYTES;
+
+    let group = super::chunk_groups::tests::config();
+    let placement_id = group.placement_id.clone();
+    let routes = super::ChunkGroupCatalog::new(vec![group]).unwrap();
+    let route = routes.routing_view(&placement_id).unwrap();
+    let mut other = route.clone();
+    other.group.as_mut().unwrap().placement_id = "group-b".into();
+    for (code, reply) in [
+        (MetaRequestCode::ReadChunkRoute, MetaReply::ChunkRoute(route.clone())),
+        (MetaRequestCode::ReadChunkRoutes, MetaReply::ChunkRoutes(RouteBatch {
+            version: 1, routes: vec![route.clone(), other.clone()],
+        })),
+        (MetaRequestCode::ListChunkRoutes, MetaReply::ChunkRoutePage(RoutePage {
+            version: 1, routes: vec![route, other], has_more: false,
+        })),
+    ] {
+        #[cfg(all(target_os = "linux", feature = "metadata-consensus"))]
+        allocation_measurement::start();
+        let payload = reply.encode_payload();
+        let mut expected = Vec::with_capacity(HEADER_BYTES + payload.len());
+        crate::cluster::wire::put_header(&mut expected, StatusCode::Ok as u8, payload.len());
+        expected.extend_from_slice(&payload);
+        #[cfg(all(target_os = "linux", feature = "metadata-consensus"))]
+        let baseline = allocation_measurement::finish();
+
+        #[cfg(all(target_os = "linux", feature = "metadata-consensus"))]
+        allocation_measurement::start();
+        let encoded = encode_meta_reply(&reply);
+        #[cfg(all(target_os = "linux", feature = "metadata-consensus"))]
+        {
+            assert_eq!(allocation_measurement::finish(), (1, expected.len() as u64));
+            assert_eq!(baseline, (2, (expected.len() + payload.len()) as u64));
+        }
+        assert_eq!(encoded, expected);
+        assert_eq!(MetaReply::decode(code, &encoded[HEADER_BYTES..]).unwrap(), reply);
+    }
 }
 
 #[cfg(test)]
