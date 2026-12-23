@@ -927,27 +927,32 @@ impl LogChunkStore {
         &mut self,
         batch: &PendingFreshBatch,
         next: &[&LogOpRequest],
-    ) -> Result<Option<(PendingOwnershipSync, usize, Vec<PathBuf>)>, ObjectError> {
+    ) -> Result<Option<(PendingOwnershipSync, usize)>, ObjectError> {
         if !(1..=MAX_GROUP_REQUESTS).contains(&next.len()) || self.completing_native_batch.is_empty() {
             return Ok(None);
         }
         self.note_synced_fresh_files(batch)?;
-        let mut reservations = Vec::with_capacity(next.len());
-        let mut paths = vec![PathBuf::new(); next.len()];
-        if !self.collect_fresh_reservations(next, &mut reservations, &mut paths) {
-            return Ok(None);
+        let mut transitions = std::mem::take(&mut self.completing_native_batch);
+        let ready_count = transitions.len();
+        let mut paths = std::mem::take(&mut self.native_batch_paths);
+        if paths.len() < next.len() {
+            paths.resize_with(next.len(), PathBuf::new);
         }
-        let mut ready = std::mem::take(&mut self.completing_native_batch);
-        let ready_count = ready.len();
-        let result = self.native_authority().and_then(|authority| {
-            authority.prepare_fresh_handoff_sync(&ready, &reservations)
-                .map_err(|error| ObjectError::Corruption(error.to_string()))
-        });
-        if result.is_ok() {
-            ready.append(&mut reservations);
+        let result = if self.collect_fresh_reservations(next, &mut transitions, &mut paths) {
+            self.native_authority().and_then(|authority| {
+                authority.prepare_fresh_handoff_sync(&transitions, ready_count)
+                    .map(|sync| Some((sync, ready_count)))
+                    .map_err(|error| ObjectError::Corruption(error.to_string()))
+            })
+        } else {
+            Ok(None)
+        };
+        if !matches!(result, Ok(Some(_))) {
+            transitions.truncate(ready_count);
         }
-        self.completing_native_batch = ready;
-        result.map(|sync| Some((sync, ready_count, paths)))
+        self.completing_native_batch = transitions;
+        self.native_batch_paths = paths;
+        result
     }
 
     #[cfg(test)]
@@ -955,7 +960,6 @@ impl LogChunkStore {
         &mut self,
         mut batch: PendingFreshBatch,
         ready_count: usize,
-        paths: Vec<PathBuf>,
         synced: std::io::Result<()>,
     ) -> Result<std::vec::Drain<'_, Result<LogOpReply, ObjectError>>, ObjectError> {
         let mut transitions = std::mem::take(&mut self.completing_native_batch);
@@ -979,7 +983,6 @@ impl LogChunkStore {
         }
         transitions.drain(..ready_count);
         self.completing_native_batch = transitions;
-        self.native_batch_paths = paths;
         self.trim_sealed(None);
         Ok(self.completing_native_replies.drain(..))
     }

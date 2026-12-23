@@ -529,6 +529,7 @@ fn run_pipelined_fresh(
     let mut jobs = Vec::with_capacity(MAX_GROUP_REQUESTS);
     let mut next = Vec::with_capacity(MAX_GROUP_REQUESTS);
     let mut sync_handles = Vec::new();
+    let mut reply_scratch = Vec::with_capacity(MAX_GROUP_REQUESTS);
     let mut reserved = false;
     loop {
         if jobs.is_empty() {
@@ -538,7 +539,7 @@ fn run_pipelined_fresh(
             jobs.push(first);
         }
         let Ok(_turn) = writer.lock() else { return };
-        match commit_pipelined_fresh(&replica, &mut jobs, &mut next, &receiver, &mut pending, reserved, limit) {
+        match commit_pipelined_fresh(&replica, &mut jobs, &mut next, &receiver, &mut pending, reserved, limit, &mut reply_scratch) {
             Ok(Some(next_reserved)) => {
                 reserved = next_reserved;
                 std::mem::swap(&mut jobs, &mut next);
@@ -568,6 +569,7 @@ fn commit_pipelined_fresh(
     pending: &mut Option<Job>,
     reserved: bool,
     limit: usize,
+    reply_scratch: &mut Vec<Result<crate::cluster::log_op::LogOpReply, ObjectError>>,
 ) -> Result<Option<bool>, ObjectError> {
     let lock = || replica.lock().map_err(|_| ObjectError::Corruption("replica state lock is poisoned".into()));
     let io_error = |error: std::io::Error| ObjectError::Corruption(error.to_string());
@@ -577,10 +579,10 @@ fn commit_pipelined_fresh(
     if !reserved {
         *pending = collect_ready(receiver, pending.take(), jobs, limit);
     }
-    let requests: Vec<_> = jobs.iter().filter_map(|job| fresh_create(job.request.as_ref().unwrap())).collect();
-    if requests.len() != jobs.len() {
+    let Some(requests) = fresh_batch_requests(jobs) else {
         return Ok(None);
-    }
+    };
+    let requests = &requests[..jobs.len()];
     if !reserved && (guard.health.maintenance() || guard.log_chunks.is_none()) {
         return Ok(None);
     }
@@ -588,16 +590,16 @@ fn commit_pipelined_fresh(
     let timings = OwnershipSyncTimings::default();
     let start = std::time::Instant::now();
     let mut batch = if reserved {
-        guard.log_chunks.as_mut().unwrap().stage_handed_off_reservations(&requests)
+        guard.log_chunks.as_mut().unwrap().stage_handed_off_reservations(requests)
     } else {
-        let Some(reservation) = guard.log_chunks.as_mut().unwrap().prepare_fresh_batch_reservations(&requests)? else {
+        let Some(reservation) = guard.log_chunks.as_mut().unwrap().prepare_fresh_batch_reservations(requests)? else {
             return Ok(None);
         };
         drop(guard);
         let synced = reservation.sync_with_timings(Some(&timings));
         guard = lock()?;
         check_replica_health(&mut guard)?;
-        guard.log_chunks.as_mut().unwrap().finish_fresh_batch_reservations(&requests, synced)?
+        guard.log_chunks.as_mut().unwrap().finish_fresh_batch_reservations(requests, synced)?
     };
     let reservation = start.elapsed();
     let ready_timings = OwnershipSyncTimings::default();
@@ -620,15 +622,14 @@ fn commit_pipelined_fresh(
         }
         guard = lock()?;
         check_replica_health(&mut guard)?;
-        let next_requests: Vec<_> = next.iter().filter_map(|job| fresh_create(job.request.as_ref().unwrap())).collect();
         let store = guard.log_chunks.as_mut().unwrap();
-        let handoff = if !next_requests.is_empty() && next_requests.len() == next.len() {
-            store.prepare_fresh_batch_handoff(&batch, &next_requests)?
+        let handoff = if let Some(next_requests) = fresh_batch_requests(next) {
+            store.prepare_fresh_batch_handoff(&batch, &next_requests[..next.len()])?
         } else {
             None
         };
         let (ready, handoff) = match handoff {
-            Some((sync, count, paths)) => (sync, Some((count, paths))),
+            Some((sync, count)) => (sync, Some(count)),
             None => (store.prepare_fresh_batch_ready_sync(&batch)?, None),
         };
         drop(guard);
@@ -637,8 +638,8 @@ fn commit_pipelined_fresh(
         ready_time = start.elapsed();
         guard = lock()?;
         let store = guard.log_chunks.as_mut().unwrap();
-        if let Some((count, paths)) = handoff {
-            let replies = store.finish_fresh_batch_handoff(batch, count, paths, synced)?;
+        if let Some(count) = handoff {
+            let replies = store.finish_fresh_batch_handoff(batch, count, synced)?;
             next_reserved = true;
             replies
         } else {
@@ -648,7 +649,7 @@ fn commit_pipelined_fresh(
         guard.log_chunks.as_mut().unwrap().finish_fresh_batch_ready_sync(batch, None)?
     };
     let count = requests.len();
-    let replies: Vec<_> = replies.collect();
+    reply_scratch.extend(replies);
     check_replica_health(&mut guard)?;
     drop(guard);
     if trace_durability_start().is_some() {
@@ -661,14 +662,24 @@ fn commit_pipelined_fresh(
             eprintln!("NATIVE_RESERVATION_SYNC volume={volume} chunk={chunk} reservation_registry_wait_ns={} anchor_file_ns={} anchor_publish_ns={}", timings.registry.get().as_nanos(), timings.anchor_file.get().as_nanos(), timings.anchor_publish.get().as_nanos());
         }
     }
-    assert_eq!(replies.len(), count);
-    for (job, reply) in jobs.drain(..).zip(replies) {
+    assert_eq!(reply_scratch.len(), count);
+    for (job, reply) in jobs.drain(..).zip(reply_scratch.drain(..)) {
         job.finish(reply.and_then(|reply| {
             crate::cluster::message::check_reply_size(prost::Message::encoded_len(&reply), limit)?;
             Ok(ReplicaReply::LogOp(reply))
         }));
     }
     Ok(Some(next_reserved))
+}
+
+#[cfg(test)]
+fn fresh_batch_requests(jobs: &[Job]) -> Option<[&crate::cluster::log_op::LogOpRequest; MAX_GROUP_REQUESTS]> {
+    let first = fresh_create(jobs.first()?.request.as_ref()?)?;
+    let mut requests = [first; MAX_GROUP_REQUESTS];
+    for (slot, job) in requests[1..].iter_mut().zip(&jobs[1..]) {
+        *slot = fresh_create(job.request.as_ref()?)?;
+    }
+    Some(requests)
 }
 
 fn apply_queued(
