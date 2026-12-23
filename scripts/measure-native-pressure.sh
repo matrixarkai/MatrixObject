@@ -6,6 +6,8 @@ scratch=$(mktemp -d "${NATIVE_PRESSURE_SCRATCH_ROOT:-$RUNNER_TEMP}/native-pressu
 load_root=${NATIVE_PRESSURE_LOAD_ROOT:-$scratch}
 seed=$(mktemp -d /dev/shm/native-pressure.XXXXXX)
 pressure_pid=
+journal_trace=
+measurement_awk=(awk)
 report_pressure_windows() {
     awk -v target_rate="$PRESSURE_RATE" -v expected_workers="$pressure_workers" \
         -f scripts/measure-native-pressure-windows.awk "$logs/device.log" "$logs/pressure.log" |
@@ -20,6 +22,12 @@ cleanup() {
     if ((status != 0)) && [[ -n "${PRESSURE_RATE:-}" && -n "${pressure_workers:-}" &&
         -s "$logs/device.log" && -s "$logs/pressure.log" ]]; then
         report_pressure_windows || true
+    fi
+    if [[ -n "$journal_trace" ]]; then
+        printf '0\n' | sudo tee "$journal_trace/tracing_on" >/dev/null || true
+        sudo cat "$journal_trace/trace" > "$logs/workload-journal.trace" || true
+        sudo find "$journal_trace/per_cpu" -name stats -exec cat {} + > "$logs/workload-journal-stats.log" || true
+        sudo rmdir "$journal_trace" || true
     fi
     rm -rf -- "$scratch" "$seed"
 }
@@ -223,6 +231,26 @@ if [[ "$load_root" != "$scratch" ]]; then
     fi
 fi
 
+if [[ "${PRESSURE_TRACE_WORKLOAD_JOURNAL:-false}" == true ]]; then
+    if [[ -z "$load_device_stats" || "$(findmnt -T "$scratch" -rn -o FSTYPE)" != ext4 ]]; then
+        echo 'Workload journal tracing requires separate ext4 workload and pressure devices.' >&2
+        exit 1
+    fi
+    trace_instance="/sys/kernel/tracing/instances/${scratch##*/}"
+    if ! sudo test -d /sys/kernel/tracing/instances; then
+        sudo mount -t tracefs tracefs /sys/kernel/tracing
+    fi
+    sudo mkdir "$trace_instance"
+    journal_trace=$trace_instance
+    journal_event="$journal_trace/events/jbd2/jbd2_run_stats"
+    printf 'dev == %d\n' "$((${device%:*} * 1048576 + ${device#*:}))" |
+        sudo tee "$journal_event/filter" >/dev/null
+    printf '4096\n' | sudo tee "$journal_trace/buffer_size_kb" >/dev/null
+    printf '1\n' | sudo tee "$journal_event/enable" "$journal_trace/tracing_on" >/dev/null
+    touch "$logs/device.log" "$logs/pressure-device.log"
+    measurement_awk=(sudo awk)
+fi
+
 leg() {
     local label=$1 objects=$2 overlap=$3
     local dwell=${4:-${MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US:-0}}
@@ -253,8 +281,9 @@ leg() {
         MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US="$dwell" \
         MATRIXOBJECT_REPLICA_OVERLAP_OWNERSHIP_SYNC="$ownership_overlap" \
         MATRIXOBJECT_TEST_TRACE_REPLICA_DURABILITY=1 \
-        "$executable" "${benchmark_args[@]}" 2>&1 | awk \
+        "$executable" "${benchmark_args[@]}" 2>&1 | "${measurement_awk[@]}" \
             -v label="$label" -v device="$device_stats" -v output="$logs/device.log" \
+            -v journal_marker="${journal_trace:+$journal_trace/trace_marker}" \
             -v load_device="$load_device_stats" -v load_output="$logs/pressure-device.log" '
         /NATIVE_CONCURRENT_PUBLICATION_(START|END) / {
             if ((getline uptime < "/proc/uptime") != 1 || (getline stats < device) != 1) {
@@ -263,6 +292,10 @@ leg() {
             close("/proc/uptime")
             close(device)
             marker = /NATIVE_CONCURRENT_PUBLICATION_START / ? "start" : "end"
+            if (journal_marker != "") {
+                print "native-pressure", label, marker > journal_marker
+                close(journal_marker)
+            }
             print label, marker, uptime, stats >> output
             fflush(output)
             if (load_device != "") {

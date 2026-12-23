@@ -204,6 +204,7 @@ jobs:
         env:
           PRESSURE_FILESYSTEM: ${{ inputs.filesystem }}
           SEPARATE_PRESSURE_DEVICE: ${{ inputs.separate_pressure_device }}
+          PRESSURE_TRACE_WORKLOAD_JOURNAL: ${{ inputs.separate_pressure_device }}
         run: |
           if [[ "$PRESSURE_FILESYSTEM" == runner-root ]]; then
             if [[ "$SEPARATE_PRESSURE_DEVICE" == true ]]; then
