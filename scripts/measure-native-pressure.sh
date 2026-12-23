@@ -228,7 +228,7 @@ if [[ "${PRESSURE_TRACE_WORKLOAD_JOURNAL:-false}" == true ]]; then
     journal_event="$journal_trace/events/jbd2/jbd2_run_stats"
     printf '%s\n' "$journal_filter" |
         sudo tee "$journal_event/filter" >/dev/null
-    printf '4096\n' | sudo tee "$journal_trace/buffer_size_kb" >/dev/null
+    printf '8192\n' | sudo tee "$journal_trace/buffer_size_kb" >/dev/null
     printf '1\n' | sudo tee "$journal_event/enable" "$journal_trace/tracing_on" >/dev/null
     touch "$logs/device.log" "$logs/pressure-device.log" "$logs/metadata-device.log"
     measurement_awk=(sudo awk)
