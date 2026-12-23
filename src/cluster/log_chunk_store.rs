@@ -108,6 +108,24 @@ impl PendingFreshBatch {
                 }
             }
         }
+        #[cfg(test)]
+        static PARALLEL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        #[cfg(test)]
+        if !worker_has_last && count > 1 && *PARALLEL.get_or_init(|| {
+            std::env::var("MATRIXOBJECT_TEST_PARALLEL_FRESH_SYNC").as_deref() == Ok("true")
+        }) {
+            let (first, second) = self.files.split_at(count.div_ceil(2));
+            std::thread::scope(|scope| {
+                let worker = scope.spawn(|| sync_pending(second));
+                let first_result = sync_pending(first);
+                let second_result = worker.join().map_err(|_| {
+                    ObjectError::Corruption("fresh file synchronization worker stopped".into())
+                })?;
+                first_result.and(second_result)
+            })?;
+            self.files_synced = true;
+            return Ok(());
+        }
         sync_pending(&self.files[..count])?;
         self.files_synced = !worker_has_last;
         Ok(())

@@ -310,17 +310,17 @@ leg() {
         "$logs/$label.log" | tee -a "$logs/summary.log"
 }
 
-# Compare the same executable and restored corpus with both peer transports.
+# Compare serial and parallel fresh-file sync with peer streams enabled.
 for ((pair = 1; pair <= scale_pairs; pair++)); do
     if ((pair % 2)); then
         for objects in 128 16384; do
-            MATRIXOBJECT_RAFT_STREAMS=0 leg "revision-$objects-baseline-$pair" "$objects" off "$dwell" true
-            MATRIXOBJECT_RAFT_STREAMS=1 leg "revision-$objects-candidate-$pair" "$objects" off "$dwell" true
+            MATRIXOBJECT_RAFT_STREAMS=1 MATRIXOBJECT_TEST_PARALLEL_FRESH_SYNC=false leg "revision-$objects-baseline-$pair" "$objects" off "$dwell" true
+            MATRIXOBJECT_RAFT_STREAMS=1 MATRIXOBJECT_TEST_PARALLEL_FRESH_SYNC=true leg "revision-$objects-candidate-$pair" "$objects" off "$dwell" true
         done
     else
         for objects in 16384 128; do
-            MATRIXOBJECT_RAFT_STREAMS=1 leg "revision-$objects-candidate-$pair" "$objects" off "$dwell" true
-            MATRIXOBJECT_RAFT_STREAMS=0 leg "revision-$objects-baseline-$pair" "$objects" off "$dwell" true
+            MATRIXOBJECT_RAFT_STREAMS=1 MATRIXOBJECT_TEST_PARALLEL_FRESH_SYNC=true leg "revision-$objects-candidate-$pair" "$objects" off "$dwell" true
+            MATRIXOBJECT_RAFT_STREAMS=1 MATRIXOBJECT_TEST_PARALLEL_FRESH_SYNC=false leg "revision-$objects-baseline-$pair" "$objects" off "$dwell" true
         done
     fi
 done
