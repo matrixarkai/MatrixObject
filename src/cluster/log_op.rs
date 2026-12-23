@@ -388,6 +388,11 @@ impl LogOpRequest {
         }
         Ok(())
     }
+    #[cfg(test)]
+    pub(super) fn sealed_create_coordinates(bytes: &[u8]) -> Option<(u64, u64)> {
+        log_protobuf_decode::sealed_create_coordinates(bytes)
+    }
+
     pub fn from_payload(bytes: &[u8]) -> Result<Self, ObjectError> {
         if bytes.len() > MAX_OP_DATA + 256 {
             return Err(ObjectError::InvalidArgument(

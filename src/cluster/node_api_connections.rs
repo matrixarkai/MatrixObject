@@ -61,6 +61,8 @@ struct Job {
     code: u8,
     #[cfg(test)]
     probe_dispatch: Option<(&'static str, Instant)>,
+    #[cfg(test)]
+    create_dispatch: Option<((u64, u64), Instant)>,
     peer_fingerprint: Option<[u8; 32]>,
     payload: Vec<u8>,
     charge: Charge,
@@ -89,6 +91,21 @@ fn trace_native_probe_dispatch(code: u8, payload: &[u8]) -> Option<(&'static str
         _ => None,
     }
 }
+
+#[cfg(test)]
+fn trace_native_create_dispatch(code: u8, payload: &[u8]) -> Option<((u64, u64), Instant)> {
+    use super::{log_op::LogOpRequest, wire::RequestCode};
+
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED.get_or_init(|| {
+        std::env::var("MATRIXOBJECT_NATIVE_TRACE_REPLICA_CREATE_DISPATCH").as_deref() == Ok("true")
+    }) || RequestCode::from_u8(code) != Some(RequestCode::LogOp)
+    {
+        return None;
+    }
+    let coordinates = LogOpRequest::sealed_create_coordinates(payload)?;
+    Some((coordinates, Instant::now()))
+}
 /// A response may finish after its request executor is available again.
 pub(super) enum Response {
     Immediate(Vec<u8>),
@@ -101,9 +118,15 @@ pub(super) struct Completion {
     reply: Option<SyncSender<Option<Reply>>>,
     budget: Budget,
     wake: Option<readiness::Notify>,
+    #[cfg(test)]
+    create_dispatch: Option<((u64, u64), Duration, Instant)>,
 }
 impl Completion {
     pub(super) fn finish(mut self, output: Vec<u8>) {
+        #[cfg(test)]
+        let timing = self.create_dispatch.map(|(coordinates, queue, started)| {
+            (coordinates, queue, started.elapsed())
+        });
         drop(self.charge.take());
         let response = self.budget.reserve(output.len()).map(|charge| Reply {
             bytes: output,
@@ -111,6 +134,17 @@ impl Completion {
         });
         if let Some(reply) = self.reply.take() {
             let _ = reply.try_send(response);
+        }
+        #[cfg(test)]
+        {
+            // Wake the socket loop before logging on the completion thread.
+            drop(self);
+            if let Some(((volume, chunk), queue, dispatched)) = timing {
+                eprintln!(
+                    "NATIVE_REPLICA_CREATE_DISPATCH volume={volume} chunk={chunk} executor_queue_ns={} dispatch_to_reply_ns={}",
+                    queue.as_nanos(), dispatched.as_nanos(),
+                );
+            }
         }
     }
 }
@@ -338,6 +372,8 @@ impl Connection {
             code: self.header[1],
             #[cfg(test)]
             probe_dispatch: trace_native_probe_dispatch(self.header[1], &self.payload),
+            #[cfg(test)]
+            create_dispatch: trace_native_create_dispatch(self.header[1], &self.payload),
             peer_fingerprint: self.peer_fingerprint,
             payload: std::mem::take(&mut self.payload),
             charge: self
@@ -456,6 +492,11 @@ fn accept_loop_with_peer_context(
                 }
                 #[cfg(test)]
                 let started = job.probe_dispatch.map(|_| Instant::now());
+                #[cfg(test)]
+                let create_dispatch = job.create_dispatch.map(|(coordinates, queued)| {
+                    let started = Instant::now();
+                    (coordinates, started.duration_since(queued), started)
+                });
                 let response = respond(job.code, job.payload, job.peer_fingerprint);
                 #[cfg(test)]
                 if let Some(((phase, queued), started)) = job.probe_dispatch.zip(started) {
@@ -469,6 +510,8 @@ fn accept_loop_with_peer_context(
                     reply: Some(job.reply),
                     budget: job.budget,
                     wake: job.wake,
+                    #[cfg(test)]
+                    create_dispatch,
                 };
                 match response {
                     Response::Immediate(output) => completion.finish(output),
@@ -663,6 +706,7 @@ mod tests {
             reply: Some(reply),
             budget: budget.clone(),
             wake: None,
+            create_dispatch: None,
         };
         assert!(budget.reserve(1).is_none());
         assert!(matches!(receive.try_recv(), Err(TryRecvError::Empty)));
@@ -678,6 +722,7 @@ mod tests {
             reply: Some(reply),
             budget: budget.clone(),
             wake: None,
+            create_dispatch: None,
         };
         drop(completion);
         assert!(matches!(
@@ -700,6 +745,7 @@ mod tests {
                 reply: Some(reply),
                 budget: budget.clone(),
                 wake: None,
+                create_dispatch: None,
             };
             if disconnected {
                 drop(receive);
