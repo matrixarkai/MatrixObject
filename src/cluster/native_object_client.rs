@@ -122,7 +122,12 @@ pub struct NativeObjectClient {
     origin: std::sync::Arc<()>,
     admitted_write_route: Option<AdmittedWriteRoute>,
     sealed_write_connections: Option<SealedWriteConnections>,
-    publication_connections: [Option<RemoteReplicaClient>; 3],
+    publication_connections: Option<PublicationConnections>,
+}
+
+struct PublicationConnections {
+    group: InlineRouteString,
+    clients: [Option<RemoteReplicaClient>; 3],
 }
 
 struct AdmittedWriteRoute {
@@ -174,7 +179,7 @@ impl NativeObjectClient {
             origin: std::sync::Arc::new(()),
             admitted_write_route: None,
             sealed_write_connections: None,
-            publication_connections: std::array::from_fn(|_| None),
+            publication_connections: None,
         }
     }
     pub fn with_chunk_bytes(mut self, bytes: u64) -> Result<Self, ObjectError> {
@@ -562,10 +567,51 @@ impl NativeObjectClient {
         if length == 0 || length > self.chunk_bytes {
             return Err(invalid("allocation exceeds configured native chunk capacity").into());
         }
+        let probe_create = length <= super::log_op::MAX_OP_DATA as u64;
+        let request = if probe_create {
+            LogOpRequest::create_sealed_storage_probe()
+        } else {
+            LogOpRequest::storage_probe()
+        };
+        let mut cached = self.publication_connections.take();
+        let mut replies = std::array::from_fn(|_| None);
         #[cfg(test)]
         let routing = timings.as_ref().map(|_| Instant::now());
         let group = if let Some(group_id) = group_id {
-            self.group(group_id)?
+            if let Some(cached) = cached.as_mut().filter(|cached| cached.group.as_ref() == group_id) {
+                // These probes are read-only. Accept their replies only for the
+                // endpoints in the freshly confirmed route.
+                let endpoints = cached.clients.each_ref().map(|client| {
+                    client.as_ref().map(|client| InlineRouteString::capture(client.endpoint()))
+                });
+                let mut pending = std::array::from_fn(|_| None);
+                for (index, slot) in cached.clients.iter_mut().enumerate() {
+                    if let Some(client) = slot.as_mut()
+                        .filter(|client| client.reusable_standalone_socket())
+                    {
+                        if client.prepare_direct_for_reuse(&self.replica, &self.replica) {
+                            match client.begin_log_control(&request) {
+                                Ok(mut reply) => match reply.poll() {
+                                    Some(result) => replies[index] = Some(result),
+                                    None => pending[index] = Some(reply),
+                                },
+                                Err(error) => replies[index] = Some(Err(error)),
+                            }
+                        }
+                    }
+                }
+                let group = self.group(group_id)?;
+                for (index, endpoint) in group.api_endpoints.iter().enumerate() {
+                    if endpoints[index].as_ref().is_some_and(|old| old.as_ref() != endpoint.as_str()) {
+                        pending[index] = None;
+                        replies[index] = None;
+                    }
+                }
+                collect_member_replies(&mut pending, &mut replies, #[cfg(test)] None);
+                group
+            } else {
+                self.group(group_id)?
+            }
         } else {
             let reply = self.call(NativeObjectRequest::query(NativeObjectRead {
                 kind: 7,
@@ -582,7 +628,10 @@ impl NativeObjectClient {
         };
         #[cfg(test)]
         let routing = routing.map(|start| start.elapsed());
-        self.allocate_in_group(stage, group, length, #[cfg(test)] timings.zip(routing))
+        self.allocate_in_group(
+            stage, group, length, &request, probe_create, cached, replies,
+            #[cfg(test)] timings.zip(routing),
+        )
     }
 
     fn allocate_in_group(
@@ -590,21 +639,28 @@ impl NativeObjectClient {
         stage: &mut NativeStageHandle,
         group: ChunkGroupConfig,
         length: u64,
+        request: &LogOpRequest,
+        probe_create: bool,
+        cached: Option<PublicationConnections>,
+        mut replies: [Option<Result<super::message::ReplicaReply, ObjectError>>; 3],
         #[cfg(test)] timings: Option<(&mut [Duration; 4], Duration)>,
     ) -> Result<NativeOwnedChunk, NativeObjectError> {
         #[cfg(test)]
         let connecting = timings.as_ref().map(|_| Instant::now());
         let mut reused = [false; 3];
+        let mut cached = cached.map_or_else(|| std::array::from_fn(|_| None), |cached| cached.clients);
         let mut connect_member = |index: usize, endpoint: String| {
-            if let Some(mut client) = self.publication_connections[index].take() {
+            if let Some(mut client) = cached[index].take() {
                 if client.endpoint() == endpoint
-                    && client.prepare_direct_for_reuse(&self.replica, &self.replica)
-                    && client.reusable_standalone_socket()
+                    && (replies[index].is_some()
+                        || (client.prepare_direct_for_reuse(&self.replica, &self.replica)
+                            && client.reusable_standalone_socket()))
                 {
                     reused[index] = true;
                     return Ok(client);
                 }
             }
+            replies[index] = None;
             RemoteReplicaClient::connect_for_native_control(endpoint, &self.replica)
         };
         let [first, second, third]: [String; 3] = group.api_endpoints.try_into().unwrap();
@@ -615,17 +671,13 @@ impl NativeObjectClient {
         ];
         #[cfg(test)]
         let probing = connecting.map(|_| Instant::now());
-        let probe_create = length <= super::log_op::MAX_OP_DATA as u64;
-        let request = if probe_create {
-            LogOpRequest::create_sealed_storage_probe()
-        } else {
-            LogOpRequest::storage_probe()
-        };
-        let mut replies = std::array::from_fn(|_| None);
         {
             let mut pending = std::array::from_fn(|_| None);
             for (i, client) in clients.iter_mut().enumerate() {
-                match client.begin_log_control(&request) {
+                if replies[i].is_some() {
+                    continue;
+                }
+                match client.begin_log_control(request) {
                     Ok(reply) => pending[i] = Some(reply),
                     Err(error) => replies[i] = Some(Err(error)),
                 }
@@ -1254,7 +1306,10 @@ impl NativeObjectClient {
             }
             validated_connections[index] = Some(client);
         }
-        self.publication_connections = validated_connections;
+        self.publication_connections = Some(PublicationConnections {
+            group: InlineRouteString::capture(&extent.group),
+            clients: validated_connections,
+        });
         extent.flags = if tail {
             CHUNK_FLAG_TAIL
         } else {

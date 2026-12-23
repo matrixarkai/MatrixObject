@@ -2212,6 +2212,31 @@ fn native_allocation_and_publication_fan_out_before_waiting_for_replies() {
 }
 
 #[test]
+fn native_reused_allocation_probes_each_replica_once() {
+    use crate::cluster::log_op::OP_STORAGE;
+    use std::sync::{Arc, Condvar, Mutex};
+
+    let cluster = Cluster::with_operation_gate(Some((
+        OP_STORAGE, Arc::new((Mutex::new(0), Condvar::new())),
+    )));
+    let mut client = cluster.client();
+    let body = [27; 4096];
+    for (index, key) in ["first-allocation", "reused-allocation"].into_iter().enumerate() {
+        let mut stage = client.begin(
+            "bucket", key, "writer", [index as u8 + 1; 32],
+            body.len() as u64, None, 120_000,
+        ).unwrap();
+        let owned = client.allocate(&mut stage, "native-group", body.len() as u64).unwrap();
+        client.write_sealed_chunk(&stage, &owned, &body, [2; 16]).unwrap();
+        client.publish(&stage, false).unwrap();
+        for proxy in &cluster.proxies {
+            let operations = proxy.operations.lock().unwrap();
+            assert_eq!(operations.iter().filter(|&&op| op == OP_STORAGE).count(), index + 1);
+        }
+    }
+}
+
+#[test]
 fn native_first_write_reconnects_after_a_probed_replica_restarts() {
     let mut cluster = Cluster::new();
     let mut client = cluster.client();
