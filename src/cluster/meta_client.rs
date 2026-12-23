@@ -1109,7 +1109,7 @@ impl RemoteMetaClient {
         self.try_call_admission(&request).0
     }
 
-    fn try_call_admission(&mut self, request: &MetaRequest) -> (MetaCallOutcome, bool) {
+    pub(super) fn try_call_admission(&mut self, request: &MetaRequest) -> (MetaCallOutcome, bool) {
         // Detect a completed idle close before sending any application bytes.
         // A close racing with this check still follows normal uncertainty rules.
         if self.live && self.peer_has_closed().unwrap_or(true) {
