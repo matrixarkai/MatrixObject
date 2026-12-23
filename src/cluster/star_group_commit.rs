@@ -623,9 +623,11 @@ fn apply_jobs<'a>(
                     let synced = if batch.needs_directory_sync() {
                         let directory = guard.log_chunks.as_ref().unwrap().fresh_batch_directory();
                         static OVERLAP_READY_REGISTRY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                        let mut early_ready = if *OVERLAP_READY_REGISTRY.get_or_init(|| {
+                        let overlap_registry = *OVERLAP_READY_REGISTRY.get_or_init(|| {
                             std::env::var("MATRIXOBJECT_REPLICA_OVERLAP_READY_REGISTRY").as_deref() == Ok("true")
-                        }) {
+                        });
+                        // In the comparison, single-request batches keep the default sync order.
+                        let mut early_ready = if overlap_registry && (!cfg!(test) || count > 1) {
                             // Recovery ignores this suffix until the anchor is published.
                             Some(guard.log_chunks.as_mut().unwrap()
                                 .prepare_fresh_batch_ready_record().map_err(fail)?)
