@@ -412,18 +412,19 @@ impl NativeObjectClient {
                     .copy_from_slice(patch);
                 Cow::Owned(original)
             };
-            let chunk = match stage.chunks.get(part) {
+            let chunk_index = match stage.chunks.get(part) {
                 Some(chunk) => {
                     let destination = chunk.extent.as_ref().ok_or_else(|| invalid("native overwrite allocation is incomplete"))?;
                     if destination.object_offset != extent.object_offset || destination.length != extent.length {
                         return Err(invalid("native overwrite allocation does not match its source extent").into());
                     }
-                    chunk.clone()
+                    part
                 }
-                None => self.allocate(stage, group, extent.length)?,
+                None => self.allocate_inner(stage, Some(group), extent.length, #[cfg(test)] None)?,
             };
+            let chunk = &stage.chunks[chunk_index];
             let write_nonce = u128::from(chunk.allocation_id).to_le_bytes();
-            self.write_sealed_chunk(stage, &chunk, &body, write_nonce)?;
+            self.write_sealed_chunk(stage, chunk, &body, write_nonce)?;
         }
         Ok(())
     }
@@ -602,7 +603,8 @@ impl NativeObjectClient {
         group_id: &str,
         length: u64,
     ) -> Result<NativeOwnedChunk, NativeObjectError> {
-        self.allocate_inner(stage, Some(group_id), length, #[cfg(test)] None)
+        let index = self.allocate_inner(stage, Some(group_id), length, #[cfg(test)] None)?;
+        Ok(stage.chunks[index].clone())
     }
 
     /// Select an eligible native chunk group using quorum-confirmed metadata.
@@ -611,7 +613,8 @@ impl NativeObjectClient {
         stage: &mut NativeStageHandle,
         length: u64,
     ) -> Result<NativeOwnedChunk, NativeObjectError> {
-        self.allocate_inner(stage, None, length, #[cfg(test)] None)
+        let index = self.allocate_inner(stage, None, length, #[cfg(test)] None)?;
+        Ok(stage.chunks[index].clone())
     }
 
     #[cfg(all(test, feature = "metadata-consensus"))]
@@ -622,8 +625,8 @@ impl NativeObjectClient {
         length: u64,
     ) -> Result<(NativeOwnedChunk, [Duration; 4]), NativeObjectError> {
         let mut timings = [Duration::ZERO; 4];
-        let owned = self.allocate_inner(stage, group_id, length, Some(&mut timings))?;
-        Ok((owned, timings))
+        let index = self.allocate_inner(stage, group_id, length, Some(&mut timings))?;
+        Ok((stage.chunks[index].clone(), timings))
     }
 
     fn allocate_inner(
@@ -632,7 +635,7 @@ impl NativeObjectClient {
         group_id: Option<&str>,
         length: u64,
         #[cfg(test)] timings: Option<&mut [Duration; 4]>,
-    ) -> Result<NativeOwnedChunk, NativeObjectError> {
+    ) -> Result<usize, NativeObjectError> {
         if length == 0 || length > self.chunk_bytes {
             return Err(invalid("allocation exceeds configured native chunk capacity").into());
         }
@@ -719,7 +722,7 @@ impl NativeObjectClient {
         cached: Option<PublicationConnections>,
         mut replies: [Option<Result<super::message::ReplicaReply, ObjectError>>; 3],
         #[cfg(test)] timings: Option<(&mut [Duration; 4], Duration)>,
-    ) -> Result<NativeOwnedChunk, NativeObjectError> {
+    ) -> Result<usize, NativeObjectError> {
         #[cfg(test)]
         let connecting = timings.as_ref().map(|_| Instant::now());
         let mut reused = [false; 3];
@@ -842,11 +845,12 @@ impl NativeObjectClient {
             *timings = [route, probing.unwrap() - connecting.unwrap(), probe_time.unwrap(), committing.unwrap().elapsed()];
         }
         let mut allocated = reply.chunks;
-        let owned = allocated
+        let allocation_id = allocated
             .first()
-            .cloned()
-            .ok_or_else(|| invalid("native extension omitted its allocation"))?;
+            .ok_or_else(|| invalid("native extension omitted its allocation"))?
+            .allocation_id;
         allocated.truncate(1);
+        let index = stage.chunks.len();
         if stage.chunks.is_empty() {
             stage.chunks = allocated;
         } else {
@@ -855,13 +859,13 @@ impl NativeObjectClient {
         stage.revision = reply.stage_revision;
         self.admitted_write_route = Some(AdmittedWriteRoute {
             stage_id: stage.start.stage_id,
-            allocation_id: owned.allocation_id,
+            allocation_id,
             group: route_group,
             endpoints: clients.each_ref().map(|client| InlineRouteString::capture(client.endpoint())),
             clients,
             create_capacity,
         });
-        Ok(owned)
+        Ok(index)
     }
     pub fn write_chunk(
         &mut self,
