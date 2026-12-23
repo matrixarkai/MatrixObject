@@ -310,17 +310,17 @@ leg() {
         "$logs/$label.log" | tee -a "$logs/summary.log"
 }
 
-# Compare serial and parallel fresh-file sync with peer streams enabled.
+# Compare 0 and 125 microseconds of coalescing with peer streams and the reusable file-sync worker enabled.
 for ((pair = 1; pair <= scale_pairs; pair++)); do
     if ((pair % 2)); then
         for objects in 128 16384; do
-            MATRIXOBJECT_RAFT_STREAMS=1 MATRIXOBJECT_TEST_PARALLEL_FRESH_SYNC=false leg "revision-$objects-baseline-$pair" "$objects" off "$dwell" true
-            MATRIXOBJECT_RAFT_STREAMS=1 MATRIXOBJECT_TEST_PARALLEL_FRESH_SYNC=true leg "revision-$objects-candidate-$pair" "$objects" off "$dwell" true
+            MATRIXOBJECT_RAFT_STREAMS=1 MATRIXOBJECT_TEST_PARALLEL_FRESH_SYNC=true leg "revision-$objects-baseline-$pair" "$objects" off 0 true
+            MATRIXOBJECT_RAFT_STREAMS=1 MATRIXOBJECT_TEST_PARALLEL_FRESH_SYNC=true leg "revision-$objects-candidate-$pair" "$objects" off 125 true
         done
     else
         for objects in 16384 128; do
-            MATRIXOBJECT_RAFT_STREAMS=1 MATRIXOBJECT_TEST_PARALLEL_FRESH_SYNC=true leg "revision-$objects-candidate-$pair" "$objects" off "$dwell" true
-            MATRIXOBJECT_RAFT_STREAMS=1 MATRIXOBJECT_TEST_PARALLEL_FRESH_SYNC=false leg "revision-$objects-baseline-$pair" "$objects" off "$dwell" true
+            MATRIXOBJECT_RAFT_STREAMS=1 MATRIXOBJECT_TEST_PARALLEL_FRESH_SYNC=true leg "revision-$objects-candidate-$pair" "$objects" off 125 true
+            MATRIXOBJECT_RAFT_STREAMS=1 MATRIXOBJECT_TEST_PARALLEL_FRESH_SYNC=true leg "revision-$objects-baseline-$pair" "$objects" off 0 true
         done
     fi
 done
