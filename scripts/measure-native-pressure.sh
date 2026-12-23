@@ -80,6 +80,7 @@ fi
     printf 'metadata_checkpoint_interval=%s\n' "${MATRIXOBJECT_NATIVE_PROCESS_CHECKPOINT_BYTES:-1024}"
     printf 'overlap_fresh_directory=%s\n' "${MATRIXOBJECT_REPLICA_OVERLAP_FRESH_DIRECTORY:-false}"
     findmnt -T "$scratch" -o SOURCE,FSTYPE,OPTIONS
+    stat -f -c 'workload_filesystem_block_size=%S' "$scratch"
     if [[ "$load_root" != "$scratch" ]]; then
         findmnt -T "$load_root" -o SOURCE,FSTYPE,OPTIONS
     fi
@@ -276,18 +277,22 @@ leg() {
         "$logs/$label.log" | tee -a "$logs/summary.log"
 }
 
-leg fixed-off-1 16384 off
-leg fixed-on-1 16384 on
-leg fixed-on-2 16384 on
-leg fixed-off-2 16384 off
+# Compare both placement modes on the same restored corpus and alternate which
+# mode runs first, keeping all other replica settings on the same defaults.
 for ((pair = 1; pair <= scale_pairs; pair++)); do
     if ((pair % 2)); then
-        leg "scale-small-$pair" 128 on
-        leg "scale-large-$pair" 16384 on
+        corpora=(128 16384)
+        placement_modes=(false true)
     else
-        leg "scale-large-$pair" 16384 on
-        leg "scale-small-$pair" 128 on
+        corpora=(16384 128)
+        placement_modes=(true false)
     fi
+    for objects in "${corpora[@]}"; do
+        for automatic in "${placement_modes[@]}"; do
+            MATRIXOBJECT_NATIVE_CONCURRENT_AUTOMATIC_PLACEMENT="$automatic" \
+                leg "placement-$objects-$automatic-$pair" "$objects" off
+        done
+    done
 done
 
 if [[ "$dwell" != "$comparison_dwell" ]]; then
@@ -377,10 +382,10 @@ fi
 
 if [[ -n "$baseline_binary" ]]; then
     for objects in 128 16384; do
-        leg "revision-$objects-baseline-1" "$objects" on "$dwell" true "$baseline_binary"
-        leg "revision-$objects-candidate-1" "$objects" on "$dwell" true
-        leg "revision-$objects-candidate-2" "$objects" on "$dwell" true
-        leg "revision-$objects-baseline-2" "$objects" on "$dwell" true "$baseline_binary"
+        leg "revision-$objects-baseline-1" "$objects" off "$dwell" true "$baseline_binary"
+        leg "revision-$objects-candidate-1" "$objects" off "$dwell" true
+        leg "revision-$objects-candidate-2" "$objects" off "$dwell" true
+        leg "revision-$objects-baseline-2" "$objects" off "$dwell" true "$baseline_binary"
     done
 fi
 

@@ -511,7 +511,7 @@ impl Cluster {
         assert_eq!(unsafe { libc::kill(replica.child.id() as libc::pid_t, libc::SIGSTOP) }, 0);
         Resume(replica)
     }
-    fn report_placement_ready(&self) {
+    pub(super) fn report_placement_ready(&self) {
         let endpoints: Vec<_> = self.meta.iter().map(|node| node.address.clone()).collect();
         let mut meta = RemoteMetaClient::connect_raft_catalog(
             &endpoints, 71, &MetaClientOptions::default(),

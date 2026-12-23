@@ -483,6 +483,12 @@ fn measure_concurrent_native_publication() {
             Duration::from_millis(millis)
         });
     let measure_allocations = std::env::var_os("MATRIXOBJECT_NATIVE_MEASURE_CONCURRENT_ALLOCATIONS").is_some();
+    let automatic_placement = match std::env::var("MATRIXOBJECT_NATIVE_CONCURRENT_AUTOMATIC_PLACEMENT").as_deref() {
+        Ok("true") => Some(true),
+        Ok("false") => Some(false),
+        Err(std::env::VarError::NotPresent) => None,
+        _ => panic!("expected true or false for concurrent automatic placement"),
+    };
     let starting_objects = std::env::var("MATRIXOBJECT_NATIVE_CONCURRENT_PREFILL_OBJECTS")
         .map(|value| value.parse::<usize>().expect("invalid concurrent publication prefill count"))
         .unwrap_or(0);
@@ -634,6 +640,10 @@ fn measure_concurrent_native_publication() {
             }
             report_control(control, "idle", samples);
         }
+        if automatic_placement.is_some() {
+            // Both arms see the same placement health before timing begins.
+            cluster.report_placement_ready();
+        }
         let start_gate = std::sync::Barrier::new(width + control_clients);
         let writers_left = std::sync::atomic::AtomicUsize::new(width);
         let ownership_offsets = cluster.ownership_group_offsets();
@@ -689,9 +699,13 @@ fn measure_concurrent_native_publication() {
                         let begun = trace_publication.then(Instant::now);
                         let (owned, allocation_phases) = if trace_publication {
                             let (owned, phases) = client.measure_allocate(
-                                &mut stage, Some("native-group"), PAYLOAD.len() as u64,
+                                &mut stage,
+                                (automatic_placement != Some(true)).then_some("native-group"),
+                                PAYLOAD.len() as u64,
                             ).unwrap();
                             (owned, Some(phases))
+                        } else if automatic_placement == Some(true) {
+                            (client.allocate_placed(&mut stage, PAYLOAD.len() as u64).unwrap(), None)
                         } else {
                             (client.allocate(&mut stage, "native-group", PAYLOAD.len() as u64)
                                 .unwrap(), None)
