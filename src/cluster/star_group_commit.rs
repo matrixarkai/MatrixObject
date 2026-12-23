@@ -623,7 +623,11 @@ fn commit_pipelined_fresh(
         guard = lock()?;
         check_replica_health(&mut guard)?;
         let store = guard.log_chunks.as_mut().unwrap();
-        let handoff = if let Some(next_requests) = fresh_batch_requests(next) {
+        static BATCH_ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let minimum = if *BATCH_ONLY.get_or_init(|| {
+            std::env::var("MATRIXOBJECT_TEST_FRESH_ANCHOR_BATCH_ONLY").as_deref() == Ok("true")
+        }) { 2 } else { 1 };
+        let handoff = if let Some(next_requests) = fresh_batch_requests(next).filter(|_| next.len() >= minimum) {
             store.prepare_fresh_batch_handoff(&batch, &next_requests[..next.len()])?
         } else {
             None
