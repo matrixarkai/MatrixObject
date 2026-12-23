@@ -126,8 +126,23 @@ pub(super) struct PendingReplicaReply<'a> {
     inline_payload: [u8; INLINE_LOG_REPLY_BYTES],
     large_payload: Vec<u8>,
     payload_read: usize,
+    #[cfg(test)]
+    receipt_trace: Option<[Option<Instant>; 2]>,
 }
 impl PendingReplicaReply<'_> {
+    #[cfg(test)]
+    pub(super) fn trace_receipt(&mut self) {
+        self.receipt_trace = Some([None; 2]);
+    }
+
+    #[cfg(test)]
+    pub(super) fn receipt_milestones(&self) -> Option<(Instant, Instant)> {
+        let [Some(sent), Some(first_read)] = self.receipt_trace? else {
+            return None;
+        };
+        Some((sent, first_read))
+    }
+
     pub(super) fn transferred_bytes(&self) -> usize {
         self.request_written + self.header_read + self.payload_read
     }
@@ -208,6 +223,10 @@ impl PendingReplicaReply<'_> {
             }
         }
         self.request = None;
+        #[cfg(test)]
+        if let Some([sent, _]) = self.receipt_trace.as_mut() {
+            *sent = Some(Instant::now());
+        }
         self.deadline = exchange_deadline(self.client.read_timeout, self.absolute_deadline)?;
         Ok(true)
     }
@@ -277,6 +296,10 @@ impl PendingReplicaReply<'_> {
                     ))
                 }
                 Ok(count) => {
+                    #[cfg(test)]
+                    if let Some([_, first_read @ None]) = self.receipt_trace.as_mut() {
+                        *first_read = Some(Instant::now());
+                    }
                     if self.header_read < HEADER_BYTES {
                         self.header_read += count;
                     } else {
@@ -2240,6 +2263,8 @@ impl RemoteReplicaClient {
             inline_payload: [0; INLINE_LOG_REPLY_BYTES],
             large_payload: Vec::new(),
             payload_read: 0,
+            #[cfg(test)]
+            receipt_trace: None,
         })
     }
 
