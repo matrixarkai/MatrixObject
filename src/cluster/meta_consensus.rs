@@ -682,7 +682,7 @@ fn run(
             }
         }
         if let Some(token) = pending_read {
-            match peer.poll_read(token) {
+            match poll_ordered_read(peer, token, &pending) {
                 Ok(false) => {}
                 result => {
                     pending_read = None;
@@ -731,6 +731,25 @@ fn run(
                         request.reply.finish(reply);
                     }
                 }
+            }
+        }
+        if !pending.is_empty() && pending_read.is_none()
+            && pending_membership.is_none() && peer.is_leader() && applied_term.get() == peer.term()
+        {
+            if queued.is_empty() {
+                if let Ok(request) = requests.try_recv() {
+                    queued.push_back(request);
+                }
+            }
+            if queued.front().is_some_and(|request| read_only(&request.request)) {
+                while queued.len() < PROPOSALS_PER_BATCH {
+                    match requests.try_recv() {
+                        Ok(request) => queued.push_back(request),
+                        Err(_) => break,
+                    }
+                }
+                pending_read = confirm_queued_reads(peer, &mut queued, &mut reads);
+                admitted = true;
             }
         }
         // No new batch is prepared until all earlier accepted outcomes apply or
@@ -845,29 +864,7 @@ fn run(
                         }
                     }
                 } else if queued.front().is_some_and(|r| read_only(&r.request)) {
-                    while queued.front().is_some_and(|r| read_only(&r.request)) {
-                        let request = queued.pop_front().unwrap();
-                        if request.deadline <= Instant::now() {
-                            request.reply.finish(Err(refused(
-                                "metadata request expired before read confirmation",
-                            )));
-                        } else {
-                            reads.push(request);
-                        }
-                    }
-                    if !reads.is_empty() {
-                        for request in &reads {
-                            request.progress.mark(RequestPhase::ReadConfirmation);
-                        }
-                        match peer.begin_read() {
-                            Ok(token) => pending_read = Some(token),
-                            Err(error) => {
-                                for request in reads.drain(..) {
-                                    request.reply.finish(read_failure(&error));
-                                }
-                            }
-                        }
-                    }
+                    pending_read = confirm_queued_reads(peer, &mut queued, &mut reads);
                 } else {
                     // A later write must not pass reads already admitted to this queue.
                     while queued.front().is_some_and(|r| !read_only(&r.request) && !matches!(r.request, MetaRequest::Membership(_) | MetaRequest::ChunkCatalog(_) | MetaRequest::PublishChunkManifest(_))) {
@@ -891,6 +888,49 @@ fn run(
         }
     }
     Ok(())
+}
+
+fn confirm_queued_reads(
+    peer: &mut DurablePeer,
+    queued: &mut VecDeque<Request>,
+    reads: &mut Vec<Request>,
+) -> Option<u64> {
+    while queued.front().is_some_and(|request| read_only(&request.request)) {
+        let request = queued.pop_front().unwrap();
+        if request.deadline <= Instant::now() {
+            request.reply.finish(Err(refused(
+                "metadata request expired before read confirmation",
+            )));
+        } else {
+            request.progress.mark(RequestPhase::ReadConfirmation);
+            reads.push(request);
+        }
+    }
+    if reads.is_empty() {
+        return None;
+    }
+    match peer.begin_read() {
+        Ok(token) => Some(token),
+        Err(error) => {
+            for request in reads.drain(..) {
+                request.reply.finish(read_failure(&error));
+            }
+            None
+        }
+    }
+}
+
+fn poll_ordered_read(
+    peer: &mut DurablePeer,
+    token: u64,
+    pending: &VecDeque<Pending>,
+) -> Result<bool, RaftError> {
+    // A confirmed read can carry a commit index from before an earlier queued
+    // write. Wait until those writes apply before observing the service.
+    if !pending.is_empty() {
+        return Ok(false);
+    }
+    peer.poll_read(token)
 }
 
 #[cfg(test)]
@@ -3314,6 +3354,43 @@ mod tests {
         assert!(queue.is_empty());
         assert_eq!(state(&service), saved);
     }
+    #[test]
+    fn a_confirmed_read_waits_for_an_earlier_pending_write() {
+        let (_files, mut peer) = batch_peer();
+        let (mut service, groups) = fixture(2, 1);
+        let probe = peer.begin_read().unwrap();
+        peer.process_ready(|_, _| Ok(())).unwrap();
+        assert!(peer.poll_read(probe).unwrap());
+        let read = peer.begin_read().unwrap();
+        peer.process_ready(|_, _| Ok(())).unwrap();
+
+        let key = "read-after-pending";
+        let (write, reply) = queued(
+            placement(&service, key),
+            Instant::now() + Duration::from_secs(10),
+        );
+        let mut queued = VecDeque::from([write]);
+        let mut pending = VecDeque::new();
+        propose_batch(&mut peer, &mut service, &groups, 65536, &mut queued, &mut pending).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(matches!(reply.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert!(!poll_ordered_read(&mut peer, read, &pending).unwrap());
+
+        peer.process_ready(|id, payload| {
+            apply_committed(&mut service, &groups, 65536, &mut pending, id, payload)
+        })
+        .unwrap();
+        assert!(reply.try_recv().unwrap().is_ok());
+        assert!(poll_ordered_read(&mut peer, read, &pending).unwrap());
+        let response = apply_with_groups(
+            &mut service,
+            MetaRequest::ReadObjectRootPlacement { bucket: "bucket".into(), key: key.into() },
+            65536,
+            &groups,
+        );
+        assert!(response.is_ok());
+    }
+
     #[test]
     fn proposal_batch_preserves_ordered_outcomes_and_commit_only_replies() {
         let (_files, mut peer) = batch_peer();
