@@ -283,22 +283,20 @@ leg() {
         "$logs/$label.log" | tee -a "$logs/summary.log"
 }
 
-leg fixed-off-1 16384 off
-leg fixed-on-1 16384 on
-leg fixed-on-2 16384 on
-leg fixed-off-2 16384 off
+# Compare both completion modes on the same restored corpus and alternate which
+# mode runs first, keeping all other replica settings on the same defaults.
 for ((pair = 1; pair <= scale_pairs; pair++)); do
     if ((pair % 2)); then
         corpora=(128 16384)
-        reuse_modes=(false true)
+        completion_modes=(false true)
     else
         corpora=(16384 128)
-        reuse_modes=(true false)
+        completion_modes=(true false)
     fi
     for objects in "${corpora[@]}"; do
-        for reuse in "${reuse_modes[@]}"; do
-            MATRIXOBJECT_REPLICA_RECYCLE_OWNERSHIP_ANCHOR="$reuse" \
-                leg "recycle-$objects-$reuse-$pair" "$objects" off
+        for deferred in "${completion_modes[@]}"; do
+            MATRIXOBJECT_REPLICA_DEFERRED_COMPLETION="$deferred" \
+                leg "deferred-$objects-$deferred-$pair" "$objects" off
         done
     done
 done
