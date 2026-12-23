@@ -1186,7 +1186,7 @@ impl NativeObjectClient {
         retain_route: bool,
         #[cfg(test)] timings: Option<&mut [Duration; 3]>,
     ) -> Result<ChunkExtent, NativeObjectError> {
-        let mut extent = owned.extent.as_ref().unwrap().clone();
+        let source_extent = owned.extent.as_ref().unwrap();
         let binding = owned.initialization.as_ref().unwrap();
         #[cfg(test)]
         let routing = timings.as_ref().map(|_| Instant::now());
@@ -1197,7 +1197,7 @@ impl NativeObjectClient {
                 member.initialization.as_slice().try_into().unwrap(),
             )
         });
-        let (volume, chunk) = (extent.volume_id, extent.chunk_id);
+        let (volume, chunk) = (source_extent.volume_id, source_extent.chunk_id);
         let publication_probe = |root, init| {
             LogOpRequest::publication_probe(volume, chunk, binding.chunk_generation)
                 .for_storage(root, init)
@@ -1206,13 +1206,13 @@ impl NativeObjectClient {
             .filter(|connections| connections.allocation_id == owned.allocation_id)
             .map_or_else(|| std::array::from_fn(|_| None), |connections| connections.clients);
         let mut probes = std::array::from_fn(|_| None);
+        let mut confirmed_group_name = None;
         // Fixed Star routes are immutable for this catalog. Reuse only the
         // last route within this publication, and still probe each member.
-        if !last_route.as_ref().is_some_and(|group| group.placement_id == extent.group) {
+        if !last_route.as_ref().is_some_and(|group| group.placement_id == source_extent.group) {
             let group = if retain_route {
-                self.group(&extent.group)?
+                self.group(&source_extent.group)?
             } else {
-                let placement = std::mem::take(&mut extent.group);
                 let mut group = if !tail && previous.iter().all(|client| {
                     client.as_ref().is_some_and(RemoteReplicaClient::reusable_standalone_socket)
                 }) {
@@ -1235,7 +1235,7 @@ impl NativeObjectClient {
                     }
                     #[cfg(test)]
                     let route_start = trace_overlapped_route_start(timings.as_ref());
-                    let group = Self::native_group(self.meta.read_chunk_route_owned(placement)?)?;
+                    let group = self.group(&source_extent.group)?;
                     #[cfg(test)]
                     let route_elapsed = route_start.map(|start| start.elapsed());
                     // A reply from an old endpoint cannot verify the current route.
@@ -1250,15 +1250,28 @@ impl NativeObjectClient {
                     trace_overlapped_route("publish", route_start, route_elapsed);
                     group
                 } else {
-                    Self::native_group(self.meta.read_chunk_route_owned(placement)?)?
+                    self.group(&source_extent.group)?
                 };
                 // The route reply was checked against the request. Move its name into the
                 // completed extent while consuming the final endpoint strings below.
-                extent.group = std::mem::take(&mut group.placement_id);
+                confirmed_group_name = Some(std::mem::take(&mut group.placement_id));
                 group
             };
             *last_route = Some(group);
         }
+        let mut extent = ChunkExtent {
+            group: confirmed_group_name.unwrap_or_else(|| source_extent.group.clone()),
+            volume_id: volume,
+            chunk_id: chunk,
+            kind: source_extent.kind,
+            object_offset: source_extent.object_offset,
+            chunk_offset: source_extent.chunk_offset,
+            length: source_extent.length,
+            flags: source_extent.flags,
+            digest: source_extent.digest.clone(),
+            footer_crc: source_extent.footer_crc,
+            footer_sha256: source_extent.footer_sha256.clone(),
+        };
         let endpoints: [Cow<'_, str>; 3] = if retain_route {
             let group = last_route.as_ref().unwrap();
             let [first, second, third] = group.api_endpoints.as_slice() else {
