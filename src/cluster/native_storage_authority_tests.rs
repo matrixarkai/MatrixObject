@@ -89,9 +89,22 @@ fn recycled_anchor_preserves_the_committed_prefix_and_reuses_both_files() {
     std::fs::write(&authority.files.paths.pending, b"incomplete frame").unwrap();
     drop(authority);
 
-    let recovered = NativeStorageAuthority::open(&directory.0).unwrap();
+    let mut recovered = NativeStorageAuthority::open(&directory.0).unwrap();
     assert_eq!(recovered.anchor.sequence, 2);
     recovered.authorize(3, 11, 1, [7; 16]).unwrap();
+
+    // The ordinary commit path must overwrite the unused spare when reuse is off.
+    let next_key = (3, 12);
+    recovered.commit_distinct(&[(next_key, pending)]).unwrap();
+    recovered.commit_distinct(&[(next_key, pending.ready())]).unwrap();
+    assert!(!recovered.files.paths.pending.exists());
+    drop(recovered);
+
+    let recovered = NativeStorageAuthority::open(&directory.0).unwrap();
+    assert_eq!(recovered.anchor.sequence, 4);
+    for (volume, chunk) in [key, next_key] {
+        recovered.authorize(volume, chunk, 1, [7; 16]).unwrap();
+    }
 }
 
 #[test]
