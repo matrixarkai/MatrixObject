@@ -89,6 +89,10 @@ on:
         default: fixture
         type: choice
         options: [fixture, server-default]
+      trace_replica_create_dispatch:
+        description: Record executor queue and dispatch-to-reply time for sealed creates
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -120,6 +124,7 @@ jobs:
       MATRIXOBJECT_REPLICA_OVERLAP_LAST_FILE: ${{ inputs.overlap_last_file }}
       MATRIXOBJECT_NATIVE_TRACE_PUBLICATION_ROUTES: ${{ inputs.trace_publication_routes }}
       MATRIXOBJECT_NATIVE_TRACE_PUBLICATION_MUTATIONS: ${{ inputs.trace_publication_mutations }}
+      MATRIXOBJECT_NATIVE_TRACE_REPLICA_CREATE_DISPATCH: ${{ inputs.trace_replica_create_dispatch }}
       MATRIXOBJECT_REPLICA_OVERLAP_OWNERSHIP_SYNC: ${{ inputs.overlap_ownership_sync }}
       MATRIXOBJECT_REPLICA_READY_REGISTRY_FIRST: ${{ inputs.ready_registry_first }}
       PRESSURE_COMPARE_LAST_FILE_SYNC: ${{ inputs.compare_last_file_sync }}

@@ -193,6 +193,16 @@ fn reply_value(scalars: [u64; 29], sha256: Vec<u8>, data: Vec<u8>) -> LogOpReply
     }
 }
 
+#[cfg(test)]
+pub(super) fn sealed_create_coordinates(bytes: &[u8]) -> Option<(u64, u64)> {
+    use super::{FLAG_CREATE_SEALED, OP_APPEND};
+
+    let fields = parse(bytes, REQUEST_FIELDS)?.scalars;
+    (fields[1] == 5 && fields[2] == u64::from(OP_APPEND)
+        && fields[9] == u64::from(FLAG_CREATE_SEALED))
+        .then_some((fields[3], fields[4]))
+}
+
 pub(super) fn request(bytes: &[u8]) -> Option<LogOpRequest> {
     let f = parse(bytes, REQUEST_FIELDS)?;
     Some(request_value(
