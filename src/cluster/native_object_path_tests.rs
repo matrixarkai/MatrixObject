@@ -309,6 +309,7 @@ impl Drop for ServerProcess {
 }
 pub(crate) struct Cluster {
     root: PathBuf,
+    separate_metadata_root: Option<PathBuf>,
     data: Vec<ServerProcess>,
     meta: Vec<ServerProcess>,
     proxies: Vec<crate::cluster::chunk_log_tests::FaultProxy>,
@@ -352,17 +353,34 @@ impl Cluster {
 
         let mut cluster = Self {
             root: Self::fixture_root(),
+            separate_metadata_root: None,
             data: Vec::new(),
             meta: Vec::new(),
             proxies: Vec::new(),
         };
-        Self::copy_benchmark_prefill(&snapshot.join("cluster"), &cluster.root);
+        let saved = snapshot.join("cluster");
+        if let Some(mount) = std::env::var_os("MATRIXOBJECT_NATIVE_METADATA_RESTORE_ROOT") {
+            let metadata = PathBuf::from(mount).join(cluster.root.file_name().unwrap());
+            std::fs::create_dir(&metadata).expect("create separate metadata restore directory");
+            cluster.separate_metadata_root = Some(metadata);
+            let metadata = cluster.separate_metadata_root.as_ref().unwrap();
+            std::fs::create_dir(&cluster.root).expect("create replica restore directory");
+            for id in 1..=3 {
+                for (role, destination) in [("data", &cluster.root), ("meta", metadata)] {
+                    let name = format!("{role}-{id}");
+                    Self::copy_benchmark_prefill(&saved.join(&name), &destination.join(&name));
+                }
+            }
+        } else {
+            Self::copy_benchmark_prefill(&saved, &cluster.root);
+        }
         if std::env::var_os("MATRIXOBJECT_NATIVE_DRAIN_PREFILL_RESTORE").is_some() {
             let start = std::time::Instant::now();
             let drained = Command::new("sync")
                 .arg("-f")
                 .arg("--")
                 .arg(&cluster.root)
+                .args(cluster.separate_metadata_root.iter())
                 .status()
                 .expect("run filesystem sync for the restored prefill");
             assert!(drained.success(), "flush restored prefill before starting replicas");
@@ -376,7 +394,8 @@ impl Cluster {
         }
         for id in 1..=3 {
             cluster.meta.push(ServerProcess::start(
-                &cluster.root.join(format!("meta-{id}")), "meta", id, "127.0.0.1:0", data, peers,
+                &cluster.separate_metadata_root.as_ref().unwrap_or(&cluster.root).join(format!("meta-{id}")),
+                "meta", id, "127.0.0.1:0", data, peers,
             ));
         }
         cluster
@@ -421,6 +440,7 @@ impl Cluster {
         std::fs::create_dir(&root).unwrap();
         let mut result = Self {
             root,
+            separate_metadata_root: None,
             data: Vec::new(),
             meta: Vec::new(),
             proxies: Vec::new(),
@@ -808,6 +828,9 @@ impl Drop for Cluster {
         self.proxies.clear();
         self.data.clear();
         let _ = std::fs::remove_dir_all(&self.root);
+        if let Some(metadata) = &self.separate_metadata_root {
+            let _ = std::fs::remove_dir_all(metadata);
+        }
     }
 }
 

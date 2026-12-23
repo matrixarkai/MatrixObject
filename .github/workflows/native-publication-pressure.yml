@@ -218,7 +218,7 @@ jobs:
 
           volume=$(mktemp -d "$RUNNER_TEMP/native-pressure-volume.XXXXXX")
           cleanup_mounts() {
-            for target in "$volume/pressure" "$volume/mount"; do
+            for target in "$volume/metadata" "$volume/pressure" "$volume/mount"; do
               if mountpoint -q "$target"; then sudo umount "$target"; fi
             done
           }
@@ -230,6 +230,12 @@ jobs:
           sudo chown "$(id -u):$(id -g)" "$volume/mount"
           export NATIVE_PRESSURE_SCRATCH_ROOT="$volume/mount"
           if [[ "$SEPARATE_PRESSURE_DEVICE" == true ]]; then
+            mkdir "$volume/metadata"
+            fallocate -l 1G "$volume/metadata.img"
+            mkfs.ext4 -q -F -b 4096 "$volume/metadata.img"
+            sudo mount -o loop,data=ordered,barrier=1 "$volume/metadata.img" "$volume/metadata"
+            sudo chown "$(id -u):$(id -g)" "$volume/metadata"
+            export MATRIXOBJECT_NATIVE_METADATA_RESTORE_ROOT="$volume/metadata"
             mkdir "$volume/pressure"
             fallocate -l 128M "$volume/pressure.img"
             mkfs.ext4 -q -F "$volume/pressure.img"
