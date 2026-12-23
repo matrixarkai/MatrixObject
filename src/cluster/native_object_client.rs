@@ -27,6 +27,25 @@ use crate::ObjectError;
 use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+fn trace_overlapped_route_start<T>(timings: Option<&T>) -> Option<Instant> {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    timings.filter(|_| *ENABLED.get_or_init(|| {
+        std::env::var("MATRIXOBJECT_NATIVE_TRACE_PUBLICATION_ROUTES").as_deref() == Ok("true")
+    })).map(|_| Instant::now())
+}
+
+#[cfg(test)]
+fn trace_overlapped_route(operation: &str, start: Option<Instant>, route: Option<Duration>) {
+    if let Some((start, route)) = start.zip(route) {
+        let replies = start.elapsed().saturating_sub(route);
+        eprintln!(
+            "NATIVE_CLIENT_ROUTE_OVERLAP operation={operation} metadata_ns={} remaining_probe_ns={}",
+            route.as_nanos(), replies.as_nanos(),
+        );
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NativeObjectError {
     Refused(ObjectError),
@@ -600,7 +619,11 @@ impl NativeObjectClient {
                         }
                     }
                 }
+                #[cfg(test)]
+                let route_start = trace_overlapped_route_start(timings.as_ref());
                 let group = self.group(group_id)?;
+                #[cfg(test)]
+                let route_elapsed = route_start.map(|start| start.elapsed());
                 for (index, endpoint) in group.api_endpoints.iter().enumerate() {
                     if endpoints[index].as_ref().is_some_and(|old| old.as_ref() != endpoint.as_str()) {
                         pending[index] = None;
@@ -608,6 +631,8 @@ impl NativeObjectClient {
                     }
                 }
                 collect_member_replies(&mut pending, &mut replies, #[cfg(test)] None);
+                #[cfg(test)]
+                trace_overlapped_route("allocate", route_start, route_elapsed);
                 group
             } else {
                 self.group(group_id)?
@@ -1173,7 +1198,11 @@ impl NativeObjectClient {
                             Err(error) => probes[index] = Some(Err(error)),
                         }
                     }
+                    #[cfg(test)]
+                    let route_start = trace_overlapped_route_start(timings.as_ref());
                     let group = Self::native_group(self.meta.read_chunk_route_owned(placement)?)?;
+                    #[cfg(test)]
+                    let route_elapsed = route_start.map(|start| start.elapsed());
                     // A reply from an old endpoint cannot verify the current route.
                     for (index, endpoint) in group.api_endpoints.iter().enumerate() {
                         if endpoints[index].as_ref() != endpoint.as_str() {
@@ -1182,6 +1211,8 @@ impl NativeObjectClient {
                         }
                     }
                     collect_member_replies(&mut pending, &mut probes, #[cfg(test)] None);
+                    #[cfg(test)]
+                    trace_overlapped_route("publish", route_start, route_elapsed);
                     group
                 } else {
                     Self::native_group(self.meta.read_chunk_route_owned(placement)?)?
