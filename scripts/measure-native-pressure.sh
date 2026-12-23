@@ -80,6 +80,7 @@ fi
     printf 'metadata_checkpoint_interval=%s\n' "${MATRIXOBJECT_NATIVE_PROCESS_CHECKPOINT_BYTES:-1024}"
     printf 'overlap_fresh_directory=%s\n' "${MATRIXOBJECT_REPLICA_OVERLAP_FRESH_DIRECTORY:-false}"
     findmnt -T "$scratch" -o SOURCE,FSTYPE,OPTIONS
+    stat -f -c 'workload_filesystem_block_size=%S' "$scratch"
     if [[ "$load_root" != "$scratch" ]]; then
         findmnt -T "$load_root" -o SOURCE,FSTYPE,OPTIONS
     fi
@@ -198,6 +199,10 @@ leg() {
     local dwell=${4:-${MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US:-0}}
     local drain=${5:-${PRESSURE_DRAIN_RESTORE:-false}}
     local executable=${6:-$binary}
+    local deferred_completion=${MATRIXOBJECT_REPLICA_DEFERRED_COMPLETION:-false}
+    if [[ "$executable" == "$baseline_binary" ]]; then
+        deferred_completion=false
+    fi
     local ownership_overlap=${7:-${MATRIXOBJECT_REPLICA_OVERLAP_OWNERSHIP_SYNC:-false}}
     local wal_layout=${8:-standard}
     local wal_fill= snapshot="$scratch/snapshot-$objects"
@@ -222,6 +227,7 @@ leg() {
         MATRIXOBJECT_NATIVE_METADATA_WAL_FILL="$wal_fill" \
         MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US="$dwell" \
         MATRIXOBJECT_REPLICA_OVERLAP_OWNERSHIP_SYNC="$ownership_overlap" \
+        MATRIXOBJECT_REPLICA_DEFERRED_COMPLETION="$deferred_completion" \
         MATRIXOBJECT_TEST_TRACE_REPLICA_DURABILITY=1 \
         "$executable" "${benchmark_args[@]}" 2>&1 | awk \
             -v label="$label" -v device="$device_stats" -v output="$logs/device.log" \
@@ -282,11 +288,11 @@ leg fixed-on-2 16384 on
 leg fixed-off-2 16384 off
 for ((pair = 1; pair <= scale_pairs; pair++)); do
     if ((pair % 2)); then
-        leg "scale-small-$pair" 128 on
-        leg "scale-large-$pair" 16384 on
+        leg "scale-small-$pair" 128 off
+        leg "scale-large-$pair" 16384 off
     else
-        leg "scale-large-$pair" 16384 on
-        leg "scale-small-$pair" 128 on
+        leg "scale-large-$pair" 16384 off
+        leg "scale-small-$pair" 128 off
     fi
 done
 
@@ -376,11 +382,16 @@ if [[ "${PRESSURE_COMPARE_METADATA_WAL_FILL:-false}" == true ]]; then
 fi
 
 if [[ -n "$baseline_binary" ]]; then
-    for objects in 128 16384; do
-        leg "revision-$objects-baseline-1" "$objects" on "$dwell" true "$baseline_binary"
-        leg "revision-$objects-candidate-1" "$objects" on "$dwell" true
-        leg "revision-$objects-candidate-2" "$objects" on "$dwell" true
-        leg "revision-$objects-baseline-2" "$objects" on "$dwell" true "$baseline_binary"
+    for ((pair = 1; pair <= scale_pairs; pair++)); do
+        for objects in 128 16384; do
+            if ((pair % 2)); then
+                leg "revision-$objects-baseline-$pair" "$objects" off "$dwell" true "$baseline_binary"
+                leg "revision-$objects-candidate-$pair" "$objects" off "$dwell" true
+            else
+                leg "revision-$objects-candidate-$pair" "$objects" off "$dwell" true
+                leg "revision-$objects-baseline-$pair" "$objects" off "$dwell" true "$baseline_binary"
+            fi
+        done
     done
 fi
 
