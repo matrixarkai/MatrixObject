@@ -310,6 +310,22 @@ leg() {
         "$logs/$label.log" | tee -a "$logs/summary.log"
 }
 
+if [[ -n "$baseline_binary" ]]; then
+    for ((pair = 1; pair <= scale_pairs; pair++)); do
+        if ((pair % 2)); then
+            for objects in 128 16384; do
+                leg "revision-$objects-baseline-$pair" "$objects" on "$dwell" true "$baseline_binary"
+                leg "revision-$objects-candidate-$pair" "$objects" on "$dwell" true
+            done
+        else
+            for objects in 16384 128; do
+                leg "revision-$objects-candidate-$pair" "$objects" on "$dwell" true
+                leg "revision-$objects-baseline-$pair" "$objects" on "$dwell" true "$baseline_binary"
+            done
+        fi
+    done
+fi
+
 leg fixed-off-1 16384 off
 leg fixed-on-1 16384 on
 leg fixed-on-2 16384 on
@@ -406,15 +422,6 @@ if [[ "${PRESSURE_COMPARE_METADATA_WAL_FILL:-false}" == true ]]; then
         leg "wal-$objects-on-1" "$objects" on "$dwell" true "$binary" '' filled
         leg "wal-$objects-on-2" "$objects" on "$dwell" true "$binary" '' filled
         leg "wal-$objects-off-2" "$objects" on "$dwell" true "$binary"
-    done
-fi
-
-if [[ -n "$baseline_binary" ]]; then
-    for objects in 128 16384; do
-        leg "revision-$objects-baseline-1" "$objects" on "$dwell" true "$baseline_binary"
-        leg "revision-$objects-candidate-1" "$objects" on "$dwell" true
-        leg "revision-$objects-candidate-2" "$objects" on "$dwell" true
-        leg "revision-$objects-baseline-2" "$objects" on "$dwell" true "$baseline_binary"
     done
 fi
 
