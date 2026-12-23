@@ -1,5 +1,5 @@
 name: Native publication disk pressure
-run-name: Native pressure / ${{ inputs.filesystem }} / ${{ inputs.syncs_per_second }} syncs / ${{ inputs.ownership_dwell_us }} us dwell / restore drain ${{ inputs.drain_restore }}
+run-name: Native pressure / ${{ inputs.filesystem }} / ${{ inputs.syncs_per_second }} syncs / ${{ inputs.ownership_dwell_us }} us dwell / restore drain ${{ inputs.drain_restore }} / checkpoint ${{ inputs.metadata_checkpoint_profile }}
 on:
   workflow_dispatch:
     inputs:
@@ -206,6 +206,7 @@ jobs:
         env:
           PRESSURE_FILESYSTEM: ${{ inputs.filesystem }}
           SEPARATE_PRESSURE_DEVICE: ${{ inputs.separate_pressure_device }}
+          PRESSURE_TRACE_WORKLOAD_JOURNAL: ${{ inputs.separate_pressure_device }}
         run: |
           if [[ "$PRESSURE_FILESYSTEM" == runner-root ]]; then
             if [[ "$SEPARATE_PRESSURE_DEVICE" == true ]]; then

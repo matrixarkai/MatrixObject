@@ -579,6 +579,11 @@ fn run(
     let mut recovered = false;
     let mut pending_membership: Option<(LogId, Request)> = None;
     let liveness = LeaderLiveness::new(liveness_enabled);
+    #[cfg(all(test, target_os = "linux"))]
+    if std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_WORKER").is_some() {
+        // Linux gettid has no arguments or memory requirements.
+        eprintln!("NATIVE_METADATA_WORKER_THREAD tid={}", unsafe { libc::gettid() });
+    }
     while !stop.is_stopped() {
         progress.mark(WorkerPhase::PeerPackets);
         let mut admitted = false;

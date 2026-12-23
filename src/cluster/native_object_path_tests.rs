@@ -604,6 +604,7 @@ impl Cluster {
                     || line.starts_with("NATIVE_METADATA_SERVER_ROUTE_FRAME ")
                     || line.starts_with("NATIVE_METADATA_SERVER_ROUTE_LOCK ")
                     || line.starts_with("NATIVE_WORKER_STALL ")
+                    || line.starts_with("NATIVE_METADATA_WORKER_THREAD ")
                     || line.starts_with("NATIVE_CHECKPOINT ")
             }) {
                 eprintln!("NATIVE_METADATA_WORKER {cohort} node={} {event}", node.id);
