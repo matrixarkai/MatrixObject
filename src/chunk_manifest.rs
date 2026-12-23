@@ -224,6 +224,38 @@ impl ChunkAttributes {
 }
 
 impl ChunkManifest {
+    /// Validate a single tail and its binding against a validated empty native
+    /// stage header. The records have been normalized to start at offset zero.
+    pub(crate) fn validate_staged_tail(
+        &self,
+        extent: &ChunkExtent,
+        binding: &crate::initialized_log_manifest::InitializedChunk,
+    ) -> Result<(), ObjectError> {
+        use prost::encoding::{encoded_len_varint, key_len, message, uint64};
+        let log = self.initialized_log.as_ref()
+            .ok_or_else(|| invalid("chunk manifest lacks its initialized LOG header"))?;
+        debug_assert!(self.extents.is_empty() && self.length == 0 && log.chunks.is_empty());
+        // Adding the binding also changes the enclosing log's length prefix.
+        let old_log_len = log.encoded_len();
+        let new_log_len = old_log_len + message::encoded_len(2, binding);
+        let length_field = if extent.length == 0 { 0 } else { uint64::encoded_len(5, &extent.length) };
+        let encoded_len = self.encoded_len() - message::encoded_len(19, log)
+            + key_len(19) + encoded_len_varint(new_log_len as u64) + new_log_len
+            + length_field + message::encoded_len(6, extent);
+        if encoded_len > MAX_CHUNK_MANIFEST {
+            return Err(invalid("invalid chunk manifest version, generation or size"));
+        }
+        crate::initialized_log_manifest::InitializedLogManifest::validate_chunks(
+            self.format_version,
+            std::slice::from_ref(binding),
+        )?;
+        ChunkId::new(extent.volume_id, extent.chunk_id)?;
+        if !group_ok(&extent.group) || extent.kind != self.kind || extent.object_offset != 0 || !log_extent_ok(extent, true) {
+            return Err(invalid("invalid chunk extent ordering, identity or bounds"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn same_attributes(&self, other: &Self) -> bool {
         self.content_type == other.content_type
             && self.user_metadata == other.user_metadata
