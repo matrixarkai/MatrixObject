@@ -631,7 +631,7 @@ impl Cluster {
                 let Some((label, event)) = line.split_once(' ') else {
                     continue;
                 };
-                if !matches!(label, "NATIVE_REPLICA_DURABILITY" | "NATIVE_OWNERSHIP_PERSISTENCE" | "NATIVE_FRESH_SYNC" | "NATIVE_REPLICA_QUEUE" | "NATIVE_REPLICA_CREATE_DISPATCH") {
+                if !matches!(label, "NATIVE_REPLICA_DURABILITY" | "NATIVE_OWNERSHIP_PERSISTENCE" | "NATIVE_FRESH_SYNC" | "NATIVE_REPLICA_QUEUE" | "NATIVE_REPLICA_CREATE_DISPATCH" | "NATIVE_RESERVATION_SYNC") {
                     continue;
                 }
                 let mut fields = event.split_whitespace();
@@ -646,6 +646,7 @@ impl Cluster {
                             &["pre_apply_ns", "deferred_sync_ns"],
                         "NATIVE_REPLICA_QUEUE" => &["queued_ns", "batching_ns", "writer_wait_ns"],
                         "NATIVE_REPLICA_CREATE_DISPATCH" => &["executor_queue_ns", "dispatch_to_reply_ns"],
+                        "NATIVE_RESERVATION_SYNC" => &["reservation_registry_wait_ns", "anchor_file_ns", "anchor_publish_ns"],
                         "NATIVE_FRESH_SYNC" =>
                             &["reservation_ns", "files_ns", "directory_ns", "registry_wait_ns", "ready_lock_ns", "ready_ns"],
                         _ => &[],
@@ -663,6 +664,8 @@ impl Cluster {
                 let label = match phase {
                     "queued_ns" | "batching_ns" | "writer_wait_ns" => "NATIVE_REPLICA_QUEUE_PHASE",
                     "executor_queue_ns" | "dispatch_to_reply_ns" => "NATIVE_REPLICA_DISPATCH_PHASE",
+                    "reservation_registry_wait_ns" | "anchor_file_ns" | "anchor_publish_ns" =>
+                        "NATIVE_RESERVATION_SYNC_PHASE",
                     _ => "NATIVE_REPLICA_PHASE",
                 };
                 eprintln!(

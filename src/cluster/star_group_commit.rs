@@ -2,6 +2,8 @@
 // Copyright 2026 MatrixArkAI
 use super::*;
 use crate::cluster::log_chunk_store::MAX_GROUP_REQUESTS;
+#[cfg(test)]
+use crate::cluster::native_storage_authority::OwnershipSyncTimings;
 use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::TryLockError;
@@ -569,6 +571,11 @@ fn apply_jobs<'a>(
                     drop(guard);
                     #[cfg(test)]
                     let reservation_start = trace_durability_start();
+                    #[cfg(test)]
+                    let reservation_timings = reservation_start.map(|_| OwnershipSyncTimings::default());
+                    #[cfg(test)]
+                    let synced = reservation.sync_with_timings(reservation_timings.as_ref());
+                    #[cfg(not(test))]
                     let synced = reservation.sync();
                     #[cfg(test)]
                     let reservation_time = reservation_start.map(|start| start.elapsed());
@@ -685,6 +692,13 @@ fn apply_jobs<'a>(
                                 let (volume, chunk) = (request.volume, request.chunk);
                                 eprintln!(
                                     "NATIVE_FRESH_SYNC volume={volume} chunk={chunk} jobs={count} reservation_ns={reservation} files_ns={files} directory_ns={directory} registry_wait_ns={registry_wait} ready_lock_ns={ready_lock} ready_ns={ready}",
+                                );
+                                let timings = reservation_timings.as_ref().unwrap();
+                                eprintln!(
+                                    "NATIVE_RESERVATION_SYNC volume={volume} chunk={chunk} reservation_registry_wait_ns={} anchor_file_ns={} anchor_publish_ns={}",
+                                    timings.registry.get().as_nanos(),
+                                    timings.anchor_file.get().as_nanos(),
+                                    timings.anchor_publish.get().as_nanos(),
                                 );
                             }
                         }
