@@ -142,6 +142,7 @@ pub struct NativeObjectClient {
     admitted_write_route: Option<AdmittedWriteRoute>,
     sealed_write_connections: Option<SealedWriteConnections>,
     publication_connections: Option<PublicationConnections>,
+    stage_holder_scratch: String,
 }
 
 struct PublicationConnections {
@@ -199,6 +200,7 @@ impl NativeObjectClient {
             admitted_write_route: None,
             sealed_write_connections: None,
             publication_connections: None,
+            stage_holder_scratch: String::new(),
         }
     }
     pub fn with_chunk_bytes(mut self, bytes: u64) -> Result<Self, ObjectError> {
@@ -212,10 +214,18 @@ impl NativeObjectClient {
         &mut self,
         request: NativeObjectRequest,
     ) -> Result<(NativeObjectReply, Instant), NativeObjectError> {
-        request.validate()?;
+        self.call_native_request(&MetaRequest::NativeObject(request))
+    }
+
+    fn call_native_request(
+        &mut self,
+        request: &MetaRequest,
+    ) -> Result<(NativeObjectReply, Instant), NativeObjectError> {
+        let MetaRequest::NativeObject(native) = request else { unreachable!() };
+        native.validate()?;
         let sent = Instant::now();
-        let read = request.is_read();
-        match self.meta.try_call(MetaRequest::NativeObject(request)) {
+        let read = native.is_read();
+        match self.meta.try_call_admission(request).0 {
             MetaCallOutcome::Answered(MetaReply::NativeObject(reply)) => Ok((reply, sent)),
             MetaCallOutcome::Answered(_) => Err(NativeObjectError::Unknown(
                 ObjectError::Corruption("unexpected native object reply".into()),
@@ -225,6 +235,32 @@ impl NativeObjectClient {
                 Err(NativeObjectError::Unknown(e))
             }
         }
+    }
+
+    fn call_stage_mutation(
+        &mut self,
+        stage: &NativeStageHandle,
+        build: impl FnOnce(NativeStageRef) -> Operation,
+    ) -> Result<(NativeObjectReply, Instant), NativeObjectError> {
+        let mut holder = std::mem::take(&mut self.stage_holder_scratch);
+        holder.clone_from(&stage.start.holder);
+        let operation = build(NativeStageRef {
+            stage_id: stage.start.stage_id,
+            expected_revision: stage.revision,
+            holder,
+        });
+        let request = MetaRequest::NativeObject(NativeObjectRequest::mutation(operation, 0));
+        let result = self.call_native_request(&request);
+        let MetaRequest::NativeObject(native) = request else { unreachable!() };
+        let stage = match native.operation {
+            Some(Operation::Extend(command)) => command.stage,
+            Some(Operation::Publish(command)) => command.stage,
+            _ => unreachable!(),
+        };
+        if let Some(stage) = stage.filter(|stage| stage.holder.len() <= 256) {
+            self.stage_holder_scratch = stage.holder;
+        }
+        result
     }
     pub fn metadata_position(&mut self) -> Result<u64, NativeObjectError> {
         Ok(self
@@ -780,13 +816,12 @@ impl NativeObjectClient {
         #[cfg(test)]
         let committing = connecting.map(|_| Instant::now());
         let reply = self
-            .call(NativeObjectRequest::mutation(
+            .call_stage_mutation(stage, |reference| {
                 Operation::Extend(NativeExtend {
-                    stage: Some(stage.reference()),
+                    stage: Some(reference),
                     chunk: Some(owned),
-                }),
-                0,
-            ))?
+                })
+            })?
             .0;
         #[cfg(test)]
         if let Some((timings, route)) = timings {
@@ -1449,14 +1484,13 @@ impl NativeObjectClient {
         manifest.validate()?;
         #[cfg(test)]
         let committing = timings.as_ref().map(|_| Instant::now());
-        let (reply, sent) = self.call(NativeObjectRequest::mutation(
+        let (reply, sent) = self.call_stage_mutation(stage, |reference| {
             Operation::Publish(NativePublish {
-                stage: Some(stage.reference()),
+                stage: Some(reference),
                 manifest: Some(manifest),
                 expected_lease: None,
-            }),
-            0,
-        ))?;
+            })
+        })?;
         #[cfg(test)]
         if let Some(timings) = timings {
             timings[2] = committing.unwrap().elapsed();
