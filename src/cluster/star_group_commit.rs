@@ -645,24 +645,6 @@ fn apply_jobs<'a>(
                         };
                         #[cfg(test)]
                         let directory_time = directory_start.map(|start| start.elapsed());
-                        // The spare is still unpublished. Its blocking sync can
-                        // overlap the registry worker without committing ownership.
-                        #[cfg(test)]
-                        let spare_sync_start = reservation_time.map(|_| std::time::Instant::now());
-                        let spare_synced = if synced.is_ok() && registry_worker.is_some() {
-                            early_ready.as_ref().unwrap().sync_spare_anchor_file()
-                                .map_err(|error| ObjectError::Corruption(error.to_string()))
-                        } else {
-                            Ok(false)
-                        };
-                        #[cfg(test)]
-                        let spare_sync_time = spare_sync_start
-                            .filter(|_| matches!(&spare_synced, Ok(true)))
-                            .map(|start| start.elapsed());
-                        let (synced, spare_synced) = match spare_synced {
-                            Ok(spare_synced) => (synced, spare_synced),
-                            Err(error) => (Err(error), false),
-                        };
                         #[cfg(test)]
                         let registry_wait_start = reservation_time
                             .filter(|_| registry_worker.is_some())
@@ -680,7 +662,7 @@ fn apply_jobs<'a>(
                             directory_time
                         };
                         let registry_synced = registry_result.map_or(Ok(()), |result| {
-                            early_ready.as_mut().unwrap().finish_registry_sync(result.result, spare_synced)
+                            early_ready.as_mut().unwrap().finish_registry_sync(result.result)
                                 .map_err(|error| ObjectError::Corruption(error.to_string()))
                         });
                         #[cfg(test)]
@@ -731,7 +713,7 @@ fn apply_jobs<'a>(
                                 eprintln!(
                                     "NATIVE_READY_SYNC volume={volume} chunk={chunk} ready_registry_sync_ns={} ready_anchor_file_ns={} ready_anchor_publish_ns={}",
                                     ready_timings.registry.get().as_nanos(),
-                                    spare_sync_time.unwrap_or_else(|| ready_timings.anchor_file.get()).as_nanos(),
+                                    ready_timings.anchor_file.get().as_nanos(),
                                     ready_timings.anchor_publish.get().as_nanos(),
                                 );
                                 let timings = reservation_timings.as_ref().unwrap();

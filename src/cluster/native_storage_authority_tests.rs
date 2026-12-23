@@ -147,13 +147,9 @@ fn recovery_ignores_a_synced_spare_ready_anchor() {
     let spare = NativeStorageAuthority::write_spare_anchor(
         &prepared.files.paths, &prepared.anchor[..prepared.anchor_len],
     ).unwrap();
+    spare.sync_data().unwrap();
     prepared.spare_anchor = Some(spare);
-    let worker = prepared.start_registry_sync(None, None).unwrap();
-    let spare_synced = prepared.sync_spare_anchor_file().unwrap();
-    assert!(spare_synced);
-    let registry_synced = worker.finish().result;
-    prepared.finish_registry_sync(registry_synced, spare_synced).unwrap();
-    assert!(prepared.spare_anchor_synced);
+    sync_registry_data(&prepared.files.registry).unwrap();
     drop(prepared);
     drop(authority);
 
@@ -209,7 +205,7 @@ fn a_synced_ready_registry_suffix_requires_anchor_publication() {
         syncer: |_| Err(io::Error::other("injected file sync failure")),
     };
     let failed = ready.start_registry_sync(None, Some(failed_file)).unwrap().finish();
-    assert!(ready.finish_registry_sync(failed.result, false).is_err());
+    assert!(ready.finish_registry_sync(failed.result).is_err());
     assert!(!ready.registry_synced);
     #[cfg(unix)]
     {
@@ -220,7 +216,7 @@ fn a_synced_ready_registry_suffix_requires_anchor_publication() {
     }
     let synced = ready.start_registry_sync(Some(Arc::from(directory.0.as_path())), None)
         .unwrap().finish().result;
-    ready.finish_registry_sync(synced, false).unwrap();
+    ready.finish_registry_sync(synced).unwrap();
     assert!(authority.files.registry.metadata().unwrap().len() > reserved_length);
     assert!(authority.authorize(3, 11, 1, [7; 16]).is_err());
     drop(ready);
@@ -330,7 +326,7 @@ fn native_batch_fences_pending_chunks_while_committed_probes_can_run() {
     pending.sync_files(true).unwrap();
     assert!(store.note_synced_fresh_files(&pending).is_err());
     let result = worker.finish();
-    ready.finish_registry_sync(result.result, false).unwrap();
+    ready.finish_registry_sync(result.result).unwrap();
     pending.finish_worker_file_sync();
     store.note_synced_fresh_files(&pending).unwrap();
     assert!(store.finish_fresh_batch_ready_sync(pending, Some(ready.sync())).unwrap()
