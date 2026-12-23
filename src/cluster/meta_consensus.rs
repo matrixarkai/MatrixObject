@@ -572,6 +572,7 @@ fn run(
     let mut pending: VecDeque<Pending> = VecDeque::new();
     let mut queued = VecDeque::new();
     let mut writes = VecDeque::new();
+    let mut reply_scratch = Vec::new();
     let mut pending_read = None;
     let mut reads = Vec::new();
     let applied_term = Cell::new(0);
@@ -873,6 +874,7 @@ fn run(
                     propose_batch_live(
                         peer, service, groups, limit, &mut writes, &mut pending, suppress_ms, wall_clock_ms(),
                         Some(&liveness),
+                        &mut reply_scratch,
                     )?;
                     writes.append(&mut queued);
                     // Retain the emptied queue as scratch for the next write batch.
@@ -1496,6 +1498,7 @@ fn propose_batch_live(
     suppress_ms: u64,
     now_ms: u64,
     live: Option<&LeaderLiveness>,
+    reply_scratch: &mut PreparedReplies,
 ) -> Result<(), RaftError> {
     if let Some(live) = live {
         for request in queued.iter() {
@@ -1508,7 +1511,7 @@ fn propose_batch_live(
         }
     }
     drop_unchanged_reports_live(service, queued, suppress_ms, now_ms, live);
-    propose_batch_with(peer, service, groups, limit, queued, pending, live)
+    propose_batch_with(peer, service, groups, limit, queued, pending, live, reply_scratch)
 }
 
 #[cfg(test)]
@@ -1533,6 +1536,7 @@ fn propose_batch_suppressing(
         suppress_ms,
         now_ms,
         None,
+        &mut Vec::new(),
     )
 }
 
@@ -1545,9 +1549,10 @@ fn propose_batch(
     queued: &mut VecDeque<Request>,
     pending: &mut VecDeque<Pending>,
 ) -> Result<(), RaftError> {
-    propose_batch_with(peer, service, groups, limit, queued, pending, None)
+    propose_batch_with(peer, service, groups, limit, queued, pending, None, &mut Vec::new())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn propose_batch_with(
     peer: &mut DurablePeer,
     service: &mut MatrixMetaService,
@@ -1556,28 +1561,29 @@ fn propose_batch_with(
     queued: &mut VecDeque<Request>,
     pending: &mut VecDeque<Pending>,
     live: Option<&LeaderLiveness>,
+    prepared: &mut PreparedReplies,
 ) -> Result<(), RaftError> {
     if queued.is_empty() {
         return Ok(());
     }
-    let (payloads, prepared) =
-        prepare_batch(service, groups, limit, queued, live, &peer.membership())?;
+    let payloads =
+        prepare_batch_reusing_replies(service, groups, limit, queued, live, &peer.membership(), prepared)?;
     if !payloads.is_empty() {
         #[cfg(test)]
         {
             let submitting = Instant::now();
-            for (request, _) in &prepared {
+            for (request, _) in prepared.iter() {
                 request.progress.mutation_proposal_started(submitting);
             }
         }
         match peer.propose_batch(payloads) {
             Ok(ids) => {
-                for (id, (request, reply)) in ids.into_iter().zip(prepared) {
+                for (id, (request, reply)) in ids.into_iter().zip(prepared.drain(..)) {
                     pending.push_back(Pending { id, request, reply });
                 }
             }
             Err(error) => {
-                for (request, _) in prepared {
+                for (request, _) in prepared.drain(..) {
                     request.reply.finish(Err(refused(&error)));
                 }
             }
@@ -1615,15 +1621,9 @@ thread_local! {
     static APPLY_FAULT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
-/// The payloads of a batch, and the requests they answer.
-type PreparedBatch = (
-    Vec<Vec<u8>>,
-    Vec<(Request, Option<Result<MetaReply, ObjectError>>)>,
-);
+type PreparedReplies = Vec<(Request, Option<Result<MetaReply, ObjectError>>)>;
 
-/// Decide the queued requests one after another against a draft of the live service, so each one
-/// sees the prefix before it, then restore the live service. This is the whole of what the leader
-/// does between taking requests and proposing them: a test that runs it sees what the leader does.
+#[cfg(test)]
 fn prepare_batch(
     service: &mut MatrixMetaService,
     groups: &super::ChunkGroupCatalog,
@@ -1631,7 +1631,26 @@ fn prepare_batch(
     queued: &mut VecDeque<Request>,
     live: Option<&LeaderLiveness>,
     membership: &matrixraft::peer_runtime::MembershipState,
-) -> Result<PreparedBatch, RaftError> {
+) -> Result<(Vec<Vec<u8>>, PreparedReplies), RaftError> {
+    let mut replies = Vec::new();
+    let payloads =
+        prepare_batch_reusing_replies(service, groups, limit, queued, live, membership, &mut replies)?;
+    Ok((payloads, replies))
+}
+
+/// Decide the queued requests one after another against a draft of the live service, so each one
+/// sees the prefix before it, then restore the live service. This is the whole of what the leader
+/// does between taking requests and proposing them: a test that runs it sees what the leader does.
+fn prepare_batch_reusing_replies(
+    service: &mut MatrixMetaService,
+    groups: &super::ChunkGroupCatalog,
+    limit: usize,
+    queued: &mut VecDeque<Request>,
+    live: Option<&LeaderLiveness>,
+    membership: &matrixraft::peer_runtime::MembershipState,
+    prepared: &mut PreparedReplies,
+) -> Result<Vec<Vec<u8>>, RaftError> {
+    debug_assert!(prepared.is_empty());
     for request in queued.iter() {
         request.progress.mark(RequestPhase::Preparing);
     }
@@ -1804,7 +1823,6 @@ fn prepare_batch(
         .collect();
     let mut bytes = 0usize;
     let mut payloads = Vec::new();
-    let mut prepared = Vec::new();
     for _ in 0..PROPOSALS_PER_BATCH {
         let Some(request) = queued.pop_front() else {
             break;
@@ -1870,7 +1888,7 @@ fn prepare_batch(
         bytes += length;
     }
     drop(draft);
-    Ok((payloads, prepared))
+    Ok(payloads)
 }
 
 #[cfg(test)]
@@ -3104,6 +3122,7 @@ mod tests {
             0,
             now_ms,
             live,
+            &mut Vec::new(),
         )
         .unwrap();
         peer.process_ready(|id, bytes| {
@@ -3389,6 +3408,35 @@ mod tests {
             &groups,
         );
         assert!(response.is_ok());
+    }
+
+    #[test]
+    fn proposal_batch_reuses_reply_storage_after_commit() {
+        let (_files, mut peer) = batch_peer();
+        let (mut service, groups) = fixture(2, 1);
+        let mut pending = VecDeque::new();
+        let mut replies = Vec::new();
+        let mut capacity = None;
+        for _ in 0..2 {
+            let (request, rx) = queued(heartbeat(), Instant::now() + Duration::from_secs(10));
+            let mut requests = VecDeque::from([request]);
+            propose_batch_with(
+                &mut peer, &mut service, &groups, 65536, &mut requests, &mut pending, None,
+                &mut replies,
+            ).unwrap();
+            assert!(replies.is_empty());
+            assert!(replies.capacity() > 0);
+            if let Some(previous) = capacity {
+                assert_eq!(replies.capacity(), previous);
+            }
+            capacity = Some(replies.capacity());
+            assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            peer.process_ready(|id, bytes| {
+                apply_committed(&mut service, &groups, 65536, &mut pending, id, bytes)
+            }).unwrap();
+            assert!(rx.try_recv().unwrap().is_ok());
+            assert!(pending.is_empty());
+        }
     }
 
     #[test]
