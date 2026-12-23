@@ -376,6 +376,11 @@ impl Cluster {
         }
         // The fixture uses static voter IDs, so its persisted metadata can be
         // reopened on fresh peer ports. Data addresses remain in the catalog.
+        cluster.start_metadata(data);
+        cluster
+    }
+
+    fn start_metadata(&mut self, data: &str) {
         let reserve = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let peer_listeners: Vec<_> = (0..3).map(|_| reserve()).collect();
         let api_listeners: Vec<_> = (0..3).map(|_| reserve()).collect();
@@ -390,11 +395,10 @@ impl Cluster {
             let api = api_listener.local_addr().unwrap().to_string();
             drop(peer_listener);
             drop(api_listener);
-            cluster.meta.push(ServerProcess::start(
-                &cluster.root.join(format!("meta-{id}")), "meta", id, &api, data, &peers,
+            self.meta.push(ServerProcess::start(
+                &self.root.join(format!("meta-{id}")), "meta", id, &api, data, &peers,
             ));
         }
-        cluster
     }
 
     #[cfg(target_os = "linux")]
@@ -484,25 +488,7 @@ impl Cluster {
                 .collect::<Vec<_>>()
                 .join(",")
         };
-        let reservations: Vec<_> = (0..3)
-            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
-            .collect();
-        let peers = reservations
-            .iter()
-            .map(|p| p.local_addr().unwrap().to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-        drop(reservations);
-        for i in 1..=3 {
-            result.meta.push(ServerProcess::start(
-                &result.root.join(format!("meta-{i}")),
-                "meta",
-                i,
-                "127.0.0.1:0",
-                &data,
-                &peers,
-            ));
-        }
+        result.start_metadata(&data);
         let pids: std::collections::HashSet<_> = result
             .data
             .iter()
