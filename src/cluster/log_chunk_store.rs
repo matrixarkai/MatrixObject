@@ -83,18 +83,17 @@ impl PendingFreshBatch {
         !self.files.is_empty()
     }
 
-    pub(super) fn last_file_for_worker(&self) -> Option<FileSync> {
-        (self.files.len() > 1).then(|| {
-            let last = self.files.last().unwrap();
-            FileSync {
-                file: Arc::clone(&last.file),
-                syncer: last.syncer,
-            }
-        })
+    pub(super) fn files_for_worker(&self, limit: usize) -> [Option<FileSync>; 2] {
+        let count = limit.min(2).min(self.files.len() / 2);
+        let files = &self.files[self.files.len() - count..];
+        std::array::from_fn(|index| files.get(index).map(|pending| FileSync {
+            file: Arc::clone(&pending.file),
+            syncer: pending.syncer,
+        }))
     }
 
-    pub(super) fn sync_files(&mut self, worker_has_last: bool) -> Result<(), ObjectError> {
-        let count = self.files.len() - usize::from(worker_has_last);
+    pub(super) fn sync_files(&mut self, worker_file_count: usize) -> Result<(), ObjectError> {
+        let count = self.files.len() - worker_file_count;
         #[cfg(target_os = "linux")]
         if count > 1 {
             use std::os::fd::AsRawFd;
@@ -109,7 +108,7 @@ impl PendingFreshBatch {
             }
         }
         sync_pending(&self.files[..count])?;
-        self.files_synced = !worker_has_last;
+        self.files_synced = worker_file_count == 0;
         Ok(())
     }
 
@@ -694,7 +693,7 @@ impl LogChunkStore {
             return Ok(None);
         };
         if batch.needs_directory_sync() {
-            let synced = batch.sync_files(false).and_then(|()| sync_directory(&self.dir)
+            let synced = batch.sync_files(0).and_then(|()| sync_directory(&self.dir)
                 .map_err(|error| ObjectError::Corruption(error.to_string())));
             if let Err(error) = synced {
                 self.abandon_fresh_sealed_batch();

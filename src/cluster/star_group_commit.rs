@@ -644,22 +644,30 @@ fn apply_jobs<'a>(
                         });
                         // A ready anchor still requires both syncs. Only their execution overlaps.
                         static OVERLAP_LAST_FILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                        let last_file = if early_ready.is_some() && *OVERLAP_LAST_FILE.get_or_init(|| {
+                        let worker_files = if early_ready.is_some() && *OVERLAP_LAST_FILE.get_or_init(|| {
                             std::env::var("MATRIXOBJECT_REPLICA_OVERLAP_LAST_FILE").as_deref() == Ok("true")
                         }) {
-                            batch.last_file_for_worker()
+                            static OVERLAP_TWO_FILES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                            let limit = if cfg!(test) && *OVERLAP_TWO_FILES.get_or_init(|| {
+                                std::env::var("MATRIXOBJECT_TEST_OVERLAP_TWO_FILES").as_deref() == Ok("true")
+                            }) {
+                                2
+                            } else {
+                                1
+                            };
+                            batch.files_for_worker(limit)
                         } else {
-                            None
+                            [None, None]
                         };
-                        let has_last_file = last_file.is_some();
+                        let worker_file_count = worker_files.iter().flatten().count();
                         let registry_worker = early_ready.as_ref().and_then(|ready| {
-                            ready.start_registry_sync(overlap_directory.then(|| Arc::clone(&directory)), last_file)
+                            ready.start_registry_sync(overlap_directory.then(|| Arc::clone(&directory)), worker_files)
                         });
-                        let worker_has_last = has_last_file && registry_worker.is_some();
+                        let worker_file_count = if registry_worker.is_some() { worker_file_count } else { 0 };
                         let directory_on_worker = overlap_directory && registry_worker.is_some();
                         #[cfg(test)]
                         let files_start = reservation_time.map(|_| std::time::Instant::now());
-                        let synced = batch.sync_files(worker_has_last);
+                        let synced = batch.sync_files(worker_file_count);
                         #[cfg(test)]
                         let files_time = files_start.map(|start| start.elapsed());
                         #[cfg(test)]
@@ -709,7 +717,7 @@ fn apply_jobs<'a>(
                             guard.log_chunks.as_mut().unwrap().abandon_fresh_sealed_batch();
                             return Err(fail(error));
                         }
-                        if worker_has_last {
+                        if worker_file_count != 0 {
                             batch.finish_worker_file_sync();
                         }
                         let ready = if let Some(ready) = early_ready {

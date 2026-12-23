@@ -361,7 +361,8 @@ if [[ "${PRESSURE_COMPARE_LAST_FILE_SYNC:-false}" == true ]]; then
         fi
         for objects in "${corpora[@]}"; do
             for last_file_overlap in "${modes[@]}"; do
-                MATRIXOBJECT_REPLICA_OVERLAP_LAST_FILE="$last_file_overlap" \
+                MATRIXOBJECT_REPLICA_OVERLAP_LAST_FILE=true \
+                MATRIXOBJECT_TEST_OVERLAP_TWO_FILES="$last_file_overlap" \
                     leg "last-file-$objects-$last_file_overlap-$pair" "$objects" on "$dwell" true
             done
         done

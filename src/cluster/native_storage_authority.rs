@@ -154,7 +154,7 @@ pub(super) struct FileSync {
 
 struct RegistrySyncRequest {
     directory: Option<Arc<Path>>,
-    last_file: Option<FileSync>,
+    files: [Option<FileSync>; 2],
     #[cfg(all(target_os = "linux", feature = "replica-server"))]
     writeback_range: Option<(i64, i64)>,
 }
@@ -184,13 +184,14 @@ impl RegistrySyncWorker {
             .spawn(move || {
                 while let Ok(RegistrySyncRequest {
                     directory,
-                    last_file,
+                    files,
                     #[cfg(all(target_os = "linux", feature = "replica-server"))]
                     writeback_range,
                 }) = work.recv() {
+                    let has_worker_files = files.iter().any(Option::is_some);
                     #[cfg(all(target_os = "linux", feature = "replica-server"))]
                     if let Some((offset, length)) = writeback_range.filter(|_| {
-                        !registry_first && (directory.is_some() || last_file.is_some())
+                        !registry_first && (directory.is_some() || has_worker_files)
                     }) {
                         use std::os::fd::AsRawFd;
 
@@ -205,11 +206,11 @@ impl RegistrySyncWorker {
                     // This suffix is not authoritative until its anchor is published.
                     // Start its sync while the caller is syncing the other chunk files.
                     let registry_synced =
-                        (registry_first && (directory.is_some() || last_file.is_some()))
+                        (registry_first && (directory.is_some() || has_worker_files))
                             .then(|| sync_registry_data(&registry));
                     #[cfg(test)]
-                    let file_start = last_file.as_ref().map(|_| std::time::Instant::now());
-                    let file_synced = last_file.as_ref().map_or(Ok(()), |work| (work.syncer)(&work.file));
+                    let file_start = has_worker_files.then(std::time::Instant::now);
+                    let file_synced = files.iter().flatten().try_for_each(|work| (work.syncer)(&work.file));
                     #[cfg(test)]
                     let file_elapsed = file_start.map(|start| start.elapsed());
                     #[cfg(test)]
@@ -381,7 +382,7 @@ impl PendingOwnershipSync {
                 std::env::var("MATRIXOBJECT_REPLICA_OVERLAP_RESERVATION_SYNC").as_deref() == Ok("true")
             })))
         {
-            self.start_registry_sync(None, None)
+            self.start_registry_sync(None, [None, None])
         } else {
             None
         };
@@ -430,14 +431,14 @@ impl PendingOwnershipSync {
     pub(super) fn start_registry_sync(
         &self,
         directory: Option<Arc<Path>>,
-        last_file: Option<FileSync>,
+        files: [Option<FileSync>; 2],
     ) -> Option<RegistrySyncInFlight<'_>> {
         self.files.registry_worker
             .get_or_init(|| RegistrySyncWorker::new(&self.files.registry).ok())
             .as_ref()?
             .start(RegistrySyncRequest {
                 directory,
-                last_file,
+                files,
                 #[cfg(all(target_os = "linux", feature = "replica-server"))]
                 writeback_range: self.writeback_range,
             })
