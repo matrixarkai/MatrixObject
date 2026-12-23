@@ -21,6 +21,8 @@ struct Job {
     coalescing_deadline: Option<std::time::Instant>,
     #[cfg(test)]
     offered_at: Option<std::time::Instant>,
+    #[cfg(test)]
+    batch_admission: Option<std::time::Duration>,
 }
 
 impl Job {
@@ -235,6 +237,8 @@ impl Committer {
                                 coalescing_deadline: None,
                                 #[cfg(test)]
                                 offered_at: None,
+                                #[cfg(test)]
+                                batch_admission: None,
                             };
                             let health = Arc::clone(&guard.health);
                             guard = apply_jobs(
@@ -301,6 +305,8 @@ impl Committer {
                 coalescing_deadline,
                 #[cfg(test)]
                 offered_at,
+                #[cfg(test)]
+                batch_admission: None,
             })
             .map_err(|_| self.stopped("replica journal worker stopped"))?;
         receive.recv().map_err(|_| {
@@ -349,6 +355,8 @@ impl Committer {
             offer: Some(Offer::new(&self.offered_requests)),
             #[cfg(test)]
             offered_at,
+            #[cfg(test)]
+            batch_admission: None,
         };
         if let Err(error) = self.sender.as_ref().unwrap().send(job) {
             error
@@ -399,6 +407,12 @@ fn collect_ready(
         };
         bytes = next;
         mutations = next_mutations;
+        #[cfg(test)]
+        let job = {
+            let mut job = job;
+            job.batch_admission = job.offered_at.map(|offered| offered.elapsed());
+            job
+        };
         jobs.push(job);
     }
     None
@@ -790,7 +804,7 @@ fn commit_jobs_with_ready(
                     .filter_map(|job| {
                         let op = job.request.as_ref().and_then(fresh_create)?;
                         let pre_apply = job.offered_at.map_or(lock, |offered| apply.duration_since(offered));
-                        Some(((op.volume, op.chunk), pre_apply))
+                        Some(((op.volume, op.chunk), pre_apply, job.batch_admission))
                     })
                     .collect();
                 if !chunks.is_empty() {
@@ -844,8 +858,15 @@ fn commit_jobs_with_ready(
     }
     #[cfg(test)]
     if let Some((chunks, jobs, lock, apply, sync, success)) = trace {
-        for (chunk, pre_apply) in chunks {
+        for (chunk, pre_apply, batch_admission) in chunks {
             trace_replica_durability(chunk, jobs, pre_apply, lock, apply, sync, success);
+            if let Some(wait) = batch_admission {
+                let (volume, chunk) = chunk;
+                eprintln!(
+                    "NATIVE_REPLICA_BATCH_ADMISSION volume={volume} chunk={chunk} batch_admission_ns={}",
+                    wait.as_nanos(),
+                );
+            }
         }
     }
 }

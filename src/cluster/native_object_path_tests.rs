@@ -635,7 +635,7 @@ impl Cluster {
                 let Some((label, event)) = line.split_once(' ') else {
                     continue;
                 };
-                if !matches!(label, "NATIVE_REPLICA_DURABILITY" | "NATIVE_OWNERSHIP_PERSISTENCE" | "NATIVE_FRESH_SYNC" | "NATIVE_REPLICA_QUEUE" | "NATIVE_REPLICA_CREATE_DISPATCH" | "NATIVE_RESERVATION_SYNC" | "NATIVE_READY_SYNC") {
+                if !matches!(label, "NATIVE_REPLICA_DURABILITY" | "NATIVE_OWNERSHIP_PERSISTENCE" | "NATIVE_FRESH_SYNC" | "NATIVE_REPLICA_QUEUE" | "NATIVE_REPLICA_BATCH_ADMISSION" | "NATIVE_REPLICA_CREATE_DISPATCH" | "NATIVE_RESERVATION_SYNC" | "NATIVE_READY_SYNC") {
                     continue;
                 }
                 let mut fields = event.split_whitespace();
@@ -649,6 +649,7 @@ impl Cluster {
                         "NATIVE_REPLICA_DURABILITY" if fields.clone().any(|field| field == "success=true") =>
                             &["pre_apply_ns", "deferred_sync_ns"],
                         "NATIVE_REPLICA_QUEUE" => &["queued_ns", "batching_ns", "writer_wait_ns"],
+                        "NATIVE_REPLICA_BATCH_ADMISSION" => &["batch_admission_ns"],
                         "NATIVE_REPLICA_CREATE_DISPATCH" => &["executor_queue_ns", "dispatch_to_reply_ns"],
                         "NATIVE_RESERVATION_SYNC" => &["reservation_registry_wait_ns", "anchor_file_ns", "anchor_publish_ns"],
                         "NATIVE_READY_SYNC" => &["ready_registry_sync_ns", "ready_anchor_file_ns", "ready_anchor_publish_ns"],
@@ -668,6 +669,7 @@ impl Cluster {
                 let percentile = |p: usize| samples[(samples.len() * p).div_ceil(100) - 1];
                 let label = match phase {
                     "queued_ns" | "batching_ns" | "writer_wait_ns" => "NATIVE_REPLICA_QUEUE_PHASE",
+                    "batch_admission_ns" => "NATIVE_REPLICA_BATCH_ADMISSION_PHASE",
                     "executor_queue_ns" | "dispatch_to_reply_ns" => "NATIVE_REPLICA_DISPATCH_PHASE",
                     "reservation_registry_wait_ns" | "anchor_file_ns" | "anchor_publish_ns" =>
                         "NATIVE_RESERVATION_SYNC_PHASE",

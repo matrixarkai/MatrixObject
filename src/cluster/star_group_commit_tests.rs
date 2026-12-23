@@ -34,6 +34,7 @@ fn job(request: ReplicaRequest, wire_bytes: usize) -> (Job, Receiver<ResultReply
             offer: None,
             coalescing_deadline: None,
             offered_at: None,
+            batch_admission: None,
         },
         receive,
     )
@@ -53,6 +54,25 @@ fn shared_sync_keeps_buffered_offer_first_when_it_cannot_join_batch() {
     assert_eq!(jobs.len(), 1);
     assert_eq!(next.wire_bytes, 96);
     assert_eq!(receiver.try_recv().unwrap().wire_bytes, 32);
+}
+
+#[test]
+fn shared_sync_records_batch_admission_only_for_joined_requests() {
+    let (first, _) = job(write(1, 0, b"x", 0), 64);
+    let (mut joined, _) = job(write(2, 0, b"x", 0), 32);
+    let (mut pending, _) = job(write(3, 0, b"x", 0), 64);
+    joined.offered_at = Some(std::time::Instant::now());
+    pending.offered_at = joined.offered_at;
+    let (sender, receiver) = mpsc::sync_channel(1);
+    assert!(sender.send(pending).is_ok());
+    let mut jobs = vec![first];
+
+    let pending = collect_ready(&receiver, Some(joined), &mut jobs, 128).unwrap();
+
+    assert_eq!(jobs.len(), 2);
+    assert!(jobs[0].batch_admission.is_none());
+    assert!(jobs[1].batch_admission.is_some());
+    assert!(pending.batch_admission.is_none());
 }
 
 fn write(index: u64, offset: u64, data: &[u8], expected_sequence: u64) -> ReplicaRequest {
@@ -924,6 +944,7 @@ fn shared_sync_deferred_callback_waits_for_sync_and_observes_failure() {
         offer: None,
         coalescing_deadline: None,
         offered_at: None,
+        batch_admission: None,
     }];
     commit_jobs(&fixture.node, &mut jobs, MAX_PAYLOAD_BYTES, |_| {
         assert!(matches!(receive.try_recv(), Err(mpsc::TryRecvError::Empty)));
