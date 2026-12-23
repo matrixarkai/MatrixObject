@@ -217,7 +217,12 @@ fn a_synced_ready_registry_suffix_requires_anchor_publication() {
         file: Arc::new(authority.files.registry.try_clone().unwrap()),
         syncer: |_| Err(io::Error::other("injected file sync failure")),
     };
-    let failed = ready.start_registry_sync(None, [Some(FileSync { file: Arc::new(authority.files.registry.try_clone().unwrap()), syncer: std::fs::File::sync_data }), Some(failed_file)]).unwrap().finish();
+    let synced_file = FileSync {
+        file: Arc::new(authority.files.registry.try_clone().unwrap()),
+        syncer: std::fs::File::sync_data,
+    };
+    let failed = ready.start_registry_sync(None, [Some(synced_file), Some(failed_file)])
+        .unwrap().finish();
     assert!(ready.finish_registry_sync(failed.result).is_err());
     assert!(!ready.registry_synced);
     #[cfg(unix)]
@@ -313,7 +318,7 @@ fn native_batch_fences_pending_chunks_while_committed_probes_can_run() {
         .for_storage(root, [7; 16]);
     store.apply(&create(11)).unwrap();
 
-    let requests = [create(12), create(13), create(18), create(19)];
+    let requests = [create(12), create(13), create(20), create(21)];
     let reservation = store.prepare_fresh_batch_reservations(&requests.each_ref())
         .unwrap()
         .unwrap();
