@@ -310,6 +310,26 @@ leg() {
         "$logs/$label.log" | tee -a "$logs/summary.log"
 }
 
+# Isolate reservation registry/anchor overlap with peer reuse in both arms.
+reservation_leg() {
+    local objects=$1 arm=$2 pair=$3 overlap=$4
+    MATRIXOBJECT_RAFT_STREAMS=1 MATRIXOBJECT_REPLICA_OVERLAP_RESERVATION_SYNC="$overlap" \
+        leg "revision-$objects-$arm-$pair" "$objects" off "$dwell" true
+}
+for ((pair = 1; pair <= scale_pairs; pair++)); do
+    if ((pair % 2)); then
+        for objects in 128 16384; do
+            reservation_leg "$objects" baseline "$pair" false
+            reservation_leg "$objects" candidate "$pair" true
+        done
+    else
+        for objects in 16384 128; do
+            reservation_leg "$objects" candidate "$pair" true
+            reservation_leg "$objects" baseline "$pair" false
+        done
+    fi
+done
+
 leg fixed-off-1 16384 off
 leg fixed-on-1 16384 on
 leg fixed-on-2 16384 on
