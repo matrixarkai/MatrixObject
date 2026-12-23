@@ -69,6 +69,7 @@ fn recycled_anchor_preserves_the_committed_prefix_and_reuses_both_files() {
         let failed = NativeStorageAuthority::recycle_anchor_frame(
             &prepared.files.paths, &prepared.anchor[..prepared.anchor_len],
             || Err(io::Error::other("injected registry sync failure")),
+            None,
         );
         assert!(failed.is_err());
         assert_eq!(std::fs::read(&prepared.files.paths.published).unwrap(), published);
@@ -76,6 +77,7 @@ fn recycled_anchor_preserves_the_committed_prefix_and_reuses_both_files() {
         let synced = NativeStorageAuthority::recycle_anchor_frame(
             &prepared.files.paths, &prepared.anchor[..prepared.anchor_len],
             || worker.finish().result,
+            None,
         );
         assert_eq!(
             std::fs::metadata(&prepared.files.paths.published).unwrap().len(),

@@ -309,8 +309,23 @@ pub(super) struct PendingOwnershipSync {
     appended: (u64, u64),
 }
 
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct OwnershipSyncTimings {
+    pub(super) registry: std::cell::Cell<std::time::Duration>,
+    pub(super) anchor_file: std::cell::Cell<std::time::Duration>,
+    pub(super) anchor_publish: std::cell::Cell<std::time::Duration>,
+}
+
 impl PendingOwnershipSync {
     pub(super) fn sync(self) -> io::Result<()> {
+        self.sync_with_timings(#[cfg(test)] None)
+    }
+
+    pub(super) fn sync_with_timings(
+        self,
+        #[cfg(test)] timings: Option<&OwnershipSyncTimings>,
+    ) -> io::Result<()> {
         static OVERLAP: OnceLock<bool> = OnceLock::new();
         let registry_worker = if !self.registry_synced && *OVERLAP.get_or_init(|| {
             std::env::var("MATRIXOBJECT_REPLICA_OVERLAP_OWNERSHIP_SYNC").as_deref() == Ok("true")
@@ -320,11 +335,26 @@ impl PendingOwnershipSync {
             None
         };
         if !self.registry_synced && registry_worker.is_none() {
+            #[cfg(test)]
+            let started = timings.map(|_| std::time::Instant::now());
             sync_registry_data(&self.files.registry)?;
+            #[cfg(test)]
+            if let Some((timings, started)) = timings.zip(started) {
+                timings.registry.set(started.elapsed());
+            }
         }
         // The spare anchor may be synchronized before the registry. Its name
         // cannot become authoritative until the registry completes.
-        let before_publish = || registry_worker.map_or(Ok(()), |worker| worker.finish().result);
+        let before_publish = || registry_worker.map_or(Ok(()), |worker| {
+            #[cfg(test)]
+            let started = timings.map(|_| std::time::Instant::now());
+            let result = worker.finish().result;
+            #[cfg(test)]
+            if let Some((timings, started)) = timings.zip(started) {
+                timings.registry.set(started.elapsed());
+            }
+            result
+        });
         #[cfg(all(target_os = "linux", feature = "replica-server"))]
         {
             static RECYCLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -333,11 +363,13 @@ impl PendingOwnershipSync {
             }) {
                 return NativeStorageAuthority::recycle_anchor_frame(
                     &self.files.paths, &self.anchor[..self.anchor_len], before_publish,
+                    #[cfg(test)] timings,
                 );
             }
         }
         NativeStorageAuthority::persist_anchor_frame(
             &self.files.paths, &self.anchor[..self.anchor_len], before_publish,
+            #[cfg(test)] timings,
         )
     }
 
@@ -564,7 +596,7 @@ impl NativeStorageAuthority {
     }
     fn persist_anchor(paths: &AnchorPaths, anchor: &Anchor) -> io::Result<()> {
         let (frame, len) = Self::encode_anchor(anchor)?;
-        Self::persist_anchor_frame(paths, &frame[..len], || Ok(()))
+        Self::persist_anchor_frame(paths, &frame[..len], || Ok(()), #[cfg(test)] None)
     }
 
     fn encode_anchor(anchor: &Anchor) -> io::Result<([u8; MAX_ANCHOR], usize)> {
@@ -587,7 +619,10 @@ impl NativeStorageAuthority {
         paths: &AnchorPaths,
         frame: &[u8],
         before_publish: impl FnOnce() -> io::Result<()>,
+        #[cfg(test)] timings: Option<&OwnershipSyncTimings>,
     ) -> io::Result<()> {
+        #[cfg(test)]
+        let file_started = timings.map(|_| std::time::Instant::now());
         let mut file = OpenOptions::new()
             .write(true)
             .create(true)
@@ -596,9 +631,20 @@ impl NativeStorageAuthority {
         file.write_all(frame)?;
         file.sync_all()?;
         drop(file);
+        #[cfg(test)]
+        if let Some((timings, started)) = timings.zip(file_started) {
+            timings.anchor_file.set(started.elapsed());
+        }
         before_publish()?;
+        #[cfg(test)]
+        let publish_started = timings.map(|_| std::time::Instant::now());
         std::fs::rename(&paths.pending, &paths.published)?;
-        sync_directory(&paths.directory)
+        sync_directory(&paths.directory)?;
+        #[cfg(test)]
+        if let Some((timings, started)) = timings.zip(publish_started) {
+            timings.anchor_publish.set(started.elapsed());
+        }
+        Ok(())
     }
 
     #[cfg(all(target_os = "linux", feature = "replica-server"))]
@@ -606,10 +652,13 @@ impl NativeStorageAuthority {
         paths: &AnchorPaths,
         frame: &[u8],
         before_publish: impl FnOnce() -> io::Result<()>,
+        #[cfg(test)] timings: Option<&OwnershipSyncTimings>,
     ) -> io::Result<()> {
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
+        #[cfg(test)]
+        let file_started = timings.map(|_| std::time::Instant::now());
         let (pending, published) = paths.exchange_paths.get_or_init(|| {
             let pending = std::ffi::CString::new(paths.pending.as_os_str().as_bytes()).ok()?;
             let published = std::ffi::CString::new(paths.published.as_os_str().as_bytes()).ok()?;
@@ -634,7 +683,13 @@ impl NativeStorageAuthority {
         // Linux data sync also persists the frame length after a resize.
         file.sync_data()?;
         drop(file);
+        #[cfg(test)]
+        if let Some((timings, started)) = timings.zip(file_started) {
+            timings.anchor_file.set(started.elapsed());
+        }
         before_publish()?;
+        #[cfg(test)]
+        let publish_started = timings.map(|_| std::time::Instant::now());
         // Both path buffers are live for the call. The authority's writer
         // owns the unpublished slot until the directory sync completes.
         let exchanged = unsafe {
@@ -651,7 +706,12 @@ impl NativeStorageAuthority {
             }
             std::fs::rename(&paths.pending, &paths.published)?;
         }
-        sync_directory(&paths.directory)
+        sync_directory(&paths.directory)?;
+        #[cfg(test)]
+        if let Some((timings, started)) = timings.zip(publish_started) {
+            timings.anchor_publish.set(started.elapsed());
+        }
+        Ok(())
     }
     fn check_transition(
         previous: Option<&OwnerState>,
