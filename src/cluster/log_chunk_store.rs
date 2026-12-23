@@ -79,7 +79,10 @@ pub(super) struct PendingFreshBatch {
 }
 
 #[cfg(test)]
-type FreshFileWork = [Option<FileSync>; MAX_GROUP_REQUESTS / 2];
+struct FreshFileWork {
+    files: [Option<FileSync>; MAX_GROUP_REQUESTS / 2],
+    _directory_lock: Arc<File>,
+}
 
 #[cfg(test)]
 struct FreshFileWorker {
@@ -101,7 +104,7 @@ impl FreshFileWorker {
         let (reply, replies) = std::sync::mpsc::sync_channel(1);
         let thread = std::thread::Builder::new().name("native-chunk-sync".into()).spawn(move || {
             while let Ok(files) = work.recv() {
-                let synced = files.into_iter().flatten().try_for_each(|file| (file.syncer)(&file.file));
+                let synced = files.files.into_iter().flatten().try_for_each(|file| (file.syncer)(&file.file));
                 if reply.send(synced).is_err() {
                     break;
                 }
@@ -111,14 +114,22 @@ impl FreshFileWorker {
     }
 
     fn sync(&self, first: &[PendingSync], second: &[PendingSync]) -> Result<(), ObjectError> {
-        let work = std::array::from_fn(|index| second.get(index).map(|pending| FileSync {
+        let files = std::array::from_fn(|index| second.get(index).map(|pending| FileSync {
             file: Arc::clone(&pending.file),
             syncer: pending.syncer,
         }));
         let stopped = || ObjectError::Corruption("fresh file synchronization worker stopped".into());
+        let work = FreshFileWork {
+            files,
+            _directory_lock: Arc::clone(&second[0]._directory_lock),
+        };
         self.requests.as_ref().unwrap().send(work).map_err(|_| stopped())?;
-        let first = sync_pending(first);
-        let second = self.replies.recv().map_err(|_| stopped())?
+        // Drain this job before propagating a local panic so it cannot leave a
+        // stale response for the next request on this writer thread.
+        let first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sync_pending(first)));
+        let second = self.replies.recv();
+        let first = first.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        let second = second.map_err(|_| stopped())?
             .map_err(|error| ObjectError::Corruption(format!("log chunk sync failed: {error}")));
         first.and(second)
     }
