@@ -148,9 +148,13 @@ fn idle_fresh_create_releases_state_but_keeps_the_mutation_turn() {
             assert!(store.apply(&pending).is_err());
         }
         let (reply, queued) = mpsc::sync_channel(1);
-        committer.submit(write(0, 4, b"next", 1), 256, move |result| {
-            reply.send(result).unwrap();
-        });
+        committer.submit(
+            write(0, 4, b"next", 1),
+            256,
+            ReplyTarget::TestCallback(Box::new(move |result| {
+                reply.send(result).unwrap();
+            })),
+        );
         assert!(matches!(queued.try_recv(), Err(mpsc::TryRecvError::Empty)));
         resume.send(()).unwrap();
         assert!(matches!(direct.join().unwrap().unwrap(),
@@ -895,12 +899,16 @@ fn shared_sync_deferred_admission_groups_more_jobs_than_executors() {
         let (send, receive) = mpsc::sync_channel(1);
         let offers = Arc::clone(&committer.offered_requests);
         // A single producer can offer all sixteen while the replica lock is busy.
-        committer.submit(write(index, 0, b"data", 0), 256, move |result| {
-            if index == 16 {
-                assert_eq!(offers.load(Ordering::Acquire), 0);
-            }
-            let _ = send.send(result);
-        });
+        committer.submit(
+            write(index, 0, b"data", 0),
+            256,
+            ReplyTarget::TestCallback(Box::new(move |result| {
+                if index == 16 {
+                    assert_eq!(offers.load(Ordering::Acquire), 0);
+                }
+                let _ = send.send(result);
+            })),
+        );
         receivers.push(receive);
     }
     assert_eq!(committer.offered_requests.load(Ordering::Acquire), 16);
@@ -938,7 +946,7 @@ fn shared_sync_deferred_callback_waits_for_sync_and_observes_failure() {
         request: Some(write(0, 4, b"tail", 1)),
         result: None,
         wire_bytes: 256,
-        reply: ReplyTarget::Deferred(Box::new(move |result| {
+        reply: ReplyTarget::TestCallback(Box::new(move |result| {
             let _ = send.send(result);
         })),
         offer: None,
