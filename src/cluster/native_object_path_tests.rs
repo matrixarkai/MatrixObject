@@ -662,6 +662,7 @@ impl Cluster {
                 let percentile = |p: usize| samples[(samples.len() * p).div_ceil(100) - 1];
                 let label = match phase {
                     "queued_ns" | "batching_ns" | "writer_wait_ns" => "NATIVE_REPLICA_QUEUE_PHASE",
+                    "executor_queue_ns" | "dispatch_to_reply_ns" => "NATIVE_REPLICA_DISPATCH_PHASE",
                     _ => "NATIVE_REPLICA_PHASE",
                 };
                 eprintln!(
