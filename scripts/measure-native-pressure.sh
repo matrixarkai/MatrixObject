@@ -281,11 +281,11 @@ leg fixed-on-2 16384 on
 leg fixed-off-2 16384 off
 for ((pair = 1; pair <= scale_pairs; pair++)); do
     if ((pair % 2)); then
-        leg "scale-small-$pair" 128 on
-        leg "scale-large-$pair" 16384 on
+        leg "scale-small-$pair" 128 off
+        leg "scale-large-$pair" 16384 off
     else
-        leg "scale-large-$pair" 16384 on
-        leg "scale-small-$pair" 128 on
+        leg "scale-large-$pair" 16384 off
+        leg "scale-small-$pair" 128 off
     fi
 done
 
@@ -376,10 +376,10 @@ fi
 
 if [[ -n "$baseline_binary" ]]; then
     for objects in 128 16384; do
-        leg "revision-$objects-baseline-1" "$objects" on "$dwell" true "$baseline_binary"
-        leg "revision-$objects-candidate-1" "$objects" on "$dwell" true
-        leg "revision-$objects-candidate-2" "$objects" on "$dwell" true
-        leg "revision-$objects-baseline-2" "$objects" on "$dwell" true "$baseline_binary"
+        leg "revision-$objects-baseline-1" "$objects" off "$dwell" true "$baseline_binary"
+        leg "revision-$objects-candidate-1" "$objects" off "$dwell" true
+        leg "revision-$objects-candidate-2" "$objects" off "$dwell" true
+        leg "revision-$objects-baseline-2" "$objects" off "$dwell" true "$baseline_binary"
     done
 fi
 
