@@ -307,8 +307,6 @@ pub(super) struct PendingOwnershipSync {
     writeback_range: Option<(i64, i64)>,
     #[cfg(all(target_os = "linux", feature = "replica-server"))]
     spare_anchor: Option<File>,
-    #[cfg(all(target_os = "linux", feature = "replica-server"))]
-    spare_anchor_synced: bool,
 }
 
 #[cfg(test)]
@@ -355,15 +353,6 @@ impl PendingOwnershipSync {
         self.sync_with_timings(#[cfg(test)] None)
     }
 
-    pub(super) fn sync_spare_anchor_file(&self) -> io::Result<bool> {
-        #[cfg(all(target_os = "linux", feature = "replica-server"))]
-        if let Some(spare) = &self.spare_anchor {
-            spare.sync_data()?;
-            return Ok(true);
-        }
-        Ok(false)
-    }
-
     pub(super) fn sync_with_timings(
         self,
         #[cfg(test)] timings: Option<&OwnershipSyncTimings>,
@@ -406,9 +395,7 @@ impl PendingOwnershipSync {
         {
             if let Some(spare) = &self.spare_anchor {
                 return NativeStorageAuthority::sync_and_publish_spare_anchor(
-                    &self.files.paths,
-                    || if self.spare_anchor_synced { Ok(()) } else { spare.sync_data() },
-                    before_publish,
+                    &self.files.paths, || spare.sync_data(), before_publish,
                     #[cfg(test)] timings,
                 );
             }
@@ -444,14 +431,9 @@ impl PendingOwnershipSync {
     pub(super) fn finish_registry_sync(
         &mut self,
         synced: io::Result<()>,
-        _spare_synced: bool,
     ) -> io::Result<()> {
         synced?;
         self.registry_synced = true;
-        #[cfg(all(target_os = "linux", feature = "replica-server"))]
-        {
-            self.spare_anchor_synced = _spare_synced;
-        }
         Ok(())
     }
 }
@@ -901,8 +883,6 @@ impl NativeStorageAuthority {
             writeback_range,
             #[cfg(all(target_os = "linux", feature = "replica-server"))]
             spare_anchor: None,
-            #[cfg(all(target_os = "linux", feature = "replica-server"))]
-            spare_anchor_synced: false,
         })
     }
 
