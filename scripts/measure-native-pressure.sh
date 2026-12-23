@@ -277,18 +277,22 @@ leg() {
         "$logs/$label.log" | tee -a "$logs/summary.log"
 }
 
-leg fixed-off-1 16384 off
-leg fixed-on-1 16384 on
-leg fixed-on-2 16384 on
-leg fixed-off-2 16384 off
+# Compare both metadata read confirmation modes on the same restored corpus and alternate which
+# mode runs first, keeping all other replica settings on the same defaults.
 for ((pair = 1; pair <= scale_pairs; pair++)); do
     if ((pair % 2)); then
-        leg "scale-small-$pair" 128 off
-        leg "scale-large-$pair" 16384 off
+        corpora=(128 16384)
+        read_modes=(false true)
     else
-        leg "scale-large-$pair" 16384 off
-        leg "scale-small-$pair" 128 off
+        corpora=(16384 128)
+        read_modes=(true false)
     fi
+    for objects in "${corpora[@]}"; do
+        for overlap in "${read_modes[@]}"; do
+            MATRIXOBJECT_NATIVE_OVERLAP_METADATA_READS="$overlap" \
+                leg "readconfirm-$objects-$overlap-$pair" "$objects" off
+        done
+    done
 done
 
 if [[ "$dwell" != "$comparison_dwell" ]]; then

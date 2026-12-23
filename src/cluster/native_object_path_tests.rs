@@ -599,6 +599,7 @@ impl Cluster {
                     || line.starts_with("NATIVE_METADATA_ROUTE_TRACE ")
                     || line.starts_with("NATIVE_METADATA_MUTATION_TRACE ")
                     || line.starts_with("NATIVE_METADATA_READY_TRACE ")
+                    || line.starts_with("NATIVE_METADATA_READ_OVERLAP ")
                     || line.starts_with("NATIVE_METADATA_SERVER_FRAME ")
                     || line.starts_with("NATIVE_METADATA_SERVER_LOCK ")
                     || line.starts_with("NATIVE_METADATA_SERVER_ROUTE_FRAME ")

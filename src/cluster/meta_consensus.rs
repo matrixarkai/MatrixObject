@@ -581,6 +581,11 @@ fn run(
     #[cfg(test)]
     let trace_ready = std::env::var("MATRIXOBJECT_NATIVE_TRACE_PUBLICATION_MUTATIONS").as_deref()
         == Ok("true");
+    #[cfg(test)]
+    let overlap_pending_reads = std::env::var("MATRIXOBJECT_NATIVE_OVERLAP_METADATA_READS")
+        .as_deref() == Ok("true");
+    #[cfg(test)]
+    let mut observed_overlapping_read = false;
     while !stop.is_stopped() {
         progress.mark(WorkerPhase::PeerPackets);
         let mut admitted = false;
@@ -715,7 +720,9 @@ fn run(
                 ))));
             }
         }
-        if let Some(token) = pending_read {
+        // A read may confirm its quorum while an earlier write is pending, but
+        // it must wait for all those writes to apply before observing state.
+        if let Some(token) = pending_read.filter(|_| pending.is_empty()) {
             match peer.poll_read(token) {
                 Ok(false) => {}
                 result => {
@@ -764,6 +771,30 @@ fn run(
                         };
                         request.reply.finish(reply);
                     }
+                }
+            }
+        }
+        #[cfg(test)]
+        if overlap_pending_reads && !pending.is_empty() && pending_read.is_none()
+            && pending_membership.is_none() && peer.is_leader() && applied_term.get() == peer.term()
+        {
+            if queued.is_empty() {
+                if let Ok(request) = requests.try_recv() {
+                    queued.push_back(request);
+                }
+            }
+            if queued.front().is_some_and(|request| read_only(&request.request)) {
+                while queued.len() < PROPOSALS_PER_BATCH {
+                    match requests.try_recv() {
+                        Ok(request) => queued.push_back(request),
+                        Err(_) => break,
+                    }
+                }
+                pending_read = confirm_queued_reads(peer, &mut queued, &mut reads);
+                admitted = true;
+                if pending_read.is_some() && !observed_overlapping_read {
+                    observed_overlapping_read = true;
+                    eprintln!("NATIVE_METADATA_READ_OVERLAP peer={}", peer.node_id());
                 }
             }
         }
@@ -879,29 +910,7 @@ fn run(
                         }
                     }
                 } else if queued.front().is_some_and(|r| read_only(&r.request)) {
-                    while queued.front().is_some_and(|r| read_only(&r.request)) {
-                        let request = queued.pop_front().unwrap();
-                        if request.deadline <= Instant::now() {
-                            request.reply.finish(Err(refused(
-                                "metadata request expired before read confirmation",
-                            )));
-                        } else {
-                            reads.push(request);
-                        }
-                    }
-                    if !reads.is_empty() {
-                        for request in &reads {
-                            request.progress.mark(RequestPhase::ReadConfirmation);
-                        }
-                        match peer.begin_read() {
-                            Ok(token) => pending_read = Some(token),
-                            Err(error) => {
-                                for request in reads.drain(..) {
-                                    request.reply.finish(read_failure(&error));
-                                }
-                            }
-                        }
-                    }
+                    pending_read = confirm_queued_reads(peer, &mut queued, &mut reads);
                 } else {
                     // A later write must not pass reads already admitted to this queue.
                     while queued.front().is_some_and(|r| !read_only(&r.request) && !matches!(r.request, MetaRequest::Membership(_) | MetaRequest::ChunkCatalog(_) | MetaRequest::PublishChunkManifest(_))) {
@@ -925,6 +934,36 @@ fn run(
         }
     }
     Ok(())
+}
+
+fn confirm_queued_reads(
+    peer: &mut DurablePeer,
+    queued: &mut VecDeque<Request>,
+    reads: &mut Vec<Request>,
+) -> Option<u64> {
+    while queued.front().is_some_and(|request| read_only(&request.request)) {
+        let request = queued.pop_front().unwrap();
+        if request.deadline <= Instant::now() {
+            request.reply.finish(Err(refused(
+                "metadata request expired before read confirmation",
+            )));
+        } else {
+            request.progress.mark(RequestPhase::ReadConfirmation);
+            reads.push(request);
+        }
+    }
+    if reads.is_empty() {
+        return None;
+    }
+    match peer.begin_read() {
+        Ok(token) => Some(token),
+        Err(error) => {
+            for request in reads.drain(..) {
+                request.reply.finish(read_failure(&error));
+            }
+            None
+        }
+    }
 }
 
 #[cfg(test)]
