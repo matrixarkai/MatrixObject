@@ -384,3 +384,7 @@ fi
 
 # Allow the pressure counters to produce samples after the final timing marker.
 sleep 1
+
+awk -v target_rate="$PRESSURE_RATE" -v expected_workers="$pressure_workers" \
+    -f scripts/measure-native-pressure-windows.awk "$logs/device.log" "$logs/pressure.log" |
+    tee -a "$logs/summary.log"
