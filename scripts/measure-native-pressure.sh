@@ -290,7 +290,7 @@ for ((pair = 1; pair <= scale_pairs; pair++)); do
     for objects in "${corpora[@]}"; do
         for writeback in "${writeback_modes[@]}"; do
             MATRIXOBJECT_REPLICA_EARLY_READY_ANCHOR_WRITEBACK="$writeback" \
-                leg "writeback-$objects-$writeback-$pair" "$objects" off
+                leg "writeback-$objects-$writeback-$pair" "$objects" on
         done
     done
 done
