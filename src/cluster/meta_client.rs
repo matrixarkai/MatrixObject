@@ -111,6 +111,7 @@ pub struct RemoteMetaClient {
     reader: BufReader<super::api_tls::ApiSocket>,
     writer: super::api_tls::ApiSocket,
     frame_scratch: Vec<u8>,
+    route_id_scratch: String,
     max_payload_bytes: usize,
     live: bool,
     reconnect_options: MetaClientOptions,
@@ -184,6 +185,7 @@ impl RemoteMetaClient {
             reader: BufReader::new(stream),
             writer,
             frame_scratch: Vec::new(),
+            route_id_scratch: String::new(),
             max_payload_bytes: options.max_payload_bytes,
             live: true,
             reconnect_options: options.clone(),
@@ -752,16 +754,35 @@ impl RemoteMetaClient {
     }
     /// Read the inventory and retained membership fence after metadata quorum confirmation.
     pub fn read_chunk_route(&mut self, placement_id: &str) -> Result<super::ChunkGroupRoute, ObjectError> {
-        self.read_chunk_route_owned(placement_id.into())
+        if placement_id.len() > super::chunk_group_route::RouteRead::MAX_PLACEMENT_ID_BYTES {
+            return self.read_chunk_route_owned(placement_id.into());
+        }
+        let mut scratch = std::mem::take(&mut self.route_id_scratch);
+        scratch.clear();
+        scratch.push_str(placement_id);
+        self.read_chunk_route_request(scratch, true)
     }
 
     pub(super) fn read_chunk_route_owned(&mut self, placement_id: String) -> Result<super::ChunkGroupRoute, ObjectError> {
+        self.read_chunk_route_request(placement_id, false)
+    }
+
+    fn read_chunk_route_request(
+        &mut self,
+        placement_id: String,
+        retain_id: bool,
+    ) -> Result<super::ChunkGroupRoute, ObjectError> {
         let request = MetaRequest::ReadChunkRoute { placement_id };
-        let MetaRequest::ReadChunkRoute { placement_id } = &request else { unreachable!() };
-        match self.try_call_admission(&request).0.into_result()? {
-            MetaReply::ChunkRoute(route) if route.group.as_ref().is_some_and(|g| &g.placement_id == placement_id) => Ok(route),
+        let reply = self.try_call_admission(&request).0.into_result();
+        let MetaRequest::ReadChunkRoute { placement_id } = request else { unreachable!() };
+        let result = reply.and_then(|reply| match reply {
+            MetaReply::ChunkRoute(route) if route.group.as_ref().is_some_and(|g| g.placement_id == placement_id) => Ok(route),
             _ => Err(ObjectError::Corruption("missing chunk route reply".into())),
+        });
+        if retain_id {
+            self.route_id_scratch = placement_id;
         }
+        result
     }
 
     /// Resolve up to thirty-two distinct groups after one metadata read barrier.
@@ -1271,6 +1292,7 @@ impl RemoteMetaClient {
         next.read_grace = self.read_grace.take();
         next.short_read = self.short_read;
         next.frame_scratch = std::mem::take(&mut self.frame_scratch);
+        next.route_id_scratch = std::mem::take(&mut self.route_id_scratch);
         // Settings and short-lived memory of the caller outlive the connection they ran on.
         next.confirmed_allocation = self.confirmed_allocation.take();
         #[cfg(feature = "replica-server")]
@@ -1580,6 +1602,43 @@ fn write_before(
 mod operation_deadline_tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn borrowed_route_reads_reuse_the_placement_id_after_a_mismatched_reply() {
+        use crate::cluster::{ChunkGroupCatalog, meta_message::encode_meta_reply};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap().to_string();
+        let group = super::super::chunk_groups::tests::config();
+        let catalog = ChunkGroupCatalog::new(vec![group]).unwrap();
+        let reply = encode_meta_reply(&MetaReply::ChunkRoute(catalog.routing_view("group-a").unwrap()));
+        let worker = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            for expected in ["group-a", "group-b", "group-a"] {
+                let mut header = [0; HEADER_BYTES];
+                socket.read_exact(&mut header).unwrap();
+                assert_eq!(header[1], MetaRequestCode::ReadChunkRoute as u8);
+                let length = u32::from_be_bytes(header[2..].try_into().unwrap()) as usize;
+                let mut payload = vec![0; length];
+                socket.read_exact(&mut payload).unwrap();
+                assert!(matches!(
+                    MetaRequest::decode(MetaRequestCode::ReadChunkRoute, &payload).unwrap(),
+                    MetaRequest::ReadChunkRoute { placement_id } if placement_id == expected
+                ));
+                socket.write_all(&reply).unwrap();
+            }
+        });
+
+        let mut client = RemoteMetaClient::connect(&endpoint, &MetaClientOptions::default()).unwrap();
+        assert!(client.read_chunk_route("group-a").is_ok());
+        let scratch = client.route_id_scratch.as_ptr();
+        assert!(matches!(client.read_chunk_route("group-b"), Err(ObjectError::Corruption(_))));
+        assert_eq!(client.route_id_scratch.as_ptr(), scratch);
+        assert!(client.read_chunk_route("group-a").is_ok());
+        assert_eq!(client.route_id_scratch.as_ptr(), scratch);
+        worker.join().unwrap();
+    }
 
     #[test]
     fn thirty_two_routes_use_one_confirmed_metadata_read() {
