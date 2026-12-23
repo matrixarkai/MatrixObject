@@ -145,6 +145,35 @@ impl Drop for FreshFileWorker {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn fresh_file_worker_drains_a_failed_reply_when_the_caller_panics() {
+    fn panic_sync(_: &File) -> std::io::Result<()> {
+        panic!("injected caller-side file sync panic");
+    }
+    fn fail_sync(_: &File) -> std::io::Result<()> {
+        Err(std::io::Error::other("injected worker-side file sync error"))
+    }
+    fn ok_sync(_: &File) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    let file = Arc::new(File::open(file!()).unwrap());
+    let pending = |syncer| PendingSync {
+        key: (1, 1),
+        file: Arc::clone(&file),
+        length: 0,
+        position: 0,
+        syncer,
+        _directory_lock: Arc::clone(&file),
+    };
+    let worker = FreshFileWorker::start().unwrap();
+    let first = [pending(panic_sync as fn(&File) -> std::io::Result<()>)];
+    let second = [pending(fail_sync)];
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker.sync(&first, &second))).is_err());
+    worker.sync(&[pending(ok_sync)], &[pending(ok_sync)]).unwrap();
+}
+
 impl PendingFreshBatch {
     pub(super) fn needs_directory_sync(&self) -> bool {
         !self.files.is_empty()
