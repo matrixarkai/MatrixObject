@@ -89,6 +89,9 @@ impl WriterLeaseTable {
         self.leases.len()
     }
     pub fn get(&self, bucket: &str, key: &str) -> Option<WriterLease> {
+        if self.leases.is_empty() {
+            return None;
+        }
         self.leases.get(&(bucket.to_string(), key.to_string())).map(|lease| WriterLease {
             holder: lease.holder.clone(),
             epoch: lease.epoch,
