@@ -819,13 +819,15 @@ fn frame_response(
                         let max_payload_bytes = options.max_payload_bytes;
                         return super::connections::Response::Deferred(
                             move |completion: super::connections::Completion| {
-                                committer.submit(request, wire_bytes, move |result| {
-                                    completion.finish(encode_frame_result(
-                                        result,
-                                        &counters,
+                                committer.submit(
+                                    request,
+                                    wire_bytes,
+                                    star_group_commit::ReplyTarget::Deferred {
+                                        completion,
+                                        counters,
                                         max_payload_bytes,
-                                    ));
-                                });
+                                    },
+                                );
                             },
                         );
                     }
