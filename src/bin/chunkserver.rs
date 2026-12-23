@@ -28,7 +28,7 @@
 //! | `MATRIXOBJECT_CHUNK_HEARTBEAT_MS` | `3000` | report interval, 100..60000 ms |
 //! | `MATRIXOBJECT_REPLICA_MAINTENANCE` | `false` | standalone repair mode; refuse ordinary writes and report offline |
 //! | `MATRIXOBJECT_REPLICA_THREADS` | `4` | request executors |
-//! | `MATRIXOBJECT_REPLICA_RECYCLE_OWNERSHIP_ANCHOR` | `false` | Linux option to reuse the spare native ownership anchor when the filesystem supports atomic exchange |
+//! | `MATRIXOBJECT_REPLICA_RECYCLE_OWNERSHIP_ANCHOR` | `true` on Linux ext filesystems | Reuse the spare native ownership anchor with atomic exchange when available. Set `false` to disable reuse. |
 //! | `MATRIXOBJECT_REPLICA_OVERLAP_READY_REGISTRY` | `false` | synchronize the unpublished ready registry alongside fresh chunk storage |
 //! | `MATRIXOBJECT_REPLICA_OVERLAP_FRESH_DIRECTORY` | `false` | synchronize the fresh chunk directory alongside file data when ready-registry overlap is enabled |
 //! | `MATRIXOBJECT_REPLICA_IO_THREADS` | request executors | I/O loops; positive and at most request executors; 128 connection slots and one payload byte budget per loop |
