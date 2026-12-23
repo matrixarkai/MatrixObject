@@ -834,6 +834,9 @@ fn frame_response(
     #[cfg(all(test, feature = "metadata-consensus"))]
     let received = (code == MetaRequestCode::NativeObject as u8 && trace_native_metadata_dispatch())
         .then(super::consensus_checkpoint::checkpoint_clock_ns);
+    #[cfg(all(test, feature = "metadata-consensus"))]
+    let route_received = (code == MetaRequestCode::ReadChunkRoute as u8 && trace_native_route_dispatch())
+        .then(super::consensus_checkpoint::checkpoint_clock_ns);
     let encode_failure = |status, message: &str| {
         crate::cluster::message::encode_bounded_failure(status, message, options.max_payload_bytes)
     };
@@ -878,6 +881,10 @@ fn frame_response(
                 if let Some(received) = read_received {
                     eprintln!("NATIVE_METADATA_SERVER_FRAME {received} {}", super::consensus_checkpoint::checkpoint_clock_ns());
                 }
+                #[cfg(all(test, feature = "metadata-consensus"))]
+                if let Some(received) = route_received {
+                    eprintln!("NATIVE_METADATA_SERVER_ROUTE_FRAME {received} {}", super::consensus_checkpoint::checkpoint_clock_ns());
+                }
                 match response {
                     Ok(reply) => encode_meta_reply(&reply),
                     Err(err) => {
@@ -894,6 +901,14 @@ fn frame_response(
 fn trace_native_metadata_dispatch() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_METADATA_READS").is_some())
+}
+
+#[cfg(all(test, feature = "metadata-consensus"))]
+fn trace_native_route_dispatch() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("MATRIXOBJECT_NATIVE_TRACE_PUBLICATION_ROUTES").as_deref() == Ok("true")
+    })
 }
 
 #[cfg(all(test, feature = "metadata-consensus"))]
@@ -1035,7 +1050,9 @@ fn apply_with_admission(
     _admission: Option<super::metadata_tenant_admission::Permit>,
 ) -> Result<MetaReply, ObjectError> {
     #[cfg(all(test, feature = "metadata-consensus"))]
-    let lock_requested = (trace_native_metadata_dispatch() && is_native_metadata_position(&request))
+    let route_trace = matches!(&request, MetaRequest::ReadChunkRoute { .. }) && trace_native_route_dispatch();
+    #[cfg(all(test, feature = "metadata-consensus"))]
+    let lock_requested = (route_trace || (trace_native_metadata_dispatch() && is_native_metadata_position(&request)))
         .then(super::consensus_checkpoint::checkpoint_clock_ns);
     let mut guard = meta.lock().map_err(|_| {
         // A poisoned lock means a previous request panicked while holding the control plane,
@@ -1057,7 +1074,8 @@ fn apply_with_admission(
         let result = consensus.request(request, _admission);
         #[cfg(test)]
         if let Some((requested, acquired)) = lock_requested.zip(lock_acquired) {
-            eprintln!("NATIVE_METADATA_SERVER_LOCK {requested} {acquired}");
+            let label = if route_trace { "NATIVE_METADATA_SERVER_ROUTE_LOCK" } else { "NATIVE_METADATA_SERVER_LOCK" };
+            eprintln!("{label} {requested} {acquired}");
         }
         return result;
     }

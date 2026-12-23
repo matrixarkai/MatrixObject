@@ -600,6 +600,8 @@ impl Cluster {
                     || line.starts_with("NATIVE_METADATA_MUTATION_TRACE ")
                     || line.starts_with("NATIVE_METADATA_SERVER_FRAME ")
                     || line.starts_with("NATIVE_METADATA_SERVER_LOCK ")
+                    || line.starts_with("NATIVE_METADATA_SERVER_ROUTE_FRAME ")
+                    || line.starts_with("NATIVE_METADATA_SERVER_ROUTE_LOCK ")
                     || line.starts_with("NATIVE_WORKER_STALL ")
                     || line.starts_with("NATIVE_CHECKPOINT ")
             }) {
