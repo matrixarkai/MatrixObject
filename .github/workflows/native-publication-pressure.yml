@@ -22,7 +22,12 @@ on:
         description: Maximum coalescing wait after a queued fresh create
         default: '0'
         type: choice
-        options: ['0', '25', '75', '500']
+        options: ['0', '25', '75', '125', '500']
+      comparison_dwell_us:
+        description: Coalescing wait used for the matched reference legs
+        default: '0'
+        type: choice
+        options: ['0', '25', '75', '125', '500']
       drain_restore:
         description: Flush restored snapshot before replica startup and compare against undrained restore
         default: true
@@ -105,6 +110,7 @@ jobs:
       PRESSURE_RATE: ${{ inputs.syncs_per_second }}
       PRESSURE_WORKERS: ${{ inputs.pressure_workers }}
       PRESSURE_SCALE_PAIRS: ${{ inputs.scale_pairs }}
+      PRESSURE_COMPARISON_DWELL_US: ${{ inputs.comparison_dwell_us }}
       PRESSURE_COMPARE_METADATA_WAL_FILL: ${{ inputs.compare_metadata_wal_fill }}
       PRESSURE_METADATA_WAL_FILL_SIZE: ${{ inputs.metadata_wal_fill_size }}
       MATRIXOBJECT_NATIVE_PROCESS_CHECKPOINT_BYTES: ${{ inputs.metadata_checkpoint_profile == 'server-default' && '67108864' || '1024' }}

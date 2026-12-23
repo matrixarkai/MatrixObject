@@ -41,6 +41,8 @@ fi
 benchmark_args=(measure_concurrent_native_publication --ignored --nocapture --test-threads=1)
 pressure_workers=${PRESSURE_WORKERS:-2}
 scale_pairs=${PRESSURE_SCALE_PAIRS:-2}
+dwell=${MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US:-0}
+comparison_dwell=${PRESSURE_COMPARISON_DWELL_US:-0}
 metadata_wal_fill_size=${PRESSURE_METADATA_WAL_FILL_SIZE:-65536}
 if [[ "$pressure_workers" != 2 && "$pressure_workers" != 4 ]]; then
     echo 'PRESSURE_WORKERS must be 2 or 4.' >&2
@@ -62,7 +64,8 @@ fi
         sha256sum "$baseline_binary"
     fi
     printf 'sync_target=%s ownership_dwell_us=%s drain_restore=%s\n' "$PRESSURE_RATE" \
-        "${MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US:-0}" "${PRESSURE_DRAIN_RESTORE:-false}"
+        "$dwell" "${PRESSURE_DRAIN_RESTORE:-false}"
+    printf 'comparison_dwell_us=%s\n' "$comparison_dwell"
     printf 'pressure_workers=%s\n' "$pressure_workers"
     printf 'scale_pairs=%s\n' "$scale_pairs"
     printf 'compare_metadata_wal_fill=%s\n' "${PRESSURE_COMPARE_METADATA_WAL_FILL:-false}"
@@ -276,8 +279,11 @@ for ((pair = 1; pair <= scale_pairs; pair++)); do
     fi
 done
 
-dwell=${MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US:-0}
-if [[ "$dwell" != 0 ]]; then
+if [[ "$dwell" != "$comparison_dwell" ]]; then
+    comparison_label=reference
+    if [[ "$comparison_dwell" == 0 ]]; then
+        comparison_label=off
+    fi
     # Complete both corpus sizes for each pair before moving to the next pair.
     for ((pair = 1; pair <= scale_pairs; pair++)); do
         if ((pair % 2)); then
@@ -287,11 +293,11 @@ if [[ "$dwell" != 0 ]]; then
         fi
         for objects in "${corpora[@]}"; do
             if ((pair % 2)); then
-                leg "dwell-$objects-off-$pair" "$objects" on 0
+                leg "dwell-$objects-$comparison_label-$pair" "$objects" on "$comparison_dwell"
                 leg "dwell-$objects-on-$pair" "$objects" on "$dwell"
             else
                 leg "dwell-$objects-on-$pair" "$objects" on "$dwell"
-                leg "dwell-$objects-off-$pair" "$objects" on 0
+                leg "dwell-$objects-$comparison_label-$pair" "$objects" on "$comparison_dwell"
             fi
         done
     done
