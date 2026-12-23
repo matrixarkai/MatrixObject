@@ -111,6 +111,7 @@ struct RequestTrace {
     wall_start: u128,
     admitted_ns: std::sync::atomic::AtomicU64,
     confirmed_ns: std::sync::atomic::AtomicU64,
+    proposal_started_ns: std::sync::atomic::AtomicU64,
     apply_started_ns: std::sync::atomic::AtomicU64,
 }
 #[derive(Clone, Copy)]
@@ -149,6 +150,7 @@ impl RequestProgress {
             wall_start: super::consensus_checkpoint::checkpoint_clock_ns(),
             admitted_ns: std::sync::atomic::AtomicU64::new(0),
             confirmed_ns: std::sync::atomic::AtomicU64::new(0),
+            proposal_started_ns: std::sync::atomic::AtomicU64::new(0),
             apply_started_ns: std::sync::atomic::AtomicU64::new(0),
         }));
     }
@@ -158,6 +160,16 @@ impl RequestProgress {
         if let Some(trace) = &self.trace {
             trace.confirmed_ns.store(
                 trace.started.elapsed().as_nanos() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+    }
+
+    #[cfg(all(test, feature = "metadata-consensus"))]
+    pub(super) fn mutation_proposal_started(&self, start: std::time::Instant) {
+        if let Some(trace) = &self.trace {
+            trace.proposal_started_ns.store(
+                start.duration_since(trace.started).as_nanos() as u64,
                 std::sync::atomic::Ordering::Relaxed,
             );
         }
@@ -192,11 +204,14 @@ impl RequestProgress {
                     ),
                     TraceKind::Mutation(operation) => {
                         let applying = trace.apply_started_ns.load(std::sync::atomic::Ordering::Relaxed);
-                        if applying >= confirmed {
+                        let submitting = trace.proposal_started_ns.load(std::sync::atomic::Ordering::Relaxed);
+                        if submitting >= confirmed && applying >= submitting {
                             let proposal = applying - confirmed;
+                            let batch_wait = submitting - confirmed;
+                            let commit_wait = applying - submitting;
                             let apply = dispatch.saturating_sub(proposal);
                             eprintln!(
-                                "NATIVE_METADATA_MUTATION_TRACE operation={operation} wall_ns={} queue_ns={admitted} preparation_ns={confirmation} proposal_ns={proposal} apply_reply_ns={apply}",
+                                "NATIVE_METADATA_MUTATION_TRACE operation={operation} wall_ns={} queue_ns={admitted} preparation_ns={confirmation} proposal_ns={proposal} proposal_batch_wait_ns={batch_wait} proposal_to_apply_ns={commit_wait} apply_reply_ns={apply}",
                                 trace.wall_start,
                             );
                         }
