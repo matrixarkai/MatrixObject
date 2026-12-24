@@ -262,6 +262,12 @@ handoff increased median device writes by 1.88% against the local baseline
 across five matched pairs. The handoff setting remains opt-in.
 [Local benchmark report](https://github.com/matrixarkai/MatrixObject/issues/1086#issuecomment-8022579664).
 
+Replicated metadata nodes can set `MATRIXOBJECT_META_WIDE_RESPONDERS=true`
+before startup to allow up to four request responders per I/O loop. The
+default two I/O threads can then run eight responders per metadata node.
+The existing responder budget still reduces the per-loop count as the number
+of I/O threads grows. The setting defaults to off.
+
 ## Warm publication latency across catalog sizes
 
 The optimized metaserver at commit `c0df2cb6` ran against fresh clusters at

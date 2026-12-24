@@ -682,8 +682,11 @@ impl MetaNodeServer {
         #[cfg(feature = "metadata-consensus")]
         let responders = if node.consensus.is_some() {
             // Waiting on one quorum round should not block every connection on the I/O loop.
-            // Preserve the connection and frame-memory budgets while bounding extra responders.
-            (8 / worker_threads).clamp(1, 2)
+            // Bound the total responder budget without reducing it below one per loop.
+            let wide_responders =
+                std::env::var("MATRIXOBJECT_META_WIDE_RESPONDERS").as_deref() == Ok("true");
+            let per_loop_limit = if wide_responders { 4 } else { 2 };
+            (8 / worker_threads).clamp(1, per_loop_limit)
         } else {
             1
         };
