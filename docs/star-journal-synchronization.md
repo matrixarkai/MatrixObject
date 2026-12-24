@@ -268,6 +268,21 @@ default two I/O threads can then run eight responders per metadata node.
 The existing responder budget still reduces the per-loop count as the number
 of I/O threads grows. The setting defaults to off.
 
+The hosted responder comparison enabled replica handoff and deferred
+completion in both arms. It used the same 12-executor pressure profile above.
+All six pairs at 16,384 objects lowered p50, p95, and device writes with four
+responders per loop. [Hosted comparison](https://github.com/matrixarkai/MatrixObject/actions/runs/51521665508).
+
+| Paired comparison | Qualified pairs | Median p50 change | Median p95 change | Median device-write change |
+| --- | ---: | ---: | ---: | ---: |
+| Two to four responders per loop, 16,384 starting objects | 6 | −4.20 ms | −6.34 ms | −12.19% |
+| Four responders per loop, 128 to 16,384 starting objects | 6 | +0.78 ms | +0.12 ms | +0.16% |
+
+The wider pool reduced responder queue p50 by 1.09 ms and p95 by 2.98 ms
+at 16,384 objects. The local comparison at the same corpus size lowered
+median p95 by 5.27 ms and median device writes by 1.04%, with p95 rising in
+two of five matched pairs. [Local comparison](https://github.com/matrixarkai/MatrixObject/issues/1086#issuecomment-8023512676).
+
 ## Warm publication latency across catalog sizes
 
 The optimized metaserver at commit `c0df2cb6` ran against fresh clusters at
