@@ -64,10 +64,15 @@ if [[ -f "$logs/baseline-build.jsonl" ]]; then
 fi
 benchmark_args=(measure_concurrent_native_publication --ignored --nocapture --test-threads=1)
 pressure_workers=${PRESSURE_WORKERS:-2}
+pressure_sync_size_kib=${PRESSURE_SYNC_SIZE_KIB:-64}
 scale_pairs=${PRESSURE_SCALE_PAIRS:-2}
 dwell=${MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US:-0}
 comparison_dwell=${PRESSURE_COMPARISON_DWELL_US:-0}
 metadata_wal_fill_size=${PRESSURE_METADATA_WAL_FILL_SIZE:-65536}
+if [[ "$pressure_sync_size_kib" != 64 && "$pressure_sync_size_kib" != 128 ]]; then
+    echo 'PRESSURE_SYNC_SIZE_KIB must be 64 or 128.' >&2
+    exit 1
+fi
 if [[ "$pressure_workers" != 2 && "$pressure_workers" != 4 && "$pressure_workers" != 8 ]]; then
     echo 'PRESSURE_WORKERS must be 2, 4, or 8.' >&2
     exit 1
@@ -96,6 +101,7 @@ fi
     printf 'comparison_dwell_us=%s\n' "$comparison_dwell"
     printf 'trace_replica_create_dispatch=%s\n' "${MATRIXOBJECT_NATIVE_TRACE_REPLICA_CREATE_DISPATCH:-false}"
     printf 'pressure_workers=%s\n' "$pressure_workers"
+    printf 'pressure_sync_size_kib=%s\n' "$pressure_sync_size_kib"
     printf 'scale_pairs=%s\n' "$scale_pairs"
     printf 'compare_metadata_wal_fill=%s\n' "${PRESSURE_COMPARE_METADATA_WAL_FILL:-false}"
     if [[ "${PRESSURE_COMPARE_METADATA_WAL_FILL:-false}" == true ]]; then
@@ -162,7 +168,7 @@ for objects in 128 16384; do
     fi
 done
 
-python3 -u - "$load_root" "$PRESSURE_RATE" "$pressure_workers" > "$logs/pressure.log" 2>&1 <<'PY' &
+python3 -u - "$load_root" "$PRESSURE_RATE" "$pressure_workers" "$pressure_sync_size_kib" > "$logs/pressure.log" 2>&1 <<'PY' &
 import concurrent.futures
 import os
 from pathlib import Path
@@ -173,6 +179,7 @@ import time
 scratch = Path(sys.argv[1])
 rate = int(sys.argv[2])
 worker_count = int(sys.argv[3])
+sync_size = int(sys.argv[4]) * 1024
 interval = worker_count / rate
 # Hosted publication windows can be shorter than two sixteen-sync blocks
 # with eight workers. Preserve the existing cadence for the other profiles.
@@ -181,7 +188,7 @@ start_together = threading.Barrier(worker_count, timeout=20)
 log_lock = threading.Lock()
 
 def write_and_sync(worker):
-    payload = os.urandom(64 * 1024)
+    payload = os.urandom(sync_size)
     with (scratch / f"load-{worker}").open("w+b") as stream:
         fd = stream.fileno()
         os.posix_fallocate(fd, 0, 64 * len(payload))
