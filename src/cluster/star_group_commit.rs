@@ -656,6 +656,10 @@ fn commit_pipelined_fresh(
     let mut directory_time = std::time::Duration::ZERO;
     #[cfg(test)]
     let mut ready_time = std::time::Duration::ZERO;
+    #[cfg(test)]
+    let mut ready_reacquire = std::time::Duration::ZERO;
+    #[cfg(test)]
+    let ready_finish_started;
     let mut next_reserved = false;
     let replies = if batch.needs_directory_sync() {
         let directory = guard.log_chunks.as_ref().unwrap().fresh_batch_directory();
@@ -693,7 +697,14 @@ fn commit_pipelined_fresh(
         let synced = ready.sync_with_timings(#[cfg(test)] Some(&ready_timings));
         #[cfg(test)]
         { ready_time = start.elapsed(); }
+        #[cfg(test)]
+        let reacquiring = std::time::Instant::now();
         guard = lock()?;
+        #[cfg(test)]
+        {
+            ready_reacquire = reacquiring.elapsed();
+            ready_finish_started = std::time::Instant::now();
+        }
         check_replica_health(&mut guard)?;
         let store = guard.log_chunks.as_mut().unwrap();
         if let Some(count) = handoff {
@@ -704,6 +715,8 @@ fn commit_pipelined_fresh(
             store.finish_fresh_batch_ready_sync(batch, Some(synced))?
         }
     } else {
+        #[cfg(test)]
+        { ready_finish_started = std::time::Instant::now(); }
         guard.log_chunks.as_mut().unwrap().finish_fresh_batch_ready_sync(batch, None)?
     };
     let count = requests.len();
@@ -712,12 +725,13 @@ fn commit_pipelined_fresh(
     drop(guard);
     #[cfg(test)]
     let trace = trace_durability_start().map(|finished| {
+        let ready_finish = finished.saturating_duration_since(ready_finish_started);
         let mut chunks = [((0, 0), std::time::Duration::ZERO, None); MAX_GROUP_REQUESTS];
         for ((request, job), sample) in requests.iter().zip(jobs.iter()).zip(chunks.iter_mut()) {
             let pre_apply = job.offered_at.map_or(lock_time, |offered| start.saturating_duration_since(offered));
             *sample = ((request.volume, request.chunk), pre_apply, job.batch_admission);
         }
-        (chunks, finished.duration_since(start))
+        (chunks, finished.duration_since(start), ready_finish)
     });
     assert_eq!(reply_scratch.len(), count);
     for (job, reply) in jobs.drain(..).zip(reply_scratch.drain(..)) {
@@ -727,13 +741,13 @@ fn commit_pipelined_fresh(
         }));
     }
     #[cfg(test)]
-    if let Some((chunks, apply)) = trace {
+    if let Some((chunks, apply, ready_finish)) = trace {
         for ((volume, chunk), pre_apply, batch_admission) in chunks.into_iter().take(count) {
             trace_replica_durability((volume, chunk), count, pre_apply, lock_time, apply, std::time::Duration::ZERO, true);
             if let Some(wait) = batch_admission {
                 trace_batch_admission((volume, chunk), wait);
             }
-            eprintln!("NATIVE_FRESH_SYNC volume={volume} chunk={chunk} jobs={count} reservation_ns={} files_ns={} directory_ns={} registry_wait_ns=0 ready_lock_ns=0 ready_ns={}", reservation.as_nanos(), files.as_nanos(), directory_time.as_nanos(), ready_time.as_nanos());
+            eprintln!("NATIVE_FRESH_SYNC volume={volume} chunk={chunk} jobs={count} reservation_ns={} files_ns={} directory_ns={} registry_wait_ns=0 ready_lock_ns=0 ready_ns={} ready_reacquire_ns={} ready_finish_ns={}", reservation.as_nanos(), files.as_nanos(), directory_time.as_nanos(), ready_time.as_nanos(), ready_reacquire.as_nanos(), ready_finish.as_nanos());
             eprintln!("NATIVE_READY_SYNC volume={volume} chunk={chunk} ready_registry_sync_ns={} ready_anchor_file_ns={} ready_anchor_publish_ns={}", ready_timings.registry.get().as_nanos(), ready_timings.anchor_file.get().as_nanos(), ready_timings.anchor_publish.get().as_nanos());
             eprintln!("NATIVE_RESERVATION_SYNC volume={volume} chunk={chunk} reservation_registry_wait_ns={} anchor_file_ns={} anchor_publish_ns={}", timings.registry.get().as_nanos(), timings.anchor_file.get().as_nanos(), timings.anchor_publish.get().as_nanos());
         }

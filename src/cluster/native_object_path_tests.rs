@@ -685,7 +685,7 @@ impl Cluster {
                         "NATIVE_RESERVATION_SYNC" => &["reservation_registry_wait_ns", "anchor_file_ns", "anchor_publish_ns"],
                         "NATIVE_READY_SYNC" => &["ready_registry_sync_ns", "ready_anchor_file_ns", "ready_anchor_publish_ns"],
                         "NATIVE_FRESH_SYNC" =>
-                            &["reservation_ns", "files_ns", "directory_ns", "registry_wait_ns", "ready_lock_ns", "ready_ns"],
+                            &["reservation_ns", "files_ns", "directory_ns", "registry_wait_ns", "ready_lock_ns", "ready_ns", "ready_reacquire_ns", "ready_finish_ns"],
                         _ => &[],
                     };
                     for (name, value) in fields.filter_map(|field| field.split_once('=')) {
@@ -707,6 +707,7 @@ impl Cluster {
                         "NATIVE_RESERVATION_SYNC_PHASE",
                     "ready_registry_sync_ns" | "ready_anchor_file_ns" | "ready_anchor_publish_ns" =>
                         "NATIVE_READY_SYNC_PHASE",
+                    "ready_reacquire_ns" | "ready_finish_ns" => "NATIVE_REPLICA_READY_FINISH_PHASE",
                     _ => "NATIVE_REPLICA_PHASE",
                 };
                 eprintln!(
