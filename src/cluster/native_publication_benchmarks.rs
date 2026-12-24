@@ -482,7 +482,10 @@ fn measure_concurrent_native_publication() {
             eprintln!("NATIVE_CONCURRENT_PUBLISHER_REPLICA_TIMEOUT ms={millis}");
             Duration::from_millis(millis)
         });
-    let measure_allocations = std::env::var_os("MATRIXOBJECT_NATIVE_MEASURE_CONCURRENT_ALLOCATIONS").is_some();
+    let measure_allocation_phases =
+        std::env::var_os("MATRIXOBJECT_NATIVE_MEASURE_CONCURRENT_ALLOCATION_PHASES").is_some();
+    let measure_allocations = measure_allocation_phases
+        || std::env::var_os("MATRIXOBJECT_NATIVE_MEASURE_CONCURRENT_ALLOCATIONS").is_some();
     let starting_objects = std::env::var("MATRIXOBJECT_NATIVE_CONCURRENT_PREFILL_OBJECTS")
         .map(|value| value.parse::<usize>().expect("invalid concurrent publication prefill count"))
         .unwrap_or(0);
@@ -644,7 +647,7 @@ fn measure_concurrent_native_publication() {
         }
         let started = Instant::now();
         let concurrent_start = (trace_control || trace_routes || trace_mutations).then(clock);
-        let (mut samples, control_samples, allocations) = std::thread::scope(|scope| {
+        let (mut samples, control_samples, allocations, phase_allocations) = std::thread::scope(|scope| {
             let controllers: Vec<_> = controls.into_iter().enumerate().map(|(control, (mut client, key))| {
                 let start_gate = &start_gate;
                 let writers_left = &writers_left;
@@ -672,6 +675,7 @@ fn measure_concurrent_native_publication() {
                 scope.spawn(move || {
                     let mut timings = Vec::with_capacity(PER_CLIENT);
                     let mut allocations = (0, 0);
+                    let mut phase_allocations = [(0, 0); 4];
                     start_gate.wait();
                     for object in 0..PER_CLIENT {
                         let id = writer * PER_CLIENT + object + 1;
@@ -682,11 +686,20 @@ fn measure_concurrent_native_publication() {
                         if measure_allocations {
                             allocation_measurement::start();
                         }
+                        let mut previous = (0, 0);
+                        let mut record_phase = |index: usize, counts: (u64, u64)| {
+                            phase_allocations[index].0 += counts.0 - previous.0;
+                            phase_allocations[index].1 += counts.1 - previous.1;
+                            previous = counts;
+                        };
                         let start = Instant::now();
                         let mut stage = client.begin(
                             "bucket", &key, "writer", nonce, PAYLOAD.len() as u64, None, 120_000,
                         ).unwrap();
                         let begun = trace_publication.then(Instant::now);
+                        if measure_allocation_phases {
+                            record_phase(0, allocation_measurement::snapshot());
+                        }
                         let (owned, allocation_phases) = if trace_publication {
                             let (owned, phases) = client.measure_allocate(
                                 &mut stage, Some("native-group"), PAYLOAD.len() as u64,
@@ -697,6 +710,9 @@ fn measure_concurrent_native_publication() {
                                 .unwrap(), None)
                         };
                         let allocated = trace_publication.then(Instant::now);
+                        if measure_allocation_phases {
+                            record_phase(1, allocation_measurement::snapshot());
+                        }
                         // Member timings are available only for the combined create path.
                         let mut replica_acks = [Duration::ZERO; 3];
                         let write_phases = if trace_publication {
@@ -708,6 +724,9 @@ fn measure_concurrent_native_publication() {
                             [Duration::ZERO; 4]
                         };
                         let written = trace_publication.then(Instant::now);
+                        if measure_allocation_phases {
+                            record_phase(2, allocation_measurement::snapshot());
+                        }
                         let (published, publish_phases) = if trace_publication {
                             let (published, phases) = client.measure_publish(&stage).unwrap();
                             (published, Some(phases))
@@ -717,6 +736,9 @@ fn measure_concurrent_native_publication() {
                         let finished = Instant::now();
                         if measure_allocations {
                             let (calls, bytes) = allocation_measurement::finish();
+                            if measure_allocation_phases {
+                                record_phase(3, (calls, bytes));
+                            }
                             allocations.0 += calls;
                             allocations.1 += bytes;
                         }
@@ -740,19 +762,24 @@ fn measure_concurrent_native_publication() {
                         assert_eq!(published.manifest.length, PAYLOAD.len() as u64);
                     }
                     writers_left.fetch_sub(1, std::sync::atomic::Ordering::Release);
-                    (timings, allocations)
+                    (timings, allocations, phase_allocations)
                 })
             }).collect::<Vec<_>>();
             let mut samples = Vec::with_capacity(width * PER_CLIENT);
             let mut allocations = (0, 0);
+            let mut phase_allocations = [(0, 0); 4];
             for task in requests {
-                let (timings, (calls, bytes)) = task.join().unwrap();
+                let (timings, (calls, bytes), per_phase) = task.join().unwrap();
+                for (total, (calls, requested)) in phase_allocations.iter_mut().zip(per_phase) {
+                    total.0 += calls;
+                    total.1 += requested;
+                }
                 samples.extend(timings);
                 allocations.0 += calls;
                 allocations.1 += bytes;
             }
             let controls = controllers.into_iter().map(|task| task.join().unwrap()).collect::<Vec<_>>();
-            (samples, controls, allocations)
+            (samples, controls, allocations, phase_allocations)
         });
         let elapsed = started.elapsed();
         let after = cluster_write_bytes(&cluster);
@@ -765,6 +792,18 @@ fn measure_concurrent_native_publication() {
                 "NATIVE_CONCURRENT_ALLOC clients={width} corpus={starting_objects} samples={} calls={calls} requested={bytes}",
                 samples.len(),
             );
+        }
+        if measure_allocation_phases {
+            assert_eq!(phase_allocations.iter().map(|counter| counter.0).sum::<u64>(), allocations.0);
+            assert_eq!(phase_allocations.iter().map(|counter| counter.1).sum::<u64>(), allocations.1);
+            for (phase, (calls, requested)) in
+                ["begin", "allocate", "write", "publish"].into_iter().zip(phase_allocations)
+            {
+                eprintln!(
+                    "NATIVE_CONCURRENT_ALLOC_PHASE clients={width} corpus={starting_objects} phase={phase} samples={} calls={calls} requested={requested}",
+                    samples.len(),
+                );
+            }
         }
         if let Some(sample) = block_sample {
             let sectors = sample.written_sectors();

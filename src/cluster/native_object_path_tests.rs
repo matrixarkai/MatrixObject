@@ -62,7 +62,7 @@ pub(crate) mod allocation_measurement {
         COUNTS.set(Some((0, 0)));
     }
 
-    pub(super) fn snapshot() -> (u64, u64) {
+    pub(crate) fn snapshot() -> (u64, u64) {
         COUNTS.get().unwrap_or_default()
     }
 
