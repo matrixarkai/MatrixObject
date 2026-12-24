@@ -68,8 +68,8 @@ scale_pairs=${PRESSURE_SCALE_PAIRS:-2}
 dwell=${MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US:-0}
 comparison_dwell=${PRESSURE_COMPARISON_DWELL_US:-0}
 metadata_wal_fill_size=${PRESSURE_METADATA_WAL_FILL_SIZE:-65536}
-if [[ "$pressure_workers" != 2 && "$pressure_workers" != 4 ]]; then
-    echo 'PRESSURE_WORKERS must be 2 or 4.' >&2
+if [[ "$pressure_workers" != 2 && "$pressure_workers" != 4 && "$pressure_workers" != 8 ]]; then
+    echo 'PRESSURE_WORKERS must be 2, 4, or 8.' >&2
     exit 1
 fi
 if [[ "$scale_pairs" != 2 && "$scale_pairs" != 6 ]]; then
@@ -183,7 +183,7 @@ def write_and_sync(worker):
         fd = stream.fileno()
         os.posix_fallocate(fd, 0, 64 * len(payload))
         start_together.wait()
-        if worker_count == 4:
+        if worker_count > 2:
             time.sleep(worker / rate)
         count = 0
         next_start = time.monotonic()
