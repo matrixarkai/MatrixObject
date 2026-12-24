@@ -705,22 +705,29 @@ fn commit_pipelined_fresh(
     check_replica_health(&mut guard)?;
     drop(guard);
     #[cfg(test)]
-    if trace_durability_start().is_some() {
-        for (request, job) in requests.iter().zip(jobs.iter()) {
-            let (volume, chunk) = (request.volume, request.chunk);
+    let trace = trace_durability_start().map(|finished| {
+        let mut chunks = [((0, 0), std::time::Duration::ZERO); MAX_GROUP_REQUESTS];
+        for ((request, job), sample) in requests.iter().zip(jobs.iter()).zip(chunks.iter_mut()) {
             let pre_apply = job.offered_at.map_or(lock_time, |offered| start.saturating_duration_since(offered));
-            trace_replica_durability((volume, chunk), count, pre_apply, lock_time, start.elapsed(), std::time::Duration::ZERO, true);
-            eprintln!("NATIVE_FRESH_SYNC volume={volume} chunk={chunk} jobs={count} reservation_ns={} files_ns={} directory_ns={} registry_wait_ns=0 ready_lock_ns=0 ready_ns={}", reservation.as_nanos(), files.as_nanos(), directory_time.as_nanos(), ready_time.as_nanos());
-            eprintln!("NATIVE_READY_SYNC volume={volume} chunk={chunk} ready_registry_sync_ns={} ready_anchor_file_ns={} ready_anchor_publish_ns={}", ready_timings.registry.get().as_nanos(), ready_timings.anchor_file.get().as_nanos(), ready_timings.anchor_publish.get().as_nanos());
-            eprintln!("NATIVE_RESERVATION_SYNC volume={volume} chunk={chunk} reservation_registry_wait_ns={} anchor_file_ns={} anchor_publish_ns={}", timings.registry.get().as_nanos(), timings.anchor_file.get().as_nanos(), timings.anchor_publish.get().as_nanos());
+            *sample = ((request.volume, request.chunk), pre_apply);
         }
-    }
+        (chunks, finished.duration_since(start))
+    });
     assert_eq!(reply_scratch.len(), count);
     for (job, reply) in jobs.drain(..).zip(reply_scratch.drain(..)) {
         job.finish(reply.and_then(|reply| {
             crate::cluster::message::check_reply_size(prost::Message::encoded_len(&reply), limit)?;
             Ok(ReplicaReply::LogOp(reply))
         }));
+    }
+    #[cfg(test)]
+    if let Some((chunks, apply)) = trace {
+        for ((volume, chunk), pre_apply) in chunks.into_iter().take(count) {
+            trace_replica_durability((volume, chunk), count, pre_apply, lock_time, apply, std::time::Duration::ZERO, true);
+            eprintln!("NATIVE_FRESH_SYNC volume={volume} chunk={chunk} jobs={count} reservation_ns={} files_ns={} directory_ns={} registry_wait_ns=0 ready_lock_ns=0 ready_ns={}", reservation.as_nanos(), files.as_nanos(), directory_time.as_nanos(), ready_time.as_nanos());
+            eprintln!("NATIVE_READY_SYNC volume={volume} chunk={chunk} ready_registry_sync_ns={} ready_anchor_file_ns={} ready_anchor_publish_ns={}", ready_timings.registry.get().as_nanos(), ready_timings.anchor_file.get().as_nanos(), ready_timings.anchor_publish.get().as_nanos());
+            eprintln!("NATIVE_RESERVATION_SYNC volume={volume} chunk={chunk} reservation_registry_wait_ns={} anchor_file_ns={} anchor_publish_ns={}", timings.registry.get().as_nanos(), timings.anchor_file.get().as_nanos(), timings.anchor_publish.get().as_nanos());
+        }
     }
     Ok(Some(next_reserved))
 }
