@@ -682,13 +682,14 @@ fn commit_pipelined_fresh(
         } else {
             None
         };
-        let (ready, handoff) = match handoff {
+        let (mut ready, handoff) = match handoff {
             Some((sync, count)) => (sync, Some(count)),
             None => (store.prepare_fresh_batch_ready_sync(&batch)?, None),
         };
         drop(guard);
         #[cfg(test)]
         let start = std::time::Instant::now();
+        ready.start_ready_anchor_writeback().map_err(io_error)?;
         let synced = ready.sync_with_timings(#[cfg(test)] Some(&ready_timings));
         #[cfg(test)]
         { ready_time = start.elapsed(); }
