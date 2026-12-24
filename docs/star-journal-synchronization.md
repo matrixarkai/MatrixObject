@@ -193,6 +193,13 @@ dedicated ext4 fixture, and set `MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US` for
 each run. On Linux, `MATRIXOBJECT_NATIVE_TEST_BLOCK_IO=1` enables fixture
 block-device accounting.
 
+Set `MATRIXOBJECT_REPLICA_PIPELINED_FRESH_HANDOFF=true` before starting a
+standalone replica to opt into pipelined fresh sealed writes. The replica can
+persist the current batch's Ready transition and the queued successor's
+reservation in one durable anchor. Acknowledgements for the current batch
+follow durable publication of that anchor. The successor is staged afterward.
+The opt-in is disabled by default.
+
 ## Production replica writer on ext4 fast commit
 
 The Native publication disk pressure workflow supports the

@@ -922,7 +922,6 @@ impl LogChunkStore {
         Ok(self.completing_native_replies.drain(..))
     }
 
-    #[cfg(test)]
     pub(super) fn prepare_fresh_batch_handoff(
         &mut self,
         batch: &PendingFreshBatch,
@@ -955,7 +954,6 @@ impl LogChunkStore {
         result
     }
 
-    #[cfg(test)]
     pub(super) fn finish_fresh_batch_handoff(
         &mut self,
         mut batch: PendingFreshBatch,
@@ -975,6 +973,7 @@ impl LogChunkStore {
             self.completing_native_replies.clear();
             return Err(error);
         }
+        #[cfg(test)]
         if std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_BATCHES").is_some() {
             eprintln!("NATIVE_OWNERSHIP_HANDOFF ready={ready_count} reservations={}", transitions.len() - ready_count);
             if ready_count > 1 {
@@ -999,7 +998,6 @@ impl LogChunkStore {
         result
     }
 
-    #[cfg(test)]
     pub(super) fn stage_handed_off_reservations(&mut self, requests: &[&LogOpRequest]) -> PendingFreshBatch {
         let prepared = std::mem::take(&mut self.completing_native_batch);
         self.stage_reserved_fresh_batch(requests, prepared)
