@@ -193,6 +193,40 @@ dedicated ext4 fixture, and set `MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US` for
 each run. On Linux, `MATRIXOBJECT_NATIVE_TEST_BLOCK_IO=1` enables fixture
 block-device accounting.
 
+## Production replica writer on ext4 fast commit
+
+The Native publication disk pressure workflow supports the
+`ext4-fast-commit` filesystem selection. It compares standard ext4 and ext4
+fast commit on dedicated workload images with ordered data and write barriers
+enabled. Select a separate pressure device so both arms share the same
+background workload. The benchmark uses the production replica writer and
+persistent metadata peer streams in both arms.
+
+The [12-executor run](https://github.com/matrixarkai/MatrixObject/actions/runs/51472163940)
+used four background sync workers, a target of 200 syncs per second, eight
+publishers, and a 64 MiB metadata checkpoint interval. Each measured window
+contained 512 publications. A pair qualified when both windows achieved at
+least 198 syncs per second and differed by at most one sync per second.
+
+| Paired comparison | Qualified pairs | Median p50 change | Median p95 change | Median device-write change |
+| --- | ---: | ---: | ---: | ---: |
+| Standard ext4 to fast commit, 128 starting objects | 6 | −1.57 ms | −2.73 ms | −19.63% |
+| Standard ext4 to fast commit, 16,384 starting objects | 5 | −3.22 ms | −3.52 ms | −22.08% |
+| 128 to 16,384 starting objects on standard ext4 | 5 | +1.61 ms | +0.62 ms | +4.19% |
+| 128 to 16,384 starting objects on fast commit | 6 | +0.41 ms | −0.10 ms | −0.07% |
+
+At 16,384 objects fast commit reduced p50, p95, and device writes in every
+qualified filesystem pair. In the fast-commit scale pairs, p50 changes ranged
+from −3.68 to +0.77 ms and p95 changes from −5.93 to +0.39 ms. The largest
+remaining device-write increase in a fast-commit scale pair was 8.50%.
+
+To reproduce this profile, dispatch the workflow with
+`filesystem=ext4-fast-commit`, `separate_pressure_device=true`,
+`syncs_per_second=200`, `pressure_workers=4`, `scale_pairs=6`, and
+`metadata_checkpoint_profile=server-default`. The result artifact includes
+workload-device counters, pressure windows, and the ext4 fast-commit
+statistics.
+
 ## Warm publication latency across catalog sizes
 
 The optimized metaserver at commit `c0df2cb6` ran against fresh clusters at
