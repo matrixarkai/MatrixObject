@@ -272,6 +272,13 @@ leg() {
     if [[ "$drain" == true ]]; then
         settings+=(MATRIXOBJECT_NATIVE_DRAIN_PREFILL_RESTORE=1)
     fi
+    local -a marker_awk=(awk)
+    local awk_version
+    awk_version=$(awk -W version 2>/dev/null || true)
+    if [[ "$awk_version" == mawk* ]]; then
+        # Read each marker on arrival so device counters bracket publication.
+        marker_awk+=(-W interactive)
+    fi
     local attempt
     for attempt in 1 2 3; do
         # Finish teardown before creating a fresh restore from the same snapshot.
@@ -286,7 +293,7 @@ leg() {
         MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US="$dwell" \
         MATRIXOBJECT_REPLICA_OVERLAP_OWNERSHIP_SYNC="$ownership_overlap" \
         MATRIXOBJECT_TEST_TRACE_REPLICA_DURABILITY=1 \
-        "$executable" "${benchmark_args[@]}" 2>&1 | awk \
+        "$executable" "${benchmark_args[@]}" 2>&1 | "${marker_awk[@]}" \
             -v label="$label" -v device="$device_stats" -v output="$logs/device.log" \
             -v load_device="$load_device_stats" -v load_output="$logs/pressure-device.log" '
         /NATIVE_CONCURRENT_PUBLICATION_(START|END) / {
