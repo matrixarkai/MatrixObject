@@ -12,7 +12,7 @@ on:
         description: Filesystem and pressure profile for replica publication
         default: ext4
         type: choice
-        options: [ext4, ext4-fast-commit, ext4-fast-commit-1k, ext4-fast-commit-1k-heavy, runner-root]
+        options: [ext4, ext4-fast-commit, ext4-fast-commit-1k, ext4-fast-commit-1k-heavy, ext4-fast-commit-1k-heavy-indexed, runner-root]
       pressure_workers:
         description: Concurrent background sync workers sharing the target rate
         default: '2'
@@ -207,6 +207,10 @@ jobs:
           SEPARATE_PRESSURE_DEVICE: ${{ inputs.separate_pressure_device }}
         run: |
           fast_block_size=4096
+          if [[ "$PRESSURE_FILESYSTEM" == ext4-fast-commit-1k-heavy-indexed ]]; then
+            export MATRIXOBJECT_NATIVE_BORROW_ALLOCATION=true
+            PRESSURE_FILESYSTEM=ext4-fast-commit-1k-heavy
+          fi
           if [[ "$PRESSURE_FILESYSTEM" == ext4-fast-commit-1k-heavy ]]; then
             export PRESSURE_SYNC_SIZE_KIB=128
             export MATRIXOBJECT_META_WIDE_RESPONDERS=true

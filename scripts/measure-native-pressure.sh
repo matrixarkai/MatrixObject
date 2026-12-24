@@ -102,6 +102,7 @@ fi
     printf 'trace_replica_create_dispatch=%s\n' "${MATRIXOBJECT_NATIVE_TRACE_REPLICA_CREATE_DISPATCH:-false}"
     printf 'pressure_workers=%s\n' "$pressure_workers"
     printf 'pressure_sync_size_kib=%s\n' "$pressure_sync_size_kib"
+    printf 'native_borrow_allocation=%s\n' "${MATRIXOBJECT_NATIVE_BORROW_ALLOCATION:-false}"
     printf 'scale_pairs=%s\n' "$scale_pairs"
     printf 'compare_metadata_wal_fill=%s\n' "${PRESSURE_COMPARE_METADATA_WAL_FILL:-false}"
     if [[ "${PRESSURE_COMPARE_METADATA_WAL_FILL:-false}" == true ]]; then

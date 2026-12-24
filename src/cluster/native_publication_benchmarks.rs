@@ -473,6 +473,7 @@ fn measure_concurrent_native_publication() {
     const PER_CLIENT: usize = 64;
     const PAYLOAD: [u8; 4096] = [63; 4096];
     let trace_publication = std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_CONCURRENT_PUBLICATION").is_some();
+    let borrow_allocation = std::env::var("MATRIXOBJECT_NATIVE_BORROW_ALLOCATION").as_deref() == Ok("true");
     let trace_durability = std::env::var_os("MATRIXOBJECT_TEST_TRACE_REPLICA_DURABILITY").is_some();
     assert!(!trace_durability || trace_publication, "durability correlation requires client publication tracing");
     let publisher_timeout = std::env::var("MATRIXOBJECT_NATIVE_PUBLISHER_REPLICA_TIMEOUT_MS")
@@ -704,15 +705,18 @@ fn measure_concurrent_native_publication() {
                         if measure_allocation_phases {
                             record_phase(0, allocation_measurement::snapshot());
                         }
-                        let (owned, allocation_phases) = if trace_publication {
-                            let (owned, phases) = client.measure_allocate(
+                        let (index, allocation_phases) = if trace_publication {
+                            let (index, phases) = client.measure_allocate_index(
                                 &mut stage, Some("native-group"), PAYLOAD.len() as u64,
                             ).unwrap();
-                            (owned, Some(phases))
+                            (index, Some(phases))
                         } else {
-                            (client.allocate(&mut stage, "native-group", PAYLOAD.len() as u64)
+                            (client.allocate_index(&mut stage, "native-group", PAYLOAD.len() as u64)
                                 .unwrap(), None)
                         };
+                        let allocation = &stage.chunks[index];
+                        let owned = (!borrow_allocation).then(|| allocation.clone());
+                        let owned = owned.as_ref().unwrap_or(allocation);
                         let allocated = trace_publication.then(Instant::now);
                         if measure_allocation_phases {
                             record_phase(1, allocation_measurement::snapshot());
@@ -721,10 +725,10 @@ fn measure_concurrent_native_publication() {
                         let mut replica_acks = [Duration::ZERO; 3];
                         let write_phases = if trace_publication {
                             client.measure_sealed_chunk_write(
-                                &stage, &owned, &PAYLOAD, attempt, true, Some(&mut replica_acks),
+                                &stage, owned, &PAYLOAD, attempt, true, Some(&mut replica_acks),
                             ).unwrap()
                         } else {
-                            client.write_sealed_chunk(&stage, &owned, &PAYLOAD, attempt).unwrap();
+                            client.write_sealed_chunk(&stage, owned, &PAYLOAD, attempt).unwrap();
                             [Duration::ZERO; 4]
                         };
                         let written = trace_publication.then(Instant::now);

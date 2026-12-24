@@ -694,9 +694,20 @@ impl NativeObjectClient {
         group_id: Option<&str>,
         length: u64,
     ) -> Result<(NativeOwnedChunk, [Duration; 4]), NativeObjectError> {
+        let (index, timings) = self.measure_allocate_index(stage, group_id, length)?;
+        Ok((stage.chunks[index].clone(), timings))
+    }
+
+    #[cfg(all(test, feature = "metadata-consensus"))]
+    pub(crate) fn measure_allocate_index(
+        &mut self,
+        stage: &mut NativeStageHandle,
+        group_id: Option<&str>,
+        length: u64,
+    ) -> Result<(usize, [Duration; 4]), NativeObjectError> {
         let mut timings = [Duration::ZERO; 4];
         let index = self.allocate_inner(stage, group_id, length, Some(&mut timings))?;
-        Ok((stage.chunks[index].clone(), timings))
+        Ok((index, timings))
     }
 
     fn allocate_inner(
