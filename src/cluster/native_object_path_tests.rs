@@ -613,6 +613,8 @@ impl Cluster {
                 let event = line.trim_end_matches(['\r', '\n']);
                 if !(event.starts_with("NATIVE_METADATA_READ_TRACE ")
                     || event.starts_with("NATIVE_METADATA_ROUTE_TRACE ")
+                    || event.starts_with("NATIVE_METADATA_ROUTE_RESPONDER ")
+                    || event.starts_with("NATIVE_METADATA_ROUTE_OUTPUT ")
                     || event.starts_with("NATIVE_METADATA_MUTATION_TRACE ")
                     || event.starts_with("NATIVE_METADATA_SERVER_FRAME ")
                     || event.starts_with("NATIVE_METADATA_SERVER_LOCK ")
