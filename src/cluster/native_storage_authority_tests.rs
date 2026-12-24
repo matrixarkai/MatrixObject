@@ -324,6 +324,49 @@ fn fresh_batch_handoff_makes_only_the_completed_batch_readable() {
     assert_eq!(authority.anchor.sequence, 4);
 }
 
+#[test]
+fn failed_fresh_batch_handoff_recovers_the_prior_reservation() {
+    use super::super::log_op::{LogOpRequest, FLAG_CREATE_SEALED};
+
+    let directory = Directory::new();
+    let mut chunks = store(&directory.0);
+    let root = probe_storage(&mut chunks);
+    let create = |chunk| {
+        let mut request = LogOpRequest::append_published(
+            3, chunk, 1, 9, 0, b"data".to_vec(), [3; 16], 4, [7; 16],
+        ).for_storage(root, [7; 16]);
+        request.flags = FLAG_CREATE_SEALED;
+        request
+    };
+    let current = create(11);
+    let next = create(12);
+    let mut batch = chunks.prepare_fresh_sealed_batch(&[&current]).unwrap().unwrap();
+    batch.sync_files(false).unwrap();
+    sync_directory(&directory.0).unwrap();
+    let (sync, ready_count) = chunks.prepare_fresh_batch_handoff(&batch, &[&next]).unwrap().unwrap();
+
+    let paths = AnchorPaths::new(NativeStorageAuthority::path(&directory.0));
+    let saved_pending = paths.pending.with_extension("fixture-saved");
+    if paths.pending.exists() {
+        std::fs::rename(&paths.pending, &saved_pending).unwrap();
+    }
+    std::fs::create_dir(&paths.pending).unwrap();
+    let synced = sync.sync();
+    assert!(synced.is_err());
+    assert!(chunks.finish_fresh_batch_handoff(batch, ready_count, synced).is_err());
+    std::fs::remove_dir(&paths.pending).unwrap();
+    if saved_pending.exists() {
+        std::fs::rename(saved_pending, &paths.pending).unwrap();
+    }
+    drop(chunks);
+
+    let recovered = NativeStorageAuthority::open(&directory.0).unwrap();
+    assert_eq!(recovered.owners.get(&(3, 11)).unwrap().state, PENDING);
+    assert!(recovered.authorize(3, 11, 1, [7; 16]).is_err());
+    assert!(!recovered.owners.contains_key(&(3, 12)));
+    assert!(!directory.0.join("0000000000000003-000000000000000c.log").exists());
+}
+
 #[cfg(all(target_os = "linux", feature = "metadata-consensus"))]
 #[test]
 fn warmed_fresh_handoff_preparation_uses_no_heap_allocations() {
