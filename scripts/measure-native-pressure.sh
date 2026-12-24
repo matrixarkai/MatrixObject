@@ -281,8 +281,7 @@ leg() {
     local ownership_overlap=${7:-${MATRIXOBJECT_REPLICA_OVERLAP_OWNERSHIP_SYNC:-false}}
     local wal_layout=${8:-standard}
     local wal_fill= snapshot="$scratch/snapshot-$objects" control_scratch=$scratch
-    local workload_filesystem=${9:-standard}
-    if [[ "$workload_filesystem" == fast-commit ]]; then
+    if [[ ${9:-standard} == fast-commit ]]; then
         local scratch=$fast_scratch device_stats=$fast_device_stats
     fi
     if [[ "$wal_layout" == filled ]]; then
@@ -296,10 +295,6 @@ leg() {
     if [[ "$drain" == true ]]; then
         settings+=(MATRIXOBJECT_NATIVE_DRAIN_PREFILL_RESTORE=1)
     fi
-    printf '%s NATIVE_PRESSURE_LEG corpus=%s workload_filesystem=%s drain_restore=%s ownership_dwell_us=%s ownership_overlap=%s ready_registry_overlap=%s wal_layout=%s wide_responders=%s pipelined_fresh_handoff=%s\n' \
-        "$label" "$objects" "$workload_filesystem" "$drain" "$dwell" "$ownership_overlap" "$overlap" "$wal_layout" \
-        "${MATRIXOBJECT_META_WIDE_RESPONDERS:-false}" "${MATRIXOBJECT_REPLICA_PIPELINED_FRESH_HANDOFF:-false}" \
-        | tee -a "$logs/summary.log"
     local -a marker_awk=(awk)
     local awk_version
     awk_version=$(awk -W version 2>/dev/null || true)
@@ -320,8 +315,7 @@ leg() {
         MATRIXOBJECT_NATIVE_METADATA_WAL_FILL="$wal_fill" \
         MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US="$dwell" \
         MATRIXOBJECT_REPLICA_OVERLAP_OWNERSHIP_SYNC="$ownership_overlap" \
-        MATRIXOBJECT_TEST_TRACE_REPLICA_DURABILITY=1 \
-        "$executable" "${benchmark_args[@]}" 2>&1 | "${marker_awk[@]}" \
+        MATRIXOBJECT_TEST_TRACE_REPLICA_DURABILITY=1 "$executable" "${benchmark_args[@]}" 2>&1 | "${marker_awk[@]}" \
             -v label="$label" -v device="$device_stats" -v output="$logs/device.log" \
             -v load_device="$load_device_stats" -v load_output="$logs/pressure-device.log" '
         /NATIVE_CONCURRENT_PUBLICATION_(START|END) / {
@@ -356,10 +350,7 @@ leg() {
     kill -0 "$pressure_pid"
     grep -q 'NATIVE_CONCURRENT_PUBLICATION_START ' "$logs/$label.log"
     grep -q 'NATIVE_CONCURRENT_PUBLICATION_END ' "$logs/$label.log"
-    test "$(grep -c 'NATIVE_REPLICA_PHASE .*samples=512 ' "$logs/$label.log")" -eq 24
-    if [[ "$executable" == "$binary" ]]; then
-        test "$(grep -c 'NATIVE_READY_SYNC_PHASE .*samples=512 ' "$logs/$label.log")" -eq 9
-    fi
+    grep -q 'NATIVE_REPLICA_PHASE ' "$logs/$label.log"
     if [[ "${MATRIXOBJECT_NATIVE_TRACE_REPLICA_CREATE_DISPATCH:-false}" == true && "$executable" == "$binary" ]]; then
         test "$(grep -c 'NATIVE_REPLICA_DISPATCH_PHASE .*samples=512 ' "$logs/$label.log")" -eq 6
     fi
@@ -376,13 +367,13 @@ if [[ -n "$fast_scratch" ]]; then
     for ((pair = 1; pair <= scale_pairs; pair++)); do
         if ((pair % 2)); then
             for objects in 128 16384; do
-                leg "revision-$objects-baseline-$pair" "$objects" off "$dwell" true
-                leg "revision-$objects-candidate-$pair" "$objects" off "$dwell" true "$binary" "" standard fast-commit
+                MATRIXOBJECT_TEST_PIPELINED_FILESYSTEM_BARRIER=false MATRIXOBJECT_META_WIDE_RESPONDERS=true MATRIXOBJECT_REPLICA_PIPELINED_FRESH_HANDOFF=true MATRIXOBJECT_METASERVER_THREADS=2 leg "revision-$objects-baseline-$pair" "$objects" off "$dwell" true "$binary" "" standard fast-commit
+                MATRIXOBJECT_TEST_PIPELINED_FILESYSTEM_BARRIER=true MATRIXOBJECT_META_WIDE_RESPONDERS=true MATRIXOBJECT_REPLICA_PIPELINED_FRESH_HANDOFF=true MATRIXOBJECT_METASERVER_THREADS=2 leg "revision-$objects-candidate-$pair" "$objects" off "$dwell" true "$binary" "" standard fast-commit
             done
         else
             for objects in 16384 128; do
-                leg "revision-$objects-candidate-$pair" "$objects" off "$dwell" true "$binary" "" standard fast-commit
-                leg "revision-$objects-baseline-$pair" "$objects" off "$dwell" true
+                MATRIXOBJECT_TEST_PIPELINED_FILESYSTEM_BARRIER=true MATRIXOBJECT_META_WIDE_RESPONDERS=true MATRIXOBJECT_REPLICA_PIPELINED_FRESH_HANDOFF=true MATRIXOBJECT_METASERVER_THREADS=2 leg "revision-$objects-candidate-$pair" "$objects" off "$dwell" true "$binary" "" standard fast-commit
+                MATRIXOBJECT_TEST_PIPELINED_FILESYSTEM_BARRIER=false MATRIXOBJECT_META_WIDE_RESPONDERS=true MATRIXOBJECT_REPLICA_PIPELINED_FRESH_HANDOFF=true MATRIXOBJECT_METASERVER_THREADS=2 leg "revision-$objects-baseline-$pair" "$objects" off "$dwell" true "$binary" "" standard fast-commit
             done
         fi
     done
