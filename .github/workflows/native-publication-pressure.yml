@@ -17,7 +17,7 @@ on:
         description: Concurrent background sync workers sharing the target rate
         default: '2'
         type: choice
-        options: ['2', '4']
+        options: ['2', '4', '8']
       ownership_dwell_us:
         description: Maximum coalescing wait after a queued fresh create
         default: '0'
