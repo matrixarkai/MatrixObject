@@ -145,6 +145,7 @@ pub struct NativeObjectClient {
     stage_holder_scratch: String,
     stage_nonce_scratch: Vec<u8>,
     extend_replica_scratch: Vec<InitializedReplica>,
+    publish_binding_scratch: Option<InitializedChunk>,
 }
 
 struct PublicationConnections {
@@ -205,6 +206,7 @@ impl NativeObjectClient {
             stage_holder_scratch: String::new(),
             stage_nonce_scratch: Vec::new(),
             extend_replica_scratch: Vec::new(),
+            publish_binding_scratch: None,
         }
     }
     pub fn with_chunk_bytes(mut self, bytes: u64) -> Result<Self, ObjectError> {
@@ -262,7 +264,14 @@ impl NativeObjectClient {
                     command.chunk.unwrap().initialization.unwrap().replicas;
                 command.stage
             }
-            Some(Operation::Publish(command)) => command.stage,
+            Some(Operation::Publish(mut command)) => {
+                if let Some(log) = command.manifest.as_mut().and_then(|manifest| manifest.initialized_log.as_mut()) {
+                    if log.chunks.len() == 1 {
+                        self.publish_binding_scratch = log.chunks.pop();
+                    }
+                }
+                command.stage
+            }
             _ => unreachable!(),
         };
         if let Some(stage) = stage.filter(|stage| stage.holder.len() <= 256) {
@@ -1523,12 +1532,25 @@ impl NativeObjectClient {
             manifest.extents.push(self.complete_chunk(
                 owned, tail, &mut last_route, retain_route, #[cfg(test)] timings.as_deref_mut(),
             )?);
-            manifest
-                .initialized_log
-                .as_mut()
-                .unwrap()
-                .chunks
-                .push(owned.initialization.as_ref().unwrap().clone());
+            let source = owned.initialization.as_ref().unwrap();
+            let binding = if expected_extents == 1 {
+                let mut binding = self.publish_binding_scratch.take().unwrap_or_default();
+                let InitializedChunk { extent_index, chunk_generation, writer_epoch, replicas } = source;
+                binding.extent_index = *extent_index;
+                binding.chunk_generation = *chunk_generation;
+                binding.writer_epoch = *writer_epoch;
+                binding.replicas.resize_with(replicas.len(), InitializedReplica::default);
+                for (target, source) in binding.replicas.iter_mut().zip(replicas) {
+                    let InitializedReplica { member_id, initialization, storage_incarnation } = source;
+                    target.member_id.clone_from(member_id);
+                    target.initialization.clone_from(initialization);
+                    target.storage_incarnation.clone_from(storage_incarnation);
+                }
+                binding
+            } else {
+                source.clone()
+            };
+            manifest.initialized_log.as_mut().unwrap().chunks.push(binding);
         }
         if let Some((base, range)) = replacement {
             manifest.extents.extend_from_slice(&base.extents[range.end..]);
