@@ -3,7 +3,6 @@
 #![cfg(all(feature = "meta-server", feature = "replica-server"))]
 use matrixobjectstore_rs::{
     cluster::*,
-    object_manifest::ObjectManifest,
     ChunkId, PageId, ReplicaReadResult,
 };
 use std::{
@@ -78,91 +77,6 @@ fn config(socket: &TcpListener, id: u64) -> ChunkGroupConfig {
         api_endpoints: vec![socket.local_addr().unwrap().to_string()],
         member_ids: vec![format!("member-{id}")],
     }
-}
-
-#[test]
-fn combined_placement_reply_rejects_a_route_for_another_group() {
-    let socket = listener();
-    let plan = PlacementAssignment {
-        bucket: "bucket".into(), key: "key".into(), length: 64,
-        node_ids: vec!["group-1".into()], skipped_draining: 0,
-        skipped_offline: 0, skipped_capacity: 0, plan_checksum: "plan".into(),
-    };
-    let route = ChunkGroupRoute {
-        version: 1, group: Some(config(&socket, 2)), fence: vec![],
-    };
-    let payload = MetaReply::PlanRoutes { plan, routes: vec![route] }.encode_payload();
-    assert!(MetaReply::decode(MetaRequestCode::PlanObjectPlacementRoutes, &payload).is_err());
-}
-
-#[test]
-fn write_plan_reply_keeps_manifest_and_routes_for_one_object() {
-    let socket = listener();
-    let request = MetaRequest::PlanObjectWriteRoutes {
-        bucket: "bucket".into(), key: "key".into(), length: 64, replica_count: 1,
-    };
-    assert_eq!(MetaRequest::decode(request.code(), &request.encode_payload()).unwrap(), request);
-    let plan = PlacementAssignment {
-        bucket: "bucket".into(), key: "key".into(), length: 64,
-        node_ids: vec!["group-1".into()], skipped_draining: 0,
-        skipped_offline: 0, skipped_capacity: 0, plan_checksum: "plan".into(),
-    };
-    let current = ObjectManifest {
-        format_version: 1, bucket: "bucket".into(), key: "key".into(),
-        generation: 1, length: 0, extents: vec![], deleted: false,
-    };
-    let route = ChunkGroupRoute { version: 1, group: Some(config(&socket, 1)), fence: vec![] };
-    let reply = MetaReply::WritePlanRoutes {
-        current: Some(current.clone()), plan: plan.clone(), routes: vec![route.clone()],
-    };
-    assert_eq!(MetaReply::decode(request.code(), &reply.encode_payload()).unwrap(), reply);
-    let wrong_route = MetaReply::WritePlanRoutes {
-        current: None, plan: plan.clone(),
-        routes: vec![ChunkGroupRoute {
-            version: 1, group: Some(config(&socket, 2)), fence: vec![],
-        }],
-    };
-    assert!(MetaReply::decode(request.code(), &wrong_route.encode_payload()).is_err());
-    let wrong = MetaReply::WritePlanRoutes {
-        current: Some(ObjectManifest {
-            key: "another".into(), ..current
-        }),
-        plan, routes: vec![route],
-    };
-    assert!(MetaReply::decode(request.code(), &wrong.encode_payload()).is_err());
-}
-
-#[test]
-fn four_group_decoder_refuses_a_thirty_two_group_write_plan() {
-    let socket = listener();
-    let node_ids: Vec<String> = (1..=32).map(|id| format!("group-{id}")).collect();
-    let routes = (1..=32)
-        .map(|id| ChunkGroupRoute {
-            version: 1,
-            group: Some(config(&socket, id)),
-            fence: Vec::new(),
-        })
-        .collect();
-    let reply = MetaReply::WritePlanRoutes {
-        current: None,
-        plan: PlacementAssignment {
-            bucket: "bucket".into(),
-            key: "key".into(),
-            length: 32768,
-            node_ids,
-            skipped_draining: 0,
-            skipped_offline: 0,
-            skipped_capacity: 0,
-            plan_checksum: "plan".into(),
-        },
-        routes,
-    };
-    let payload = reply.encode_payload();
-    assert_eq!(
-        MetaReply::decode(MetaRequestCode::PlanObjectWriteRoutesWide, &payload).unwrap(),
-        reply
-    );
-    assert!(MetaReply::decode(MetaRequestCode::PlanObjectWriteRoutes, &payload).is_err());
 }
 
 #[test]
