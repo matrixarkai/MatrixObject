@@ -592,21 +592,45 @@ impl Cluster {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn report_metadata_worker_trace(&self, cohort: &str) {
-        for node in &self.meta {
+    pub(super) fn metadata_trace_offsets(&self) -> Vec<u64> {
+        self.meta.iter().map(|node| {
+            std::fs::metadata(node.root.join("process.stderr")).unwrap().len()
+        }).collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn report_metadata_worker_trace(
+        &self,
+        cohort: &str,
+        offsets: Option<(&[u64], &[u64])>,
+    ) {
+        for (index, node) in self.meta.iter().enumerate() {
             let log = std::fs::read_to_string(node.root.join("process.stderr")).unwrap();
-            for event in log.lines().filter(|line| {
-                line.starts_with("NATIVE_METADATA_READ_TRACE ")
-                    || line.starts_with("NATIVE_METADATA_ROUTE_TRACE ")
-                    || line.starts_with("NATIVE_METADATA_MUTATION_TRACE ")
-                    || line.starts_with("NATIVE_METADATA_SERVER_FRAME ")
-                    || line.starts_with("NATIVE_METADATA_SERVER_LOCK ")
-                    || line.starts_with("NATIVE_METADATA_SERVER_ROUTE_FRAME ")
-                    || line.starts_with("NATIVE_METADATA_SERVER_ROUTE_LOCK ")
-                    || line.starts_with("NATIVE_WORKER_STALL ")
-                    || line.starts_with("NATIVE_CHECKPOINT ")
-            }) {
-                eprintln!("NATIVE_METADATA_WORKER {cohort} node={} {event}", node.id);
+            let mut next_offset = 0;
+            for line in log.split_inclusive('\n') {
+                let start = next_offset;
+                next_offset += line.len() as u64;
+                let event = line.trim_end_matches(['\r', '\n']);
+                if !(event.starts_with("NATIVE_METADATA_READ_TRACE ")
+                    || event.starts_with("NATIVE_METADATA_ROUTE_TRACE ")
+                    || event.starts_with("NATIVE_METADATA_MUTATION_TRACE ")
+                    || event.starts_with("NATIVE_METADATA_SERVER_FRAME ")
+                    || event.starts_with("NATIVE_METADATA_SERVER_LOCK ")
+                    || event.starts_with("NATIVE_METADATA_SERVER_ROUTE_FRAME ")
+                    || event.starts_with("NATIVE_METADATA_SERVER_ROUTE_LOCK ")
+                    || event.starts_with("NATIVE_WORKER_STALL ")
+                    || event.starts_with("NATIVE_CHECKPOINT "))
+                {
+                    continue;
+                }
+                let scope = match offsets {
+                    Some((before, after)) if before[index] <= start && next_offset <= after[index] => {
+                        " in_publication_window=true"
+                    }
+                    Some(_) => " in_publication_window=false",
+                    None => "",
+                };
+                eprintln!("NATIVE_METADATA_WORKER {cohort} node={} {event}{scope}", node.id);
             }
         }
     }

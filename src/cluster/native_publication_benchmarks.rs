@@ -355,7 +355,7 @@ fn measure_native_publication_during_repair() {
             }
         }
         if trace_checkpoints {
-            cluster.report_metadata_worker_trace(&format!("repair_corpus={corpus}"));
+            cluster.report_metadata_worker_trace(&format!("repair_corpus={corpus}"), None);
         }
         if trace_durability {
             cluster.report_replica_durability_trace(corpus, &durability_tails, None);
@@ -642,11 +642,13 @@ fn measure_concurrent_native_publication() {
         let ownership_offsets = cluster.ownership_group_offsets();
         let block_sample = cluster.sample_block_writes();
         let before = cluster_write_bytes(&cluster);
+        let trace_metadata = trace_control || trace_routes || trace_mutations;
+        let metadata_offsets = trace_metadata.then(|| cluster.metadata_trace_offsets());
         if trace_publication {
             eprintln!("NATIVE_CONCURRENT_PUBLICATION_START clients={width}");
         }
         let started = Instant::now();
-        let concurrent_start = (trace_control || trace_routes || trace_mutations).then(clock);
+        let concurrent_start = trace_metadata.then(clock);
         let (mut samples, control_samples, allocations, phase_allocations) = std::thread::scope(|scope| {
             let controllers: Vec<_> = controls.into_iter().enumerate().map(|(control, (mut client, key))| {
                 let start_gate = &start_gate;
@@ -786,6 +788,7 @@ fn measure_concurrent_native_publication() {
         if trace_publication {
             eprintln!("NATIVE_CONCURRENT_PUBLICATION_END clients={width}");
         }
+        let metadata_end_offsets = trace_metadata.then(|| cluster.metadata_trace_offsets());
         if measure_allocations {
             let (calls, bytes) = allocations;
             eprintln!(
@@ -819,7 +822,10 @@ fn measure_concurrent_native_publication() {
                 "NATIVE_METADATA_WINDOW clients={width} mode=concurrent start_ns={start} end_ns={}",
                 clock(),
             );
-            cluster.report_metadata_worker_trace(&format!("clients={width}"));
+            cluster.report_metadata_worker_trace(
+                &format!("clients={width}"),
+                metadata_offsets.as_deref().zip(metadata_end_offsets.as_deref()),
+            );
         }
         for (control, samples) in control_samples.into_iter().enumerate() {
             report_control(control, "concurrent", samples);
