@@ -12,6 +12,7 @@ use super::native_storage_authority::{FileSync, OwnerState, PendingOwnershipSync
 use crate::log_chunk::{LogChunk, LogChunkOpenMode, LogError, RecordCache};
 use crate::ObjectError;
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU64;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -31,11 +32,15 @@ pub const DEFAULT_RECORD_CACHE_BYTES: usize = 64 * 1024 * 1024;
 /// when it is sealed, and a writer that sees this asks again.
 pub const TAIL_BUDGET_MESSAGE: &str = "too many log chunk tails are open on this replica; retry";
 
+struct OpenChunk {
+    chunk: LogChunk,
+    sealed_age: Option<NonZeroU64>,
+}
+
 pub struct LogChunkStore {
     dir: Arc<Path>,
-    chunks: BTreeMap<(u64, u64), LogChunk>,
-    /// Recency indexes for sealed handles only, ordered by age and by chunk.
-    used: BTreeMap<(u64, u64), u64>,
+    chunks: BTreeMap<(u64, u64), OpenChunk>,
+    /// Sealed handles ordered by eviction age.
     sealed_by_age: BTreeSet<(u64, (u64, u64))>,
     tick: u64,
     max_sealed_open: usize,
@@ -236,7 +241,6 @@ impl LogChunkStore {
             dir: Arc::from(dir),
             directory_lock: None,
             chunks: BTreeMap::new(),
-            used: BTreeMap::new(),
             sealed_by_age: BTreeSet::new(),
             tick: 0,
             max_sealed_open: max_sealed_open.max(1),
@@ -310,21 +314,15 @@ impl LogChunkStore {
     }
 
     fn touch_sealed(&mut self, key: (u64, u64), insert_missing: bool) {
-        use std::collections::btree_map::Entry;
-
-        match self.used.entry(key) {
-            // The newest handle already has the desired eviction priority.
-            Entry::Occupied(entry) if *entry.get() == self.tick => return,
-            Entry::Occupied(mut entry) => {
-                self.tick += 1;
-                let previous = entry.insert(self.tick);
-                self.sealed_by_age.remove(&(previous, key));
-            }
-            Entry::Vacant(entry) if insert_missing => {
-                self.tick += 1;
-                entry.insert(self.tick);
-            }
-            Entry::Vacant(_) => return,
+        let opened = self.chunks.get_mut(&key).expect("touched chunk is open");
+        let previous = opened.sealed_age.map(NonZeroU64::get);
+        if previous == Some(self.tick) || (previous.is_none() && !insert_missing) {
+            return;
+        }
+        self.tick = self.tick.checked_add(1).expect("sealed handle age overflow");
+        opened.sealed_age = NonZeroU64::new(self.tick);
+        if let Some(previous) = previous {
+            self.sealed_by_age.remove(&(previous, key));
         }
         self.sealed_by_age.insert((self.tick, key));
     }
@@ -344,7 +342,6 @@ impl LogChunkStore {
         };
         self.sealed_by_age.remove(&(age, key));
         self.chunks.remove(&key);
-        self.used.remove(&key);
         true
     }
     /// Close sealed chunks, least recently used first, until no more than the limit are open (or
@@ -403,10 +400,10 @@ impl LogChunkStore {
             })?;
 
         let key = (owner.volume, owner.chunk);
-        self.chunks.remove(&key);
+        let age = self.chunks.remove(&key).and_then(|opened| opened.sealed_age);
         self.dirty.retain(|dirty| *dirty != key);
-        if let Some(age) = self.used.remove(&key) {
-            self.sealed_by_age.remove(&(age, key));
+        if let Some(age) = age {
+            self.sealed_by_age.remove(&(age.get(), key));
         }
         if let Err(error) = std::fs::remove_file(path) {
             if error.kind() != std::io::ErrorKind::NotFound {
@@ -524,7 +521,7 @@ impl LogChunkStore {
                 // a tail keeps all its bytes: the budget refuses, and nothing is closed for it
                 return Err(ObjectError::PreconditionFailed(TAIL_BUDGET_MESSAGE.into()));
             }
-            self.chunks.insert(key, opened);
+            self.chunks.insert(key, OpenChunk { chunk: opened, sealed_age: None });
             if sealed {
                 self.touch_sealed(key, true);
                 self.trim_sealed(Some(key));
@@ -533,7 +530,7 @@ impl LogChunkStore {
             self.touch_sealed(key, false);
         }
         self.claim_directory()?;
-        let chunk = self.chunks.get_mut(&key).expect("opened log chunk exists");
+        let chunk = &mut self.chunks.get_mut(&key).expect("opened log chunk exists").chunk;
         if chunk.generation() != request.generation {
             return Err(ObjectError::PreconditionFailed(
                 "log chunk request names another generation".into(),
@@ -577,7 +574,10 @@ impl LogChunkStore {
         mut take: impl FnMut(PendingSync),
     ) -> Result<(), ObjectError> {
         for key in self.dirty.drain(..) {
-            if let Some(chunk) = self.chunks.get(&key).filter(|chunk| chunk.needs_sync()) {
+            if let Some(chunk) = self.chunks.get(&key)
+                .map(|opened| &opened.chunk)
+                .filter(|chunk| chunk.needs_sync())
+            {
                 let (file, length) = chunk.shared_sync_handle();
                 let ownership = self.directory_lock.as_ref().ok_or_else(|| {
                     ObjectError::Corruption("dirty log chunk has no directory owner".into())
@@ -597,8 +597,8 @@ impl LogChunkStore {
 
     pub fn note_synced(&mut self, done: &[PendingSync]) {
         for one in done {
-            if let Some(chunk) = self.chunks.get_mut(&one.key) {
-                chunk.note_synced_file(one.position, one.length);
+            if let Some(opened) = self.chunks.get_mut(&one.key) {
+                opened.chunk.note_synced_file(one.position, one.length);
                 self.commits += 1;
             }
         }
@@ -841,7 +841,7 @@ impl LogChunkStore {
         self.completing_native_replies = replies;
         let mut files = std::mem::take(&mut self.native_batch_syncs);
         for &(key, _) in &prepared {
-            let chunk = self.chunks.get(&key).expect("a staged sealed chunk is open");
+            let chunk = &self.chunks.get(&key).expect("a staged sealed chunk is open").chunk;
             let (file, length) = chunk.shared_sync_handle();
             files.push(PendingSync {
                 key,
@@ -1037,8 +1037,9 @@ impl LogChunkStore {
         let mut dirtied = false;
         let reply = self.apply_inner(request, commit, &mut dirtied, initialization, complete_owner);
         if request.seals_chunk()
-            && !self.used.contains_key(&key)
-            && self.chunks.get(&key).is_some_and(|chunk| chunk.sealed().is_some())
+            && self.chunks.get(&key).is_some_and(|opened| {
+                opened.sealed_age.is_none() && opened.chunk.sealed().is_some()
+            })
         {
             self.touch_sealed(key, true);
         }
@@ -1225,7 +1226,7 @@ impl LogChunkStore {
             let wanted =
                 (request.length as u64).min((if request.version >= 3 { reply.published_length } else { durable }).saturating_sub(request.offset)) as usize;
             let mut data = Vec::new();
-            let chunk = self.chunks.get(&key).expect("the chunk was opened above");
+            let chunk = &self.chunks.get(&key).expect("the chunk was opened above").chunk;
             if wanted != 0 || request.version < 3 {
                 chunk.read_into(request.offset, wanted, &mut self.cache, &mut data).map_err(to_object_error)?;
             }
