@@ -174,6 +174,9 @@ scratch = Path(sys.argv[1])
 rate = int(sys.argv[2])
 worker_count = int(sys.argv[3])
 interval = worker_count / rate
+# Hosted publication windows can be shorter than two sixteen-sync blocks
+# with eight workers. Preserve the existing cadence for the other profiles.
+logging_stride = 4 if worker_count == 8 else 16
 start_together = threading.Barrier(worker_count, timeout=20)
 log_lock = threading.Lock()
 
@@ -206,7 +209,7 @@ def write_and_sync(worker):
             total_io += io_time
             worst_lateness = max(worst_lateness, started - next_start)
             count += 1
-            if count == 1 or count % 16 == 0:
+            if count == 1 or count % logging_stride == 0:
                 with log_lock:
                     print(f"{time.monotonic():.6f} worker={worker} completed={count}")
                     print(f"PRESSURE_TIMING timestamp={finished:.6f} worker={worker} samples={samples} "
