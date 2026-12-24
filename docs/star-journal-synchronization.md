@@ -200,6 +200,19 @@ reservation in one durable anchor. Acknowledgements for the current batch
 follow durable publication of that anchor. The successor is staged afterward.
 The opt-in is disabled by default.
 
+With pipelined handoff enabled, set
+`MATRIXOBJECT_REPLICA_EARLY_READY_ANCHOR_WRITEBACK=true` to start writeback for the
+reusable spare anchor before the blocking ownership registry sync on Linux.
+The replica still waits for the registry and spare anchor to sync before
+publishing the anchor and acknowledging the batch. Early writeback defaults
+to off.
+
+In the local fast-commit comparison at 16,384 objects, the opt-in lowered
+median paired p50 by 8.7 ms and p95 by 7.7 ms, while workload-device writes
+increased 3.3%. Latency improved in four of five pressure-matched pairs
+and rose in one. See [the writeback comparison](https://github.com/matrixarkai/MatrixObject/pull/1173)
+for the workload settings and recovery tests.
+
 ## Production replica writer on ext4 fast commit
 
 The Native publication disk pressure workflow supports the
