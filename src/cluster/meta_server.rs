@@ -695,6 +695,14 @@ impl MetaNodeServer {
         } else {
             responders
         };
+        #[cfg(all(test, feature = "metadata-consensus"))]
+        let responders = if node.consensus.is_some()
+            && std::env::var("MATRIXOBJECT_TEST_METADATA_WIDE_RESPONDERS").as_deref() == Ok("true")
+        {
+            (8 / worker_threads).clamp(1, 4)
+        } else {
+            responders
+        };
         drop(node);
         let dispatch = super::connections::Dispatch::new(
             worker_threads,
