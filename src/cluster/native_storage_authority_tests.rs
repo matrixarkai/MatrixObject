@@ -325,6 +325,41 @@ fn fresh_batch_handoff_makes_only_the_completed_batch_readable() {
 }
 
 #[test]
+fn fresh_batch_handoff_restarts_before_staging_the_successor() {
+    use super::super::log_op::{LogOpRequest, FLAG_CREATE_SEALED};
+
+    let directory = Directory::new();
+    let mut chunks = store(&directory.0);
+    let root = probe_storage(&mut chunks);
+    let create = |chunk| {
+        let mut request = LogOpRequest::append_published(
+            3, chunk, 1, 9, 0, b"data".to_vec(), [3; 16], 4, [7; 16],
+        ).for_storage(root, [7; 16]);
+        request.flags = FLAG_CREATE_SEALED;
+        request
+    };
+    let current = create(11);
+    let successor = create(12);
+    let mut batch = chunks.prepare_fresh_sealed_batch(&[&current]).unwrap().unwrap();
+    batch.sync_files(false).unwrap();
+    sync_directory(&directory.0).unwrap();
+    let (sync, ready) = chunks.prepare_fresh_batch_handoff(&batch, &[&successor]).unwrap().unwrap();
+    let mut replies = chunks.finish_fresh_batch_handoff(batch, ready, sync.sync()).unwrap();
+    assert!(replies.next().unwrap().unwrap().sealed);
+    assert!(replies.next().is_none());
+    drop(replies);
+    drop(chunks);
+
+    let mut reopened = store(&directory.0);
+    let probe = |chunk| LogOpRequest::publication_probe(3, chunk, 1)
+        .for_storage(root, [7; 16]);
+    assert!(reopened.apply(&probe(11)).unwrap().sealed);
+    assert!(reopened.apply(&probe(12)).is_err());
+    assert!(reopened.apply(&successor).unwrap().sealed);
+    assert!(reopened.apply(&probe(12)).unwrap().sealed);
+}
+
+#[test]
 fn failed_fresh_batch_handoff_recovers_the_prior_reservation() {
     use super::super::log_op::{LogOpRequest, FLAG_CREATE_SEALED};
 
