@@ -622,8 +622,19 @@ impl NativeObjectClient {
         group_id: &str,
         length: u64,
     ) -> Result<NativeOwnedChunk, NativeObjectError> {
-        let index = self.allocate_inner(stage, Some(group_id), length, #[cfg(test)] None)?;
+        let index = self.allocate_index(stage, group_id, length)?;
         Ok(stage.chunks[index].clone())
+    }
+
+    /// Allocate in the named group and return the index in `stage.chunks`.
+    /// Borrow that entry while writing to avoid cloning the allocation.
+    pub fn allocate_index(
+        &mut self,
+        stage: &mut NativeStageHandle,
+        group_id: &str,
+        length: u64,
+    ) -> Result<usize, NativeObjectError> {
+        self.allocate_inner(stage, Some(group_id), length, #[cfg(test)] None)
     }
 
     /// Select an eligible native chunk group using quorum-confirmed metadata.
@@ -632,8 +643,17 @@ impl NativeObjectClient {
         stage: &mut NativeStageHandle,
         length: u64,
     ) -> Result<NativeOwnedChunk, NativeObjectError> {
-        let index = self.allocate_inner(stage, None, length, #[cfg(test)] None)?;
+        let index = self.allocate_placed_index(stage, length)?;
         Ok(stage.chunks[index].clone())
+    }
+
+    /// Select an eligible group and return the allocated entry's index in `stage.chunks`.
+    pub fn allocate_placed_index(
+        &mut self,
+        stage: &mut NativeStageHandle,
+        length: u64,
+    ) -> Result<usize, NativeObjectError> {
+        self.allocate_inner(stage, None, length, #[cfg(test)] None)
     }
 
     fn placed_group(
