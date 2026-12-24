@@ -343,134 +343,24 @@ leg() {
         "$logs/$label.log" | tee -a "$logs/summary.log"
 }
 
-if [[ -n "$fast_scratch" ]]; then
-    export MATRIXOBJECT_RAFT_STREAMS=1
-    for ((pair = 1; pair <= scale_pairs; pair++)); do
-        if ((pair % 2)); then
-            for objects in 128 16384; do
-                leg "revision-$objects-baseline-$pair" "$objects" off "$dwell" true
-                leg "revision-$objects-candidate-$pair" "$objects" off "$dwell" true "$binary" "" standard fast-commit
-            done
-        else
-            for objects in 16384 128; do
-                leg "revision-$objects-candidate-$pair" "$objects" off "$dwell" true "$binary" "" standard fast-commit
-                leg "revision-$objects-baseline-$pair" "$objects" off "$dwell" true
-            done
-        fi
-    done
-    report_pressure_windows
-    exit 0
+if [[ -z "$baseline_binary" || -n "$fast_scratch" ]]; then
+    echo 'This revision comparison requires two executables and standard ext4.' >&2
+    exit 1
 fi
 
-leg fixed-off-1 16384 off
-leg fixed-on-1 16384 on
-leg fixed-on-2 16384 on
-leg fixed-off-2 16384 off
 for ((pair = 1; pair <= scale_pairs; pair++)); do
     if ((pair % 2)); then
-        leg "scale-small-$pair" 128 on
-        leg "scale-large-$pair" 16384 on
+        for objects in 128 16384; do
+            leg "revision-$objects-baseline-$pair" "$objects" on "$dwell" true "$baseline_binary"
+            leg "revision-$objects-candidate-$pair" "$objects" on "$dwell" true "$binary"
+        done
     else
-        leg "scale-large-$pair" 16384 on
-        leg "scale-small-$pair" 128 on
+        for objects in 16384 128; do
+            leg "revision-$objects-candidate-$pair" "$objects" on "$dwell" true "$binary"
+            leg "revision-$objects-baseline-$pair" "$objects" on "$dwell" true "$baseline_binary"
+        done
     fi
 done
 
-if [[ "$dwell" != "$comparison_dwell" ]]; then
-    comparison_label=reference
-    if [[ "$comparison_dwell" == 0 ]]; then
-        comparison_label=off
-    fi
-    # Complete both corpus sizes for each pair before moving to the next pair.
-    for ((pair = 1; pair <= scale_pairs; pair++)); do
-        if ((pair % 2)); then
-            corpora=(128 16384)
-        else
-            corpora=(16384 128)
-        fi
-        for objects in "${corpora[@]}"; do
-            if ((pair % 2)); then
-                leg "dwell-$objects-$comparison_label-$pair" "$objects" on "$comparison_dwell"
-                leg "dwell-$objects-on-$pair" "$objects" on "$dwell"
-            else
-                leg "dwell-$objects-on-$pair" "$objects" on "$dwell"
-                leg "dwell-$objects-$comparison_label-$pair" "$objects" on "$comparison_dwell"
-            fi
-        done
-    done
-fi
-
-if [[ "${PRESSURE_DRAIN_RESTORE:-false}" == true ]]; then
-    leg drain-off-1 16384 on "$dwell" false
-    leg drain-on-1 16384 on "$dwell" true
-    leg drain-on-2 16384 on "$dwell" true
-    leg drain-off-2 16384 on "$dwell" false
-fi
-
-if [[ "${PRESSURE_COMPARE_LAST_FILE_SYNC:-false}" == true ]]; then
-    for ((pair = 1; pair <= scale_pairs; pair++)); do
-        if ((pair % 2)); then
-            corpora=(128 16384)
-            modes=(false true)
-        else
-            corpora=(16384 128)
-            modes=(true false)
-        fi
-        for objects in "${corpora[@]}"; do
-            for last_file_overlap in "${modes[@]}"; do
-                MATRIXOBJECT_REPLICA_OVERLAP_LAST_FILE="$last_file_overlap" \
-                    leg "last-file-$objects-$last_file_overlap-$pair" "$objects" on "$dwell" true
-            done
-        done
-    done
-fi
-
-if [[ "${PRESSURE_COMPARE_REGISTRY_FIRST:-false}" == true ]]; then
-    for ((pair = 1; pair <= scale_pairs; pair++)); do
-        if ((pair % 2)); then
-            corpora=(128 16384)
-            modes=(false true)
-        else
-            corpora=(16384 128)
-            modes=(true false)
-        fi
-        for objects in "${corpora[@]}"; do
-            for registry_first in "${modes[@]}"; do
-                MATRIXOBJECT_REPLICA_READY_REGISTRY_FIRST="$registry_first" \
-                    leg "registry-first-$objects-$registry_first-$pair" "$objects" on "$dwell" true
-            done
-        done
-    done
-fi
-
-if [[ "${PRESSURE_COMPARE_OWNERSHIP_SYNC:-false}" == true ]]; then
-    for objects in 128 16384; do
-        leg "ownership-$objects-off-1" "$objects" on "$dwell" true "$binary" false
-        leg "ownership-$objects-on-1" "$objects" on "$dwell" true "$binary" true
-        leg "ownership-$objects-on-2" "$objects" on "$dwell" true "$binary" true
-        leg "ownership-$objects-off-2" "$objects" on "$dwell" true "$binary" false
-    done
-fi
-
-if [[ "${PRESSURE_COMPARE_METADATA_WAL_FILL:-false}" == true ]]; then
-    for objects in 128 16384; do
-        leg "wal-$objects-off-1" "$objects" on "$dwell" true "$binary"
-        leg "wal-$objects-on-1" "$objects" on "$dwell" true "$binary" '' filled
-        leg "wal-$objects-on-2" "$objects" on "$dwell" true "$binary" '' filled
-        leg "wal-$objects-off-2" "$objects" on "$dwell" true "$binary"
-    done
-fi
-
-if [[ -n "$baseline_binary" ]]; then
-    for objects in 128 16384; do
-        leg "revision-$objects-baseline-1" "$objects" on "$dwell" true "$baseline_binary"
-        leg "revision-$objects-candidate-1" "$objects" on "$dwell" true
-        leg "revision-$objects-candidate-2" "$objects" on "$dwell" true
-        leg "revision-$objects-baseline-2" "$objects" on "$dwell" true "$baseline_binary"
-    done
-fi
-
-# Allow the pressure counters to produce samples after the final timing marker.
 sleep 1
-
 report_pressure_windows
