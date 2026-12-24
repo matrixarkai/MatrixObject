@@ -9,8 +9,13 @@ pressure_pid=
 fast_scratch=
 fast_device_stats=
 report_pressure_windows() {
+    local pressure_device="$logs/pressure-device.log"
+    local inputs=("$logs/device.log" "$logs/pressure.log")
+    if [[ -s "$pressure_device" ]]; then
+        inputs+=("$pressure_device")
+    fi
     awk -v target_rate="$PRESSURE_RATE" -v expected_workers="$pressure_workers" \
-        -f scripts/measure-native-pressure-windows.awk "$logs/device.log" "$logs/pressure.log" |
+        -v pressure_device="$pressure_device" -f scripts/measure-native-pressure-windows.awk "${inputs[@]}" |
         tee -a "$logs/summary.log"
 }
 cleanup() {
