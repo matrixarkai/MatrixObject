@@ -874,7 +874,6 @@ impl NativeStorageAuthority {
         Ok(pending)
     }
 
-    #[cfg(test)]
     pub(super) fn prepare_fresh_handoff_sync(
         &mut self,
         transitions: &[((u64, u64), OwnerState)],

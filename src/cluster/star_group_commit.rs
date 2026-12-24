@@ -452,8 +452,7 @@ fn run(
     writer: Arc<Mutex<()>>,
     max_payload_bytes: usize,
 ) {
-    #[cfg(test)]
-    if std::env::var("MATRIXOBJECT_TEST_FRESH_ANCHOR_HANDOFF").as_deref() == Ok("true") {
+    if std::env::var("MATRIXOBJECT_REPLICA_PIPELINED_FRESH_HANDOFF").as_deref() == Ok("true") {
         return run_pipelined_fresh(receiver, replica, writer, max_payload_bytes);
     }
     let mut pending = None;
@@ -518,7 +517,6 @@ fn run(
     }
 }
 
-#[cfg(test)]
 fn run_pipelined_fresh(
     receiver: Receiver<Job>,
     replica: Arc<Mutex<NodeReplica>>,
@@ -538,14 +536,36 @@ fn run_pipelined_fresh(
             };
             jobs.push(first);
         }
+        #[cfg(test)]
         let queue_trace = jobs.first().and_then(|first| {
             let offered = first.offered_at?;
             let op = first.request.as_ref().and_then(fresh_create)?;
-            let locking = std::time::Instant::now();
-            Some(((op.volume, op.chunk), locking.saturating_duration_since(offered), locking))
+            let dequeued = std::time::Instant::now();
+            Some(((op.volume, op.chunk), dequeued.saturating_duration_since(offered), dequeued))
         });
-        let Ok(turn) = writer.lock() else { return };
-        let queue_trace = queue_trace.map(|(chunk, queued, locking)| (chunk, queued, locking.elapsed()));
+        if !reserved && pending.is_none() {
+            pending = jobs[0].coalescing_deadline.and_then(|deadline| {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    None
+                } else {
+                    receiver.recv_timeout(remaining).ok()
+                }
+            });
+        }
+        #[cfg(test)]
+        let queue_trace = queue_trace.map(|(chunk, queued, dequeued)| {
+            let locking = std::time::Instant::now();
+            (chunk, queued, locking.duration_since(dequeued), locking)
+        });
+        let Ok(turn) = writer.lock() else {
+            if let Ok(guard) = replica.lock() {
+                guard.health.fail();
+            }
+            return;
+        };
+        #[cfg(test)]
+        let queue_trace = queue_trace.map(|(chunk, queued, dwell, locking)| (chunk, queued, dwell, locking.elapsed()));
         match commit_pipelined_fresh(&replica, &mut jobs, &mut next, &receiver, &mut pending, reserved, limit, &mut reply_scratch) {
             Ok(Some(next_reserved)) => {
                 reserved = next_reserved;
@@ -564,17 +584,19 @@ fn run_pipelined_fresh(
                 return;
             }
         }
+        // Reserved successor jobs still hold their offers, preventing an inline
+        // writer from taking the replica between these two batches.
         drop(turn);
-        if let Some(((volume, chunk), queued, writer_wait)) = queue_trace {
+        #[cfg(test)]
+        if let Some(((volume, chunk), queued, dwell, writer_wait)) = queue_trace {
             eprintln!(
-                "NATIVE_REPLICA_QUEUE volume={volume} chunk={chunk} queued_ns={} batching_ns=0 writer_wait_ns={}",
-                queued.as_nanos(), writer_wait.as_nanos(),
+                "NATIVE_REPLICA_QUEUE volume={volume} chunk={chunk} queued_ns={} batching_ns={} writer_wait_ns={}",
+                queued.as_nanos(), dwell.as_nanos(), writer_wait.as_nanos(),
             );
         }
     }
 }
 
-#[cfg(test)]
 fn commit_pipelined_fresh(
     replica: &Mutex<NodeReplica>,
     jobs: &mut Vec<Job>,
@@ -587,8 +609,10 @@ fn commit_pipelined_fresh(
 ) -> Result<Option<bool>, ObjectError> {
     let lock = || replica.lock().map_err(|_| ObjectError::Corruption("replica state lock is poisoned".into()));
     let io_error = |error: std::io::Error| ObjectError::Corruption(error.to_string());
+    #[cfg(test)]
     let locking = std::time::Instant::now();
     let mut guard = lock()?;
+    #[cfg(test)]
     let lock_time = locking.elapsed();
     if !reserved {
         *pending = collect_ready(receiver, pending.take(), jobs, limit);
@@ -601,7 +625,9 @@ fn commit_pipelined_fresh(
         return Ok(None);
     }
     check_replica_health(&mut guard)?;
+    #[cfg(test)]
     let timings = OwnershipSyncTimings::default();
+    #[cfg(test)]
     let start = std::time::Instant::now();
     let mut batch = if reserved {
         guard.log_chunks.as_mut().unwrap().stage_handed_off_reservations(requests)
@@ -610,26 +636,35 @@ fn commit_pipelined_fresh(
             return Ok(None);
         };
         drop(guard);
-        let synced = reservation.sync_with_timings(Some(&timings));
+        let synced = reservation.sync_with_timings(#[cfg(test)] Some(&timings));
         guard = lock()?;
         check_replica_health(&mut guard)?;
         guard.log_chunks.as_mut().unwrap().finish_fresh_batch_reservations(requests, synced)?
     };
+    #[cfg(test)]
     let reservation = start.elapsed();
+    #[cfg(test)]
     let ready_timings = OwnershipSyncTimings::default();
+    #[cfg(test)]
     let mut files = std::time::Duration::ZERO;
+    #[cfg(test)]
     let mut directory_time = std::time::Duration::ZERO;
+    #[cfg(test)]
     let mut ready_time = std::time::Duration::ZERO;
     let mut next_reserved = false;
     let replies = if batch.needs_directory_sync() {
         let directory = guard.log_chunks.as_ref().unwrap().fresh_batch_directory();
         drop(guard);
+        #[cfg(test)]
         let start = std::time::Instant::now();
         batch.sync_files(false)?;
-        files = start.elapsed();
+        #[cfg(test)]
+        { files = start.elapsed(); }
+        #[cfg(test)]
         let start = std::time::Instant::now();
         crate::log_chunk::sync_log_directory(&directory).map_err(io_error)?;
-        directory_time = start.elapsed();
+        #[cfg(test)]
+        { directory_time = start.elapsed(); }
         if let Some(first) = pending.take().or_else(|| receiver.try_recv().ok()) {
             next.push(first);
             *pending = collect_ready(receiver, None, next, limit);
@@ -647,10 +682,13 @@ fn commit_pipelined_fresh(
             None => (store.prepare_fresh_batch_ready_sync(&batch)?, None),
         };
         drop(guard);
+        #[cfg(test)]
         let start = std::time::Instant::now();
-        let synced = ready.sync_with_timings(Some(&ready_timings));
-        ready_time = start.elapsed();
+        let synced = ready.sync_with_timings(#[cfg(test)] Some(&ready_timings));
+        #[cfg(test)]
+        { ready_time = start.elapsed(); }
         guard = lock()?;
+        check_replica_health(&mut guard)?;
         let store = guard.log_chunks.as_mut().unwrap();
         if let Some(count) = handoff {
             let replies = store.finish_fresh_batch_handoff(batch, count, synced)?;
@@ -666,6 +704,7 @@ fn commit_pipelined_fresh(
     reply_scratch.extend(replies);
     check_replica_health(&mut guard)?;
     drop(guard);
+    #[cfg(test)]
     if trace_durability_start().is_some() {
         for (request, job) in requests.iter().zip(jobs.iter()) {
             let (volume, chunk) = (request.volume, request.chunk);
@@ -686,7 +725,6 @@ fn commit_pipelined_fresh(
     Ok(Some(next_reserved))
 }
 
-#[cfg(test)]
 fn fresh_batch_requests(jobs: &[Job]) -> Option<[&crate::cluster::log_op::LogOpRequest; MAX_GROUP_REQUESTS]> {
     let first = fresh_create(jobs.first()?.request.as_ref()?)?;
     let mut requests = [first; MAX_GROUP_REQUESTS];
