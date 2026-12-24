@@ -193,6 +193,8 @@ def write_and_sync(worker):
         worst_lateness = 0.0
         while True:
             started = time.monotonic()
+            if samples == 0:
+                block_started = started
             offset = count % 64 * len(payload)
             if os.pwrite(fd, payload, offset) != len(payload):
                 raise OSError("short pressure write")
@@ -209,7 +211,7 @@ def write_and_sync(worker):
                     print(f"{time.monotonic():.6f} worker={worker} completed={count}")
                     print(f"PRESSURE_TIMING timestamp={finished:.6f} worker={worker} samples={samples} "
                           f"mean_io_ms={1000 * total_io / samples:.3f} max_io_ms={1000 * worst_io:.3f} "
-                          f"max_start_late_ms={1000 * worst_lateness:.3f}")
+                          f"max_start_late_ms={1000 * worst_lateness:.3f} block_start={block_started:.6f}")
                 samples = 0
                 worst_io = total_io = worst_lateness = 0.0
             # Preserve the schedule across ordinary wakeup delay. After an
