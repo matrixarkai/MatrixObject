@@ -53,7 +53,7 @@ use replica_health::{ReplicaHealth, Used};
 use super::replica_journal::ReplicaJournal;
 use super::replica_journal_backend::ReplicaJournalBackend;
 use super::replica_segmented_journal::SegmentedReplicaJournal;
-use crate::cluster::message::{encode_reply, ReplicaReply, ReplicaRequest};
+use crate::cluster::message::{encode_checked_reply, ReplicaReply, ReplicaRequest};
 use crate::cluster::wire::{RequestCode, StatusCode, MAX_PAYLOAD_BYTES};
 use crate::{MatrixReplicaService, ObjectError};
 
@@ -965,11 +965,8 @@ fn encode_frame_result(
     counters: &NodeCounters,
     max_payload_bytes: usize,
 ) -> Vec<u8> {
-    match result.and_then(|reply| {
-        crate::cluster::message::check_reply_size(reply.payload_len(), max_payload_bytes)?;
-        Ok(reply)
-    }) {
-        Ok(reply) => encode_reply(&reply),
+    match result.and_then(|reply| encode_checked_reply(&reply, max_payload_bytes)) {
+        Ok(frame) => frame,
         Err(err) => {
             counters.failures.fetch_add(1, Ordering::Relaxed);
             crate::cluster::message::encode_bounded_failure(
