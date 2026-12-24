@@ -88,20 +88,8 @@ pub enum MetaRequestCode {
     ChunkCatalog = 80,
     ReadChunkRoute = 81,
     ReadChunkRoutes = 82,
-    /// Read a manifest and its first four group routes at one metadata barrier.
-    ReadManifestRoutes = 83,
-    /// Choose up to four data groups and read their routes at one metadata barrier.
-    PlanObjectPlacementRoutes = 84,
-    /// Read the current manifest, placement plan, and routes together.
-    PlanObjectWriteRoutes = 85,
-    /// Read up to 32 manifests and their routes at one metadata barrier.
-    ReadManifestRoutesBatch = 86,
     /// Read up to eight data-group routes at one metadata barrier.
     ReadChunkRoutesWide = 87,
-    /// Read the current manifest and an eight-group write plan at one metadata barrier.
-    PlanObjectWriteRoutesWide = 88,
-    /// Read a manifest and its first eight group routes at one metadata barrier.
-    ReadManifestRoutesWide = 89,
     /// List a bounded page of quorum-confirmed chunk routes.
     ListChunkRoutes = 90,
     ListManifests = 91,
@@ -113,9 +101,6 @@ pub enum MetaRequestCode {
     PublishChunkManifest = 98,
     /// Read the chunk manifest of one object from the committed state.
     ReadChunkManifest = 99,
-    /// Read the extents of a manifest that overlap one byte range, its cached digest, and the
-    /// routes of the groups those extents name, at one metadata barrier.
-    ReadManifestRange = 100,
     /// List a page of the chunk manifest catalog.
     ListChunkManifests = 101,
     NativeObject = 102,
@@ -148,20 +133,13 @@ impl MetaRequestCode {
             80 => Some(MetaRequestCode::ChunkCatalog),
             81 => Some(MetaRequestCode::ReadChunkRoute),
             82 => Some(MetaRequestCode::ReadChunkRoutes),
-            83 => Some(MetaRequestCode::ReadManifestRoutes),
-            84 => Some(MetaRequestCode::PlanObjectPlacementRoutes),
-            85 => Some(MetaRequestCode::PlanObjectWriteRoutes),
-            86 => Some(MetaRequestCode::ReadManifestRoutesBatch),
             87 => Some(MetaRequestCode::ReadChunkRoutesWide),
-            88 => Some(MetaRequestCode::PlanObjectWriteRoutesWide),
-            89 => Some(MetaRequestCode::ReadManifestRoutesWide),
             90 => Some(MetaRequestCode::ListChunkRoutes),
             91 => Some(MetaRequestCode::ListManifests),
             96 => Some(MetaRequestCode::Features),
             97 => Some(MetaRequestCode::LogChunk),
             98 => Some(MetaRequestCode::PublishChunkManifest),
             99 => Some(MetaRequestCode::ReadChunkManifest),
-            100 => Some(MetaRequestCode::ReadManifestRange),
             101 => Some(MetaRequestCode::ListChunkManifests),
             102 => Some(MetaRequestCode::NativeObject),
             _ => None,
@@ -190,13 +168,7 @@ impl MetaRequestCode {
             MetaRequestCode::ChunkCatalog,
             MetaRequestCode::ReadChunkRoute,
             MetaRequestCode::ReadChunkRoutes,
-            MetaRequestCode::ReadManifestRoutes,
-            MetaRequestCode::PlanObjectPlacementRoutes,
-            MetaRequestCode::PlanObjectWriteRoutes,
-            MetaRequestCode::ReadManifestRoutesBatch,
             MetaRequestCode::ReadChunkRoutesWide,
-            MetaRequestCode::PlanObjectWriteRoutesWide,
-            MetaRequestCode::ReadManifestRoutesWide,
             MetaRequestCode::ListChunkRoutes,
             MetaRequestCode::ListManifests,
             MetaRequestCode::Features,
@@ -204,7 +176,6 @@ impl MetaRequestCode {
             MetaRequestCode::NativeObject,
             MetaRequestCode::PublishChunkManifest,
             MetaRequestCode::ReadChunkManifest,
-            MetaRequestCode::ReadManifestRange,
             MetaRequestCode::ListChunkManifests,
         ]
     }

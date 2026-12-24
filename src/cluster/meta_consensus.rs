@@ -968,10 +968,6 @@ fn read_only(request: &MetaRequest) -> bool {
         MetaRequest::LogChunk(command) => command.is_read(),
         MetaRequest::NativeObject(command) => command.is_read(),
         MetaRequest::ReadManifest { .. }
-        | MetaRequest::ReadManifestRoutes { .. }
-        | MetaRequest::ReadManifestRoutesWide { .. }
-        | MetaRequest::ReadManifestRoutesBatch { .. }
-        | MetaRequest::ReadManifestRange { .. }
         | MetaRequest::ListRootNodes
         | MetaRequest::ReadChunkGroup { .. }
         | MetaRequest::ReadChunkRoute { .. }
@@ -982,9 +978,6 @@ fn read_only(request: &MetaRequest) -> bool {
         | MetaRequest::ReadChunkManifest { .. }
         | MetaRequest::ListChunkManifests(_)
         | MetaRequest::PlanObjectPlacement { .. }
-        | MetaRequest::PlanObjectPlacementRoutes { .. }
-        | MetaRequest::PlanObjectWriteRoutes { .. }
-        | MetaRequest::PlanObjectWriteRoutesWide { .. }
         | MetaRequest::ReadObjectRootPlacement { .. }
         | MetaRequest::GroupIdentity
         | MetaRequest::Ping => true,

@@ -230,24 +230,6 @@ pub enum MetaRequest {
         bucket: String,
         key: String,
     },
-    ReadManifestRoutes {
-        bucket: String,
-        key: String,
-    },
-    ReadManifestRoutesWide {
-        bucket: String,
-        key: String,
-    },
-    ReadManifestRoutesBatch {
-        objects: Vec<(String, String)>,
-    },
-    /// The extents overlapping `offset..offset + length`, the cached digest, and their routes.
-    ReadManifestRange {
-        bucket: String,
-        key: String,
-        offset: u64,
-        length: u64,
-    },
     PublishManifest {
         outcome: crate::object_manifest::ManifestOutcome,
         update_time_ms: u64,
@@ -295,24 +277,6 @@ pub enum MetaRequest {
         length: u64,
         replica_count: u64,
     },
-    PlanObjectPlacementRoutes {
-        bucket: String,
-        key: String,
-        length: u64,
-        replica_count: u64,
-    },
-    PlanObjectWriteRoutes {
-        bucket: String,
-        key: String,
-        length: u64,
-        replica_count: u64,
-    },
-    PlanObjectWriteRoutesWide {
-        bucket: String,
-        key: String,
-        length: u64,
-        replica_count: u64,
-    },
     CommitObjectPlacement {
         placement: CommittedPlacement,
         expected_plan_checksum: String,
@@ -329,10 +293,6 @@ impl MetaRequest {
         match self {
             MetaRequest::AllocateObjectPages { .. } => MetaRequestCode::AllocateObjectPages,
             MetaRequest::ReadManifest { .. } => MetaRequestCode::ReadManifest,
-            MetaRequest::ReadManifestRoutes { .. } => MetaRequestCode::ReadManifestRoutes,
-            MetaRequest::ReadManifestRoutesWide { .. } => MetaRequestCode::ReadManifestRoutesWide,
-            MetaRequest::ReadManifestRoutesBatch { .. } => MetaRequestCode::ReadManifestRoutesBatch,
-            MetaRequest::ReadManifestRange { .. } => MetaRequestCode::ReadManifestRange,
             MetaRequest::PublishManifest { .. } => MetaRequestCode::PublishManifest,
             MetaRequest::Membership(_) => MetaRequestCode::Membership,
             MetaRequest::ChunkCatalog(_) => MetaRequestCode::ChunkCatalog,
@@ -357,9 +317,6 @@ impl MetaRequest {
             MetaRequest::ListRootNodes => MetaRequestCode::ListRootNodes,
             MetaRequest::ReadChunkGroup { .. } => MetaRequestCode::ReadChunkGroup,
             MetaRequest::PlanObjectPlacement { .. } => MetaRequestCode::PlanObjectPlacement,
-            MetaRequest::PlanObjectPlacementRoutes { .. } => MetaRequestCode::PlanObjectPlacementRoutes,
-            MetaRequest::PlanObjectWriteRoutes { .. } => MetaRequestCode::PlanObjectWriteRoutes,
-            MetaRequest::PlanObjectWriteRoutesWide { .. } => MetaRequestCode::PlanObjectWriteRoutesWide,
             MetaRequest::CommitObjectPlacement { .. } => MetaRequestCode::CommitObjectPlacement,
             MetaRequest::CommitObjectPlacementIfCurrent { .. } => {
                 MetaRequestCode::CommitObjectPlacementIfCurrent
@@ -380,31 +337,13 @@ impl MetaRequest {
                 .encode_to_vec();
             }
             MetaRequest::ReadManifest { bucket, key }
-            | MetaRequest::ReadChunkManifest { bucket, key }
-            | MetaRequest::ReadManifestRoutes { bucket, key }
-            | MetaRequest::ReadManifestRoutesWide { bucket, key } => {
+            | MetaRequest::ReadChunkManifest { bucket, key } => {
                 return super::conditional_requests::ManifestRead {
                     version: 1,
                     bucket: bucket.clone(),
                     key: key.clone(),
                 }
                 .encode_to_vec();
-            }
-            MetaRequest::ReadManifestRange { bucket, key, offset, length } => {
-                return manifest_range_read::ManifestRangeRead::new(bucket, key, *offset, *length)
-                    .encode_to_vec();
-            }
-            MetaRequest::ReadManifestRoutesBatch { objects } => {
-                return super::conditional_requests::ManifestReads {
-                    version: 1,
-                    reads: objects.iter().map(|(bucket, key)| {
-                        super::conditional_requests::ManifestRead {
-                            version: 1,
-                            bucket: bucket.clone(),
-                            key: key.clone(),
-                        }
-                    }).collect(),
-                }.encode_to_vec();
             }
             MetaRequest::PublishManifest {
                 outcome,
@@ -497,21 +436,6 @@ impl MetaRequest {
             }
             MetaRequest::ListRootNodes | MetaRequest::Ping => {}
             MetaRequest::PlanObjectPlacement {
-                bucket,
-                key,
-                length,
-                replica_count,
-            } | MetaRequest::PlanObjectPlacementRoutes {
-                bucket,
-                key,
-                length,
-                replica_count,
-            } | MetaRequest::PlanObjectWriteRoutes {
-                bucket,
-                key,
-                length,
-                replica_count,
-            } | MetaRequest::PlanObjectWriteRoutesWide {
                 bucket,
                 key,
                 length,
@@ -619,8 +543,7 @@ impl MetaRequest {
                 page_count: value.page_count,
             });
         }
-        if matches!(code, MetaRequestCode::ReadManifest | MetaRequestCode::ReadManifestRoutes
-            | MetaRequestCode::ReadManifestRoutesWide) {
+        if code == MetaRequestCode::ReadManifest {
             if payload.len() > 8192 {
                 return Err(ObjectError::Corruption(
                     "manifest read exceeds bound".into(),
@@ -635,47 +558,7 @@ impl MetaRequest {
             }
             crate::validate_bucket(&value.bucket)?;
             crate::validate_key(&value.key)?;
-            return Ok(match code {
-                MetaRequestCode::ReadManifestRoutes => Self::ReadManifestRoutes {
-                    bucket: value.bucket, key: value.key,
-                },
-                MetaRequestCode::ReadManifestRoutesWide => Self::ReadManifestRoutesWide {
-                    bucket: value.bucket, key: value.key,
-                },
-                _ => Self::ReadManifest { bucket: value.bucket, key: value.key },
-            });
-        }
-        if code == MetaRequestCode::ReadManifestRange {
-            let value = manifest_range_read::ManifestRangeRead::decode(payload)?;
-            return Ok(Self::ReadManifestRange {
-                bucket: value.bucket, key: value.key, offset: value.offset, length: value.length,
-            });
-        }
-        if code == MetaRequestCode::ReadManifestRoutesBatch {
-            if payload.len() > 256 * 1024 {
-                return Err(ObjectError::Corruption(
-                    "manifest route batch request exceeds bound".into(),
-                ));
-            }
-            let value: super::conditional_requests::ManifestReads =
-                super::conditional_requests::decode(payload)?;
-            if value.version != 1 || value.reads.is_empty() || value.reads.len() > 32 {
-                return Err(ObjectError::InvalidArgument(
-                    "invalid manifest route batch request".into(),
-                ));
-            }
-            let mut objects = Vec::with_capacity(value.reads.len());
-            for read in value.reads {
-                if read.version != 1 {
-                    return Err(ObjectError::Corruption(
-                        "manifest route batch entry version mismatch".into(),
-                    ));
-                }
-                crate::validate_bucket(&read.bucket)?;
-                crate::validate_key(&read.key)?;
-                objects.push((read.bucket, read.key));
-            }
-            return Ok(Self::ReadManifestRoutesBatch { objects });
+            return Ok(Self::ReadManifest { bucket: value.bucket, key: value.key });
         }
         if code == MetaRequestCode::PublishChunkManifest {
             if payload.len() > 2 * 1024 * 1024 + 256 {
@@ -742,10 +625,6 @@ impl MetaRequest {
             | MetaRequestCode::ReportChunkNode
             | MetaRequestCode::AllocateObjectPages
             | MetaRequestCode::ReadManifest
-            | MetaRequestCode::ReadManifestRoutes
-            | MetaRequestCode::ReadManifestRoutesWide
-            | MetaRequestCode::ReadManifestRoutesBatch
-            | MetaRequestCode::ReadManifestRange
             | MetaRequestCode::PublishManifest
             | MetaRequestCode::PublishChunkManifest
             | MetaRequestCode::ReadChunkManifest
@@ -775,23 +654,13 @@ impl MetaRequest {
                 now_ms: cursor.take_u64()?,
             },
             MetaRequestCode::ListRootNodes => MetaRequest::ListRootNodes,
-            MetaRequestCode::PlanObjectPlacement | MetaRequestCode::PlanObjectPlacementRoutes
-            | MetaRequestCode::PlanObjectWriteRoutes
-            | MetaRequestCode::PlanObjectWriteRoutesWide => {
+            MetaRequestCode::PlanObjectPlacement => {
                 let bucket = cursor.take_str()?;
                 let key = cursor.take_str()?;
                 let length = cursor.take_u64()?;
                 let replica_count = cursor.take_u64()?;
-                if code == MetaRequestCode::PlanObjectWriteRoutesWide {
-                    MetaRequest::PlanObjectWriteRoutesWide { bucket, key, length, replica_count }
-                } else if code == MetaRequestCode::PlanObjectWriteRoutes {
-                    MetaRequest::PlanObjectWriteRoutes { bucket, key, length, replica_count }
-                } else if code == MetaRequestCode::PlanObjectPlacementRoutes {
-                    MetaRequest::PlanObjectPlacementRoutes { bucket, key, length, replica_count }
-                } else {
-                    MetaRequest::PlanObjectPlacement { bucket, key, length, replica_count }
-                }
-            },
+                MetaRequest::PlanObjectPlacement { bucket, key, length, replica_count }
+            }
             MetaRequestCode::CommitObjectPlacement => MetaRequest::CommitObjectPlacement {
                 placement: take_placement(&mut cursor)?,
                 expected_plan_checksum: cursor.take_str()?,
@@ -814,101 +683,6 @@ impl MetaRequest {
     }
 }
 
-#[path = "manifest_route_encoding.rs"]
-mod manifest_route_encoding;
-
-#[path = "manifest_range_read.rs"]
-mod manifest_range_read;
-pub use manifest_range_read::ManifestRangeEntry;
-
-#[derive(Clone, PartialEq, Message)]
-struct ManifestRoutesPayload {
-    #[prost(uint32, tag = "1")]
-    version: u32,
-    #[prost(message, optional, tag = "2")]
-    manifest: Option<crate::object_manifest::ObjectManifest>,
-    #[prost(message, repeated, tag = "3")]
-    routes: Vec<super::ChunkGroupRoute>,
-    #[prost(uint64, tag = "4")]
-    publication_fence: u64,
-}
-
-#[derive(Clone, PartialEq, Message)]
-struct ManifestRoutesBatchPayload {
-    #[prost(uint32, tag = "1")]
-    version: u32,
-    #[prost(message, repeated, tag = "2")]
-    objects: Vec<ManifestRoutesPayload>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ManifestRouteEntry {
-    /// Nonzero requires a leased read of this exact generation before payload I/O.
-    pub publication_fence: u64,
-    pub manifest: crate::object_manifest::ObjectManifest,
-    pub routes: Vec<super::ChunkGroupRoute>,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-struct PlanRoutesPayload {
-    #[prost(uint32, tag = "1")]
-    version: u32,
-    #[prost(bytes, tag = "2")]
-    plan: Vec<u8>,
-    #[prost(message, repeated, tag = "3")]
-    routes: Vec<super::ChunkGroupRoute>,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-struct WritePlanRoutesPayload {
-    #[prost(uint32, tag = "1")]
-    version: u32,
-    #[prost(bytes, tag = "2")]
-    plan: Vec<u8>,
-    #[prost(message, repeated, tag = "3")]
-    routes: Vec<super::ChunkGroupRoute>,
-    #[prost(message, optional, tag = "4")]
-    current: Option<crate::object_manifest::ObjectManifest>,
-}
-
-pub(super) const MAX_PLAN_ROUTE_REPLY_BYTES: usize = 4 * 65536 + 8192;
-
-pub(super) const MAX_MANIFEST_ROUTE_REPLY_BYTES: usize =
-    1024 * 1024 + 4 * 65536 + 256;
-
-pub(super) const MAX_MANIFEST_ROUTE_WIDE_REPLY_BYTES: usize =
-    1024 * 1024 + 8 * 65536 + 256;
-
-pub(super) const MAX_WRITE_PLAN_REPLY_BYTES: usize = super::MAX_PAYLOAD_BYTES;
-
-pub(super) fn manifest_route_names(
-    manifest: &crate::object_manifest::ObjectManifest,
-    max_routes: usize,
-) -> Vec<String> {
-    manifest.extents.iter().map(|extent| extent.group.as_str())
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter().take(max_routes).map(str::to_owned).collect()
-}
-
-fn validate_manifest_route_payload(
-    value: ManifestRoutesPayload,
-    max_routes: usize,
-) -> Result<ManifestRouteEntry, ObjectError> {
-    let manifest = value.manifest.ok_or_else(||
-        ObjectError::Corruption("manifest route reply missing manifest".into()))?;
-    manifest.validate()?;
-    let names = manifest_route_names(&manifest, max_routes);
-    if !matches!((value.version, value.publication_fence), (1, 0) | (2, 1..)) || value.routes.len() > max_routes
-        || value.routes.iter().any(|route| route.membership_fence().is_err())
-        || (!value.routes.is_empty() && names.len() != value.routes.len())
-        || value.routes.iter().zip(&names).any(|(route, name)|
-            route.group.as_ref().is_none_or(|group| &group.placement_id != name))
-    {
-        return Err(ObjectError::Corruption("invalid manifest route reply".into()));
-    }
-    Ok(ManifestRouteEntry { manifest, routes: value.routes, publication_fence: value.publication_fence })
-}
-
 /// Reply contents, including a pre-admission leader-routing response.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MetaReply {
@@ -921,25 +695,6 @@ pub enum MetaReply {
     Membership(super::MembershipStatus),
     ObjectPages(crate::object_manifest::ObjectPageAllocation),
     Manifest(crate::object_manifest::ObjectManifest),
-    ManifestRoutes {
-        publication_fence: u64,
-        manifest: crate::object_manifest::ObjectManifest,
-        routes: Vec<super::ChunkGroupRoute>,
-    },
-    ManifestRoutesBatch {
-        objects: Vec<ManifestRouteEntry>,
-    },
-    /// The answer to a ranged manifest read.
-    ManifestRange(ManifestRangeEntry),
-    PlanRoutes {
-        plan: PlacementAssignment,
-        routes: Vec<super::ChunkGroupRoute>,
-    },
-    WritePlanRoutes {
-        current: Option<crate::object_manifest::ObjectManifest>,
-        plan: PlacementAssignment,
-        routes: Vec<super::ChunkGroupRoute>,
-    },
     GroupIdentity(super::MetaGroupIdentity),
     ChunkGroup(super::ChunkGroupConfig),
     ChunkRoute(super::ChunkGroupRoute),
@@ -999,17 +754,6 @@ impl MetaReply {
             }),
             Self::ObjectPages(value) => value.encoded_len(),
             Self::Manifest(value) => value.encoded_len(),
-            Self::ManifestRoutes { manifest, routes, publication_fence } =>
-                manifest_route_encoding::single_len(manifest, routes, *publication_fence),
-            Self::ManifestRoutesBatch { objects } => manifest_route_encoding::batch_len(objects),
-            Self::ManifestRange(entry) => entry.encoded_len(),
-            Self::PlanRoutes { plan, routes } => PlanRoutesPayload {
-                version: 1, plan: Self::Plan(plan.clone()).encode_payload(), routes: routes.clone(),
-            }.encoded_len(),
-            Self::WritePlanRoutes { current, plan, routes } => WritePlanRoutesPayload {
-                version: 1, plan: Self::Plan(plan.clone()).encode_payload(),
-                routes: routes.clone(), current: current.clone(),
-            }.encoded_len(),
             Self::Expired { .. } => 8,
             Self::Plan(plan) => 52usize
                 .saturating_add(plan.bucket.len())
@@ -1026,18 +770,6 @@ impl MetaReply {
         match self {
             MetaReply::ObjectPages(value) => return value.encode_to_vec(),
             MetaReply::Manifest(value) => return value.encode_to_vec(),
-            MetaReply::ManifestRoutes { manifest, routes, publication_fence } =>
-                return manifest_route_encoding::encode_single(manifest, routes, *publication_fence),
-            MetaReply::ManifestRoutesBatch { objects } =>
-                return manifest_route_encoding::encode_batch(objects),
-            MetaReply::ManifestRange(entry) => return entry.encode(),
-            MetaReply::PlanRoutes { plan, routes } => return PlanRoutesPayload {
-                version: 1, plan: MetaReply::Plan(plan.clone()).encode_payload(), routes: routes.clone(),
-            }.encode_to_vec(),
-            MetaReply::WritePlanRoutes { current, plan, routes } => return WritePlanRoutesPayload {
-                version: 1, plan: MetaReply::Plan(plan.clone()).encode_payload(),
-                routes: routes.clone(), current: current.clone(),
-            }.encode_to_vec(),
             MetaReply::Membership(value) => return value.encode_to_vec(),
             MetaReply::NotLeader => {}
             MetaReply::GroupIdentity(identity) => return identity.encode_to_vec(),
@@ -1134,96 +866,6 @@ impl MetaReply {
             value.validate()?;
             return Ok(Self::Manifest(value));
         }
-        if matches!(code, MetaRequestCode::ReadManifestRoutes | MetaRequestCode::ReadManifestRoutesWide) {
-            let max_bytes = if code == MetaRequestCode::ReadManifestRoutesWide {
-                MAX_MANIFEST_ROUTE_WIDE_REPLY_BYTES
-            } else {
-                MAX_MANIFEST_ROUTE_REPLY_BYTES
-            };
-            if payload.len() > max_bytes {
-                return Err(ObjectError::Corruption("manifest route reply exceeds bound".into()));
-            }
-            let value: ManifestRoutesPayload = super::conditional_requests::decode(payload)?;
-            let max_routes = if code == MetaRequestCode::ReadManifestRoutesWide { 8 } else { 4 };
-            let object = validate_manifest_route_payload(value, max_routes)?;
-            return Ok(Self::ManifestRoutes {
-                manifest: object.manifest,
-                routes: object.routes,
-                publication_fence: object.publication_fence,
-            });
-        }
-        if code == MetaRequestCode::ReadManifestRange {
-            return Ok(Self::ManifestRange(manifest_range_read::ManifestRangeEntry::decode(payload)?));
-        }
-        if code == MetaRequestCode::ReadManifestRoutesBatch {
-            if payload.len() > super::MAX_PAYLOAD_BYTES {
-                return Err(ObjectError::Corruption(
-                    "manifest route batch reply exceeds bound".into(),
-                ));
-            }
-            let value: ManifestRoutesBatchPayload =
-                super::conditional_requests::decode(payload)?;
-            if value.version != 1 || value.objects.is_empty() || value.objects.len() > 32
-                || value.objects.iter().any(|entry| entry.publication_fence != value.objects[0].publication_fence) {
-                return Err(ObjectError::Corruption(
-                    "invalid manifest route batch reply".into(),
-                ));
-            }
-            let objects = value.objects.into_iter()
-                .map(|value| validate_manifest_route_payload(value, 4))
-                .collect::<Result<Vec<_>, _>>()?;
-            return Ok(Self::ManifestRoutesBatch { objects });
-        }
-        if code == MetaRequestCode::PlanObjectPlacementRoutes {
-            if payload.len() > MAX_PLAN_ROUTE_REPLY_BYTES {
-                return Err(ObjectError::Corruption("plan route reply exceeds bound".into()));
-            }
-            let value: PlanRoutesPayload = super::conditional_requests::decode(payload)?;
-            if value.version != 1 || value.encode_to_vec() != payload || value.routes.len() > 4 {
-                return Err(ObjectError::Corruption("invalid plan route reply".into()));
-            }
-            let plan = match Self::decode(MetaRequestCode::PlanObjectPlacement, &value.plan)? {
-                Self::Plan(plan) => plan,
-                _ => unreachable!(),
-            };
-            if plan.node_ids.len() != value.routes.len()
-                || value.routes.iter().zip(&plan.node_ids).any(|(route, id)|
-                    route.group.as_ref().is_none_or(|group| &group.placement_id != id)
-                    || route.membership_fence().is_err()) {
-                return Err(ObjectError::Corruption("plan routes do not match selected groups".into()));
-            }
-            return Ok(Self::PlanRoutes { plan, routes: value.routes });
-        }
-        if matches!(code, MetaRequestCode::PlanObjectWriteRoutes | MetaRequestCode::PlanObjectWriteRoutesWide) {
-            if payload.len() > MAX_WRITE_PLAN_REPLY_BYTES {
-                return Err(ObjectError::Corruption("write plan reply exceeds bound".into()));
-            }
-            let value: WritePlanRoutesPayload = super::conditional_requests::decode(payload)?;
-            let max_routes = if code == MetaRequestCode::PlanObjectWriteRoutesWide { 32 } else { 4 };
-            if value.version != 1 || value.encode_to_vec() != payload || value.routes.len() > max_routes {
-                return Err(ObjectError::Corruption("invalid write plan reply".into()));
-            }
-            let plan = match Self::decode(MetaRequestCode::PlanObjectPlacement, &value.plan)? {
-                Self::Plan(plan) => plan,
-                _ => unreachable!(),
-            };
-            if plan.node_ids.len() != value.routes.len()
-                || value.routes.iter().zip(&plan.node_ids).any(|(route, id)|
-                    route.group.as_ref().is_none_or(|group| &group.placement_id != id)
-                    || route.membership_fence().is_err()) {
-                return Err(ObjectError::Corruption("write plan routes do not match selected groups".into()));
-            }
-            if let Some(current) = &value.current {
-                current.validate()?;
-                if current.bucket != plan.bucket || current.key != plan.key {
-                    return Err(ObjectError::Corruption("write plan manifest names another object".into()));
-                }
-            }
-            return Ok(Self::WritePlanRoutes {
-                current: value.current, plan, routes: value.routes,
-            });
-        }
-
         if code == MetaRequestCode::GroupIdentity {
             if payload.len() > 16384 {
                 return Err(ObjectError::Corruption(
@@ -1283,15 +925,8 @@ impl MetaReply {
             MetaRequestCode::Membership
             | MetaRequestCode::AllocateObjectPages
             | MetaRequestCode::ReadManifest
-            | MetaRequestCode::ReadManifestRoutes
-            | MetaRequestCode::ReadManifestRoutesWide
-            | MetaRequestCode::ReadManifestRoutesBatch
-            | MetaRequestCode::ReadManifestRange
             | MetaRequestCode::PublishManifest
             | MetaRequestCode::ReadChunkGroup
-            | MetaRequestCode::PlanObjectPlacementRoutes
-            | MetaRequestCode::PlanObjectWriteRoutes
-            | MetaRequestCode::PlanObjectWriteRoutesWide
             | MetaRequestCode::ReadChunkRoute
             | MetaRequestCode::ReadChunkRoutes
             | MetaRequestCode::ReadChunkRoutesWide
@@ -1564,24 +1199,6 @@ pub fn encode_meta_reply(reply: &MetaReply) -> Vec<u8> {
         MetaReply::ChunkRoutePage(page) => return encode_protobuf_success_frame(page),
         _ => {}
     }
-    let manifest_length = match reply {
-        MetaReply::ManifestRoutes { manifest, routes, publication_fence } =>
-            Some(manifest_route_encoding::single_len(manifest, routes, *publication_fence)),
-        MetaReply::ManifestRoutesBatch { objects } => Some(manifest_route_encoding::batch_len(objects)),
-        _ => None,
-    };
-    if let Some(length) = manifest_length {
-        let mut frame = Vec::with_capacity(crate::cluster::wire::HEADER_BYTES + length);
-        crate::cluster::wire::put_header(&mut frame, StatusCode::Ok as u8, length);
-        match reply {
-            MetaReply::ManifestRoutes { manifest, routes, publication_fence } =>
-                manifest_route_encoding::write_single(manifest, routes, *publication_fence, &mut frame),
-            MetaReply::ManifestRoutesBatch { objects } =>
-                manifest_route_encoding::write_batch(objects, &mut frame),
-            _ => unreachable!(),
-        }
-        return frame;
-    }
     let payload = reply.encode_payload();
     let mut frame = Vec::with_capacity(crate::cluster::wire::HEADER_BYTES + payload.len());
     let status = if matches!(reply, MetaReply::NotLeader) {
@@ -1660,7 +1277,3 @@ fn chunk_route_reply_frames_encode_directly_and_preserve_the_wire() {
         assert_eq!(MetaReply::decode(code, &encoded[HEADER_BYTES..]).unwrap(), reply);
     }
 }
-
-#[cfg(test)]
-#[path = "ordinary_read_protection_wire_tests.rs"]
-mod ordinary_read_protection;

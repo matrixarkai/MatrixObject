@@ -10,7 +10,6 @@
 //   BENCH_PHASE   switch      chunk model only: one grant-free chunk switch (seal + open next)
 //                              = the ONLY metadata work the log model does, once per chunk
 //                 server_read the metadata server answers a whole-manifest read
-//                 ranged      the metadata server answers a read of 4 MiB in the middle
 //                 client_decode the client decodes and validates the whole-manifest reply
 mod log_chunk_cost_probes {
     use super::*;
@@ -145,24 +144,6 @@ mod log_chunk_cost_probes {
                     let decoded = ObjectManifest::decode(bytes.as_slice()).unwrap();
                     decoded.validate().unwrap();
                     std::hint::black_box(decoded.extents.len());
-                }
-            }
-            "ranged" => {
-                let middle = manifest.length / 2;
-                for _ in 0..=reps {
-                    let request = MetaRequest::ReadManifestRange {
-                        bucket: "bucket".into(),
-                        key: "append".into(),
-                        offset: middle,
-                        length: 4 << 20,
-                    };
-                    let reply = crate::cluster::meta_server::apply_with_groups(&mut service, request, usize::MAX, &groups).unwrap();
-                    match reply {
-                        MetaReply::ManifestRange(entry) => {
-                            std::hint::black_box(entry);
-                        }
-                        other => panic!("unexpected reply {other:?}"),
-                    }
                 }
             }
             other => panic!("unknown BENCH_PHASE {other}"),
