@@ -595,10 +595,39 @@ struct PendingRecord {
     epoch: u64,
 }
 
+pub(crate) fn chunk_file_name((volume, chunk): (u64, u64)) -> [u8; 37] {
+    use std::io::Write as _;
+
+    let mut name = [0; 37];
+    write!(&mut name[..], "{volume:016x}-{chunk:016x}.log").unwrap();
+    name
+}
+
+enum LogChunkPath {
+    Resolved(Arc<Path>),
+    Deferred {
+        directory: Arc<Path>,
+        key: (u64, u64),
+        path: std::sync::OnceLock<Arc<Path>>,
+    },
+}
+
+impl LogChunkPath {
+    fn get(&self) -> &Arc<Path> {
+        match self {
+            Self::Resolved(path) => path,
+            Self::Deferred { directory, key, path } => path.get_or_init(|| {
+                let name = chunk_file_name(*key);
+                Arc::from(directory.join(std::str::from_utf8(&name).unwrap()))
+            }),
+        }
+    }
+}
+
 pub struct LogChunk {
     file: Arc<File>,
     failed: bool,
-    path: Arc<Path>,
+    path: LogChunkPath,
     generation: u32,
     max_length: u64,
     /// The bytes of the chunk, held only while the chunk can still change: an open tail. A sealed
@@ -658,6 +687,17 @@ impl LogChunk {
         mode: LogChunkOpenMode,
         read_hint: Option<(u64, &mut RecordCache)>,
     ) -> Result<Self, LogError> {
+        Self::open_with_path_hint(path, generation, max_length, mode, read_hint, None)
+    }
+
+    pub(crate) fn open_with_path_hint(
+        path: &Path,
+        generation: u32,
+        max_length: u64,
+        mode: LogChunkOpenMode,
+        read_hint: Option<(u64, &mut RecordCache)>,
+        deferred_path: Option<(Arc<Path>, (u64, u64))>,
+    ) -> Result<Self, LogError> {
         if max_length == 0 || max_length > 512 * 1024 * 1024 {
             return Err(LogError::Bounds("chunk limit"));
         }
@@ -679,7 +719,14 @@ impl LogChunk {
         let mut chunk = Self {
             file: Arc::new(file),
             failed: false,
-            path: Arc::from(path),
+            path: deferred_path.map_or_else(
+                || LogChunkPath::Resolved(Arc::from(path)),
+                |(directory, key)| LogChunkPath::Deferred {
+                    directory,
+                    key,
+                    path: std::sync::OnceLock::new(),
+                },
+            ),
             generation,
             max_length,
             data: ResidentData::default(),
@@ -804,7 +851,7 @@ impl LogChunk {
                             && *wanted - header.offset < u64::from(header.length)
                             && needed == header.length as usize
                             && needed <= cache.cap_bytes()
-                            && !cache.entries.contains_key(&(Arc::clone(&chunk.path), data_pos))
+                            && !cache.entries.contains_key(&(Arc::clone(chunk.path.get()), data_pos))
                     });
                     let buffer = if prefetch {
                         let (_, buffer) = prefetched.insert((data_pos, vec![0; needed]));
@@ -871,7 +918,7 @@ impl LogChunk {
                 extent.logical + u64::from(extent.len) <= wanted
             });
             if chunk.extents.get(index).is_some_and(|extent| extent.file_pos == file_pos) {
-                cache.insert(&chunk.path, file_pos, Arc::new(data));
+                cache.insert(chunk.path.get(), file_pos, Arc::new(data));
             }
         }
         Ok(chunk)
@@ -1051,7 +1098,7 @@ impl LogChunk {
     }
 
     pub fn path(&self) -> &Path {
-        &self.path
+        self.path.get()
     }
     pub(crate) fn generation(&self) -> u32 {
         self.generation
@@ -1202,14 +1249,14 @@ impl LogChunk {
                 }
                 continue;
             }
-            let record = match cache.get(&self.path, extent.file_pos) {
+            let record = match cache.get(self.path.get(), extent.file_pos) {
                 Some(record) => record,
                 None => {
                     let mut bytes = vec![0u8; extent.record_len() as usize];
                     read_exact_at(&self.file, &mut bytes, extent.file_pos)?;
                     Self::check_record_crc(extent, crc32c_stored_record(&bytes))?;
                     let record: Arc<Vec<u8>> = Arc::new(bytes);
-                    cache.insert(&self.path, extent.file_pos, Arc::clone(&record));
+                    cache.insert(self.path.get(), extent.file_pos, Arc::clone(&record));
                     record
                 }
             };
@@ -1642,7 +1689,7 @@ impl LogChunk {
     fn sync_initialization_directory(&mut self) -> Result<(), LogError> {
         // Follow the journal creation contract: Unix must persist the new directory entry.
         if let Err(error) = sync_log_directory(
-            self.path
+            self.path()
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or(Path::new(".")),

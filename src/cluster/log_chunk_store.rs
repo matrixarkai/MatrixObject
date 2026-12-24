@@ -361,11 +361,7 @@ impl LogChunkStore {
     }
 
     fn write_path(&self, path: &mut PathBuf, volume: u64, chunk: u64) {
-        use std::io::Write as _;
-
-        // Two fixed-width hexadecimal identifiers, a separator, and the suffix.
-        let mut name = [0; 16 + 1 + 16 + 4];
-        write!(&mut name[..], "{volume:016x}-{chunk:016x}.log").unwrap();
+        let name = crate::log_chunk::chunk_file_name((volume, chunk));
         let directory = self.dir.as_os_str();
         path.clear();
         path.reserve(directory.len() + 1 + name.len());
@@ -508,8 +504,9 @@ impl LogChunkStore {
             };
             let read_hint = (request.op == OP_READ && request.length != 0)
                 .then_some((request.offset, &mut self.cache));
-            let opened = match LogChunk::open_with_read_hint(
-                path, request.generation, LOG_CHUNK_LIMIT, mode, read_hint,
+            let deferred_path = fresh.then(|| (Arc::clone(&self.dir), key));
+            let opened = match LogChunk::open_with_path_hint(
+                path, request.generation, LOG_CHUNK_LIMIT, mode, read_hint, deferred_path,
             ) {
                 Err(LogError::Io(error))
                     if matches!(mode, LogChunkOpenMode::Existing | LogChunkOpenMode::Initialized)

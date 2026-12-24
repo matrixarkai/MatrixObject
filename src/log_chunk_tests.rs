@@ -52,6 +52,40 @@ fn crc32c_matches_the_standard_check_value() {
 }
 
 #[test]
+fn deferred_fresh_path_matches_the_reopened_chunk_and_cache() {
+    let dir = Dir::new("deferred-fresh");
+    let key = (0x8000_0000_0000_0003, 8);
+    let path = dir.file("8000000000000003-0000000000000008.log");
+    let mut chunk = LogChunk::open_with_path_hint(
+        &path,
+        1,
+        MAX,
+        LogChunkOpenMode::CreateNew,
+        None,
+        Some((std::sync::Arc::from(dir.0.as_path()), key)),
+    ).unwrap();
+    let payload = vec![4; 4096];
+    chunk.prepare_fresh_publication_seal(1, [1; 16], &payload, [2; 16]).unwrap();
+    chunk.commit().unwrap();
+
+    let mut cache = RecordCache::new(payload.len());
+    let mut result = Vec::new();
+    chunk.read_into(7, 25, &mut cache, &mut result).unwrap();
+    assert_eq!(chunk.path(), path);
+    assert_eq!(result, payload[7..32]);
+    assert!(!cache.is_empty());
+    drop(chunk);
+
+    let reopened = LogChunk::open_with_read_hint(
+        &path, 1, MAX, LogChunkOpenMode::Initialized, None,
+    ).unwrap();
+    result.clear();
+    reopened.read_into(7, 25, &mut cache, &mut result).unwrap();
+    assert_eq!(result, payload[7..32]);
+    assert!(!cache.is_empty());
+}
+
+#[test]
 fn replay_reuses_a_verified_record_only_after_a_seal() {
     let dir = Dir::new("read-hint");
     let path = dir.file("c");
