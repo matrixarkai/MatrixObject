@@ -12,7 +12,7 @@ on:
         description: Filesystem for replicas and background writes
         default: ext4
         type: choice
-        options: [ext4, ext4-fast-commit, runner-root]
+        options: [ext4, ext4-fast-commit, ext4-fast-commit-1k, runner-root]
       pressure_workers:
         description: Concurrent background sync workers sharing the target rate
         default: '2'
@@ -206,6 +206,11 @@ jobs:
           BASELINE_COMMIT: ${{ inputs.baseline_commit }}
           SEPARATE_PRESSURE_DEVICE: ${{ inputs.separate_pressure_device }}
         run: |
+          fast_block_size=4096
+          if [[ "$PRESSURE_FILESYSTEM" == ext4-fast-commit-1k ]]; then
+            fast_block_size=1024
+            PRESSURE_FILESYSTEM=ext4-fast-commit
+          fi
           if [[ "$PRESSURE_FILESYSTEM" == ext4-fast-commit ]] &&
              [[ "$SEPARATE_PRESSURE_DEVICE" != true ||
                 -n "${BASELINE_COMMIT}" ]]; then
@@ -241,11 +246,14 @@ jobs:
           if [[ "$PRESSURE_FILESYSTEM" == ext4-fast-commit ]]; then
             mkdir "$volume/fast"
             fallocate -l 4G "$volume/fast.img"
-            mkfs.ext4 -q -F -b 4096 -O fast_commit "$volume/fast.img"
+            mkfs.ext4 -q -F -b "$fast_block_size" -O fast_commit "$volume/fast.img"
             sudo mount -o loop,data=ordered,barrier=1 "$volume/fast.img" "$volume/fast"
             sudo chown "$(id -u):$(id -g)" "$volume/fast"
             export NATIVE_PRESSURE_FAST_ROOT="$volume/fast"
-            tune2fs -l "$volume/fast.img" | grep 'Filesystem features:.*fast_commit'
+            fast_options="$RUNNER_TEMP/native-pressure-logs/fast-filesystem.log"
+            tune2fs -l "$volume/fast.img" > "$fast_options"
+            grep 'Filesystem features:.*fast_commit' "$fast_options"
+            grep -E "^Block size:[[:space:]]+$fast_block_size$" "$fast_options"
           fi
           if [[ "$SEPARATE_PRESSURE_DEVICE" == true ]]; then
             mkdir "$volume/pressure"
