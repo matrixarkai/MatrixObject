@@ -216,17 +216,24 @@ jobs:
 
           volume=$(mktemp -d "$RUNNER_TEMP/native-pressure-volume.XXXXXX")
           cleanup_mounts() {
-            for target in "$volume/pressure" "$volume/mount"; do
+            for target in "$volume/pressure" "$volume/fast" "$volume/mount"; do
               if mountpoint -q "$target"; then sudo umount "$target"; fi
             done
           }
           trap cleanup_mounts EXIT
           mkdir "$volume/mount"
           fallocate -l 4G "$volume/ext4.img"
-          mkfs.ext4 -q -F "$volume/ext4.img"
+          mkfs.ext4 -q -F -b 4096 -O ^fast_commit "$volume/ext4.img"
           sudo mount -o loop,data=ordered,barrier=1 "$volume/ext4.img" "$volume/mount"
           sudo chown "$(id -u):$(id -g)" "$volume/mount"
           export NATIVE_PRESSURE_SCRATCH_ROOT="$volume/mount"
+          mkdir "$volume/fast"
+          fallocate -l 4G "$volume/fast.img"
+          mkfs.ext4 -q -F -b 4096 -O fast_commit "$volume/fast.img"
+          sudo mount -o loop,data=ordered,barrier=1 "$volume/fast.img" "$volume/fast"
+          sudo chown "$(id -u):$(id -g)" "$volume/fast"
+          export NATIVE_PRESSURE_FAST_ROOT="$volume/fast"
+          tune2fs -l "$volume/fast.img" | grep 'Filesystem features:.*fast_commit'
           if [[ "$SEPARATE_PRESSURE_DEVICE" == true ]]; then
             mkdir "$volume/pressure"
             fallocate -l 128M "$volume/pressure.img"
