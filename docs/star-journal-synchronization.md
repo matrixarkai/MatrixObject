@@ -234,6 +234,34 @@ To reproduce this profile, dispatch the workflow with
 workload-device counters, pressure windows, and the ext4 fast-commit
 statistics.
 
+## Deferred replica handoff under disk pressure
+
+Two hosted Linux runs compared the handoff opt-in against the standard writer
+on the same ext4 fast-commit workload device. Both arms used deferred replica
+completion, 12 replica executors, eight publishers, a 64 MiB metadata checkpoint
+interval, and four background workers targeting 200 syncs per second. All six
+pairs in each comparison met the pressure criteria above. Each leg measured
+512 publications. [First run](https://github.com/matrixarkai/MatrixObject/actions/runs/51512833510)
+and [repeat](https://github.com/matrixarkai/MatrixObject/actions/runs/51514644067).
+
+| Paired comparison | Run | Median p50 change | Median p95 change | Median device-write change |
+| --- | --- | ---: | ---: | ---: |
+| Enable handoff at 16,384 objects | First | −0.43 ms | −1.08 ms | −2.10% |
+| Enable handoff at 16,384 objects | Repeat | −0.75 ms | −0.75 ms | −0.89% |
+| Scale enabled handoff from 128 to 16,384 objects | First | −0.07 ms | −0.85 ms | +1.14% |
+| Scale enabled handoff from 128 to 16,384 objects | Repeat | +0.14 ms | −0.14 ms | +0.47% |
+| Add 25 µs coalescing delay at 16,384 objects | Delay comparison | −0.40 ms | −0.73 ms | +0.66% |
+
+The delay comparison kept handoff and deferred completion enabled in both arms.
+All three hosted runs recorded 47,850 client allocation calls per publication
+window. The default coalescing delay remains zero. [Delay comparison](https://github.com/matrixarkai/MatrixObject/actions/runs/51514756253).
+
+A traced local run with handoff enabled had median scale changes of −8.21 ms
+at p50 and −9.48 ms at p95 across four pressure-matched pairs. At 16,384 objects,
+handoff increased median device writes by 1.88% against the local baseline
+across five matched pairs. The handoff setting remains opt-in.
+[Local benchmark report](https://github.com/matrixarkai/MatrixObject/issues/1086#issuecomment-8022579664).
+
 ## Warm publication latency across catalog sizes
 
 The optimized metaserver at commit `c0df2cb6` ran against fresh clusters at
