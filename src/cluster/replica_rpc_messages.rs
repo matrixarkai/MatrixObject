@@ -1512,11 +1512,7 @@ pub fn encode_request(request: &ReplicaRequest) -> Vec<u8> {
 /// Lay out a complete reply frame.
 pub fn encode_reply(reply: &ReplicaReply) -> Vec<u8> {
     if let ReplicaReply::LogOp(reply) = reply {
-        let payload_len = reply.encoded_len();
-        let mut frame = Vec::with_capacity(crate::cluster::wire::HEADER_BYTES + payload_len);
-        crate::cluster::wire::put_header(&mut frame, StatusCode::Ok as u8, payload_len);
-        reply.encode_raw(&mut frame);
-        return frame;
+        return encode_log_reply(reply, reply.encoded_len());
     }
     let payload = reply.encode_payload();
     let mut frame = Vec::with_capacity(crate::cluster::wire::HEADER_BYTES + payload.len());
@@ -1527,6 +1523,23 @@ pub fn encode_reply(reply: &ReplicaReply) -> Vec<u8> {
     };
     crate::cluster::wire::put_header(&mut frame, status as u8, payload.len());
     frame.extend_from_slice(&payload);
+    frame
+}
+
+#[cfg(feature = "replica-server")]
+pub(crate) fn encode_checked_reply(reply: &ReplicaReply, limit: usize) -> Result<Vec<u8>, ObjectError> {
+    let payload_len = reply.payload_len();
+    check_reply_size(payload_len, limit)?;
+    Ok(match reply {
+        ReplicaReply::LogOp(reply) => encode_log_reply(reply, payload_len),
+        _ => encode_reply(reply),
+    })
+}
+
+fn encode_log_reply(reply: &super::log_op::LogOpReply, payload_len: usize) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(crate::cluster::wire::HEADER_BYTES + payload_len);
+    crate::cluster::wire::put_header(&mut frame, StatusCode::Ok as u8, payload_len);
+    reply.encode_raw(&mut frame);
     frame
 }
 
@@ -1610,4 +1623,20 @@ pub fn check_stamp(stamp: u8) -> Result<(), ObjectError> {
         )));
     }
     Ok(())
+}
+
+#[cfg(all(test, feature = "replica-server"))]
+#[test]
+fn checked_log_reply_preserves_the_frame_at_the_payload_limit() {
+    let reply = ReplicaReply::LogOp(super::log_op::LogOpReply {
+        sealed: true,
+        published_length: 4096,
+        ..Default::default()
+    });
+    let limit = reply.payload_len();
+    assert_eq!(encode_checked_reply(&reply, limit).unwrap(), encode_reply(&reply));
+    assert!(matches!(
+        encode_checked_reply(&reply, limit - 1),
+        Err(ObjectError::PreconditionFailed(_)),
+    ));
 }
