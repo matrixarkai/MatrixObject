@@ -282,12 +282,6 @@ fn matches_stored(placement: &PlacementValue, manifest: &crate::extent_list::Sto
 thread_local! {
     static FULL_DERIVATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
-/// Placement bookkeeping passes over a whole extent list on this thread (tests only).
-#[cfg(all(test, feature = "metadata-consensus"))]
-pub(crate) fn full_derivations() -> usize {
-    FULL_DERIVATIONS.with(|count| count.get())
-}
-
 fn manifest_groups(manifest: &ObjectManifest) -> Vec<String> {
     groups_of(manifest.extents.iter())
 }
@@ -706,18 +700,6 @@ impl PlacementOutcome {
         }
     }
 
-    /// A compact append outcome that also reserves the next append's allocation: one durable
-    /// record publishes the append, removes the allocation it consumed and creates the
-    /// reservation, so they become durable together or not at all.
-    pub(crate) fn with_reservation(mut self, reserved: crate::staged_allocation::StagedAllocation) -> Result<Self, ObjectError> {
-        if self.version != 12 || self.manifest_append.is_none() {
-            return Err(invalid("only a compact append outcome can reserve the next allocation"));
-        }
-        self.version = 13;
-        self.reserved = Some(reserved);
-        self.validate_manifest_binding()?;
-        Ok(self)
-    }
     /// Decide one atomic placement and manifest transition without changing service state.
     /// The caller must verify configured group identities and durable data extents before
     /// proposing this outcome; structural validation alone cannot establish either fact.
@@ -727,84 +709,6 @@ impl PlacementOutcome {
         update_time_ms: u64,
     ) -> Result<Self, ObjectError> {
         Self::publish_manifest_with_staging(service, manifest, update_time_ms, None, None)
-    }
-    pub(crate) fn publish_staged_manifest(
-        service: &MatrixMetaService,
-        manifest: ManifestOutcome,
-        update_time_ms: u64,
-        allocation: crate::staged_allocation::StagedAllocation,
-    ) -> Result<Self, ObjectError> {
-        Self::publish_manifest_with_staging(service, manifest, update_time_ms,
-            Some(crate::staged_allocation::StagedAllocationChange { before: Some(allocation), after: None }), None)
-    }
-    /// The outcome that publishes a compact append: `after` is `before`, the stored manifest,
-    /// plus the new extents of `append` (see `ManifestAppend::expand_shared`). The outcome
-    /// carries the decision, not the manifests; everything it must be bound to is read from
-    /// `before` and `after` here, and again when it is applied.
-    pub(crate) fn publish_staged_append(
-        service: &MatrixMetaService,
-        before_manifest: &crate::extent_list::StoredManifest,
-        after_manifest: &crate::extent_list::StoredManifest,
-        update_time_ms: u64,
-        allocation: crate::staged_allocation::StagedAllocation,
-        append: crate::manifest_append::ManifestAppend,
-    ) -> Result<Self, ObjectError> {
-        let before = service
-            .placements
-            .get(&after_manifest.object_id())
-            .map(PlacementValue::from_value);
-        // The placement is the prior record extended by the suffix, not a pass over every extent.
-        let extended = before
-            .as_ref()
-            .and_then(|prior| extended_placement(prior, &append.suffix));
-        let (node_ids, group_bytes) = extended.unwrap_or_else(|| {
-            let node_ids = groups_of(after_manifest.extents.iter());
-            let group_bytes = group_bytes_of(after_manifest.extents.iter(), &node_ids);
-            (node_ids, group_bytes)
-        });
-        let placement = PlacementValue {
-            bucket: after_manifest.bucket.clone(),
-            key: after_manifest.key.clone(),
-            version: after_manifest.generation,
-            length: after_manifest.length,
-            group_bytes,
-            node_ids,
-            update_time_ms,
-        };
-        let nodes = Self::capacity_changes(service, &before, &placement)?;
-        let outcome = Self {
-            version: 12,
-            before_index: service.placement_commit_index,
-            after_index: service
-                .placement_commit_index
-                .checked_add(1)
-                .ok_or_else(|| invalid("placement index exhausted"))?,
-            nodes,
-            placements: vec![PlacementChange {
-                before,
-                after: Some(placement),
-            }],
-            manifest: None,
-            retention: None,
-            staging: Some(crate::staged_allocation::StagedAllocationChange { before: Some(allocation), after: None }),
-            publication_fence: None,
-            copy_source: None,
-            retention_deadline: None,
-            read_session_open: None,
-            read_session_removal: None,
-            manifest_append: Some(append),
-            reserved: None,
-            features: None,
-            log_chunk: None,
-            lease_batch: None,
-            chunk_writer: None,
-            native: None,
-            forget: false,
-        };
-        outcome.validate_manifest_binding()?;
-        outcome.validate_append_publication(service, true, before_manifest, after_manifest)?;
-        outcome.to_payload()?;
-        Ok(outcome)
     }
     /// The capacity changes the move from `before` to `placement` makes on the groups it names.
     fn capacity_changes(

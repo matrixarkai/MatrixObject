@@ -1157,7 +1157,6 @@ impl RemoteMetaClient {
                 | MetaRequest::ReadManifestRange { .. }
                 | MetaRequest::PlanObjectWriteRoutes { .. }
                 | MetaRequest::PlanObjectWriteRoutesWide { .. }
-                | MetaRequest::PlanAppendRoutes(_)
                 | MetaRequest::ReadObjectRootPlacement { .. }
                 | MetaRequest::ReadChunkGroup { .. }
                 | MetaRequest::ReadChunkRoute { .. }
@@ -1168,8 +1167,7 @@ impl RemoteMetaClient {
                 | MetaRequest::ReadChunkManifest { .. }
                 | MetaRequest::ListChunkManifests(_)
         ) || matches!(&request, MetaRequest::Membership(command) if command.is_read())
-          || matches!(&request, MetaRequest::ManifestRetention(command) if command.is_read())
-          || matches!(&request, MetaRequest::StagedAllocation(command) if command.is_read());
+;
         let mut last = not_leader();
         let mut saw_all_refused = false;
         let mut unadmitted = true;

@@ -47,11 +47,6 @@ pub(crate) fn uncounted<T: Default>(work: impl FnOnce() -> T) -> T {
 pub(crate) fn set_soundness_checks(on: bool) {
     SOUNDNESS_CHECKS.with(|flag| flag.set(on));
 }
-#[cfg(all(test, feature = "metadata-consensus"))]
-pub(crate) fn reset_full_chains() {
-    FULL_CHAINS.with(|calls| calls.set(0));
-}
-
 fn hash(parts: &[&[u8]]) -> [u8; 32] {
     let mut context = ring::digest::Context::new(&ring::digest::SHA256);
     for part in parts {

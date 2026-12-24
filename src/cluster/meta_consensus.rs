@@ -787,17 +787,17 @@ fn run(
             let mut expiry = Vec::new();
             if peer.is_leader()
                 && applied_term.get() == peer.term()
-                && lease_sweep.elapsed() >= super::staged_lease_sweeper::INTERVAL
+                && lease_sweep.elapsed() >= super::lease_sweeper::INTERVAL
                 && queued.len() < PROPOSALS_PER_BATCH
             {
                 lease_sweep = Instant::now();
-                if let Ok(now) = super::staged_lease_sweeper::now_ms() {
-                    expiry = super::staged_lease_sweeper::all_commands(service, now);
+                if let Ok(now) = super::lease_sweeper::now_ms() {
+                    expiry = super::lease_sweeper::all_commands(service, now);
                     // A selected deadline can already be queued behind foreground
                     // work. Do not accumulate repeated cleanup for the same owner.
                     expiry.retain(|command| {
                         !queued.iter().any(|request: &Request| {
-                            super::staged_lease_sweeper::same_cleanup(&request.request, command)
+                            super::lease_sweeper::same_cleanup(&request.request, command)
                         })
                     });
                     expiry.truncate(PROPOSALS_PER_BATCH - queued.len());
@@ -963,8 +963,6 @@ fn restore_snapshot(
 }
 fn read_only(request: &MetaRequest) -> bool {
     match request {
-        MetaRequest::StagedAllocation(command) => command.is_read(),
-        MetaRequest::ManifestRetention(command) => command.is_read(),
         MetaRequest::Membership(command) => command.is_read(),
         MetaRequest::Features(command) => command.is_read(),
         MetaRequest::LogChunk(command) => command.is_read(),
@@ -987,7 +985,6 @@ fn read_only(request: &MetaRequest) -> bool {
         | MetaRequest::PlanObjectPlacementRoutes { .. }
         | MetaRequest::PlanObjectWriteRoutes { .. }
         | MetaRequest::PlanObjectWriteRoutesWide { .. }
-        | MetaRequest::PlanAppendRoutes(_)
         | MetaRequest::ReadObjectRootPlacement { .. }
         | MetaRequest::GroupIdentity
         | MetaRequest::Ping => true,
@@ -1679,31 +1676,6 @@ fn prepare_batch_reusing_replies(
                     chunk_keys.insert(crate::ObjectId::new(&command.bucket, &command.key));
                 }
             }
-            MetaRequest::StagedAllocation(command) if command.action == 4 => {
-                if let Some(outcome) = &command.outcome {
-                    for manifest in outcome.before.iter().chain(outcome.after.iter()) {
-                        nodes.extend(manifest.extents.iter().map(|extent| extent.group.clone()));
-                        objects.insert(manifest.object_id());
-                    }
-                }
-            }
-            MetaRequest::StagedAllocation(command) if matches!(command.action, 11 | 12) => {
-                if let Some(append) = &command.manifest_append {
-                    let id = crate::ObjectId::new(append.bucket.clone(), append.key.clone());
-                    if let Some(placement) = service.placements.get(&id) {
-                        // The record's nodes are the groups of every stored extent: the publication
-                        // that wrote it was bound to its manifest, and an append extends it by the
-                        // suffix's groups. Reading them is O(nodes), where walking the stored
-                        // extents is O(extents) string copies per append.
-                        nodes.extend(placement.node_ids.iter().cloned());
-                    } else if let Some(current) = service.object_manifests.get(&id) {
-                        // A manifest with no placement record: walk it.
-                        nodes.extend(current.extents.iter().map(|extent| extent.group.clone()));
-                    }
-                    nodes.extend(append.suffix.iter().map(|extent| extent.group.clone()));
-                    objects.insert(id);
-                }
-            }
             MetaRequest::PublishManifest { outcome, .. } => {
                 for manifest in outcome.before.iter().chain(outcome.after.iter()) {
                     nodes.extend(manifest.extents.iter().map(|e| e.group.clone()));
@@ -1757,68 +1729,6 @@ fn prepare_batch_reusing_replies(
         .map(|(bucket, key)| {
             let held = draft.service.writer_leases.get(&bucket, &key);
             ((bucket, key), held)
-        })
-        .collect();
-    let mut retention_ids = BTreeSet::new();
-    let mut renewal_ids = BTreeSet::new();
-    for request in queued.iter().take(PROPOSALS_PER_BATCH) {
-        if let MetaRequest::ManifestRetention(command) = &request.request {
-            if matches!(command.action, 2 | 7) {
-                retention_ids.insert(command.retention_id);
-            }
-            if command.action == 6 {
-                renewal_ids.insert(command.retention_id);
-            }
-            if matches!(command.action, 1 | 5 | 8) {
-                // Any earlier request can advance the metadata index once.
-                for distance in 1..=PROPOSALS_PER_BATCH as u64 {
-                    if let Some(id) = draft.index.checked_add(distance) {
-                        retention_ids.insert(id);
-                    }
-                }
-            }
-        }
-    }
-    draft.retention_deadlines = renewal_ids
-        .difference(&retention_ids)
-        .filter_map(|id| {
-            draft
-                .service
-                .object_manifests
-                .retained_manifest(*id)
-                .map(|record| (*id, record.expires_at_ms))
-        })
-        .collect();
-    draft.retentions = retention_ids
-        .into_iter()
-        .map(|id| (id, draft.service.object_manifests.retained_arc(id)))
-        .collect();
-    let mut staged_ids = BTreeSet::new();
-    for request in queued.iter().take(PROPOSALS_PER_BATCH) {
-        if let MetaRequest::StagedAllocation(command) = &request.request {
-            if matches!(command.action, 3 | 4 | 8 | 9 | 11 | 12) {
-                staged_ids.insert(command.allocation_id);
-            }
-            if matches!(command.action, 1 | 12) {
-                for distance in 1..=PROPOSALS_PER_BATCH as u64 {
-                    if let Some(id) = draft.index.checked_add(distance) {
-                        staged_ids.insert(id);
-                    }
-                }
-            }
-        }
-    }
-    draft.staging_allocations = staged_ids
-        .into_iter()
-        .map(|id| {
-            (
-                id,
-                draft
-                    .service
-                    .object_manifests
-                    .staged_allocation(id)
-                    .cloned(),
-            )
         })
         .collect();
     let mut bytes = 0usize;
@@ -1926,7 +1836,7 @@ fn prepare_with(
                 groups,
                 command,
                 limit,
-                super::staged_lease_sweeper::now_ms()?,
+                super::lease_sweeper::now_ms()?,
                 admission,
             )?;
             return Ok(PreparedOutcome {
@@ -1991,7 +1901,7 @@ fn prepare_with_inner(
                     service,
                     groups,
                     command,
-                    super::staged_lease_sweeper::now_ms()?,
+                    super::lease_sweeper::now_ms()?,
                 )? {
                     super::log_chunk_commands::Decision::Change(outcome, reply) => {
                         (outcome.to_payload()?, Some(reply))
@@ -2001,19 +1911,6 @@ fn prepare_with_inner(
                     }
                 },
             );
-        }
-    }
-    if let MetaRequest::StagedAllocation(command) = request {
-        if !command.is_read() {
-            let (outcome, reply) =
-                super::staged_allocation_commands::prepare(service, groups, command, limit)?;
-            return Ok((outcome.to_payload()?, Some(reply)));
-        }
-    }
-    if let MetaRequest::ManifestRetention(command) = request {
-        if !command.is_read() {
-            let (outcome, reply) = super::meta_server::decide_retention(service, command, limit)?;
-            return Ok((outcome.to_payload()?, Some(reply)));
         }
     }
     if let MetaRequest::AllocateObjectPages { page_count } = request {
@@ -2133,12 +2030,6 @@ struct PlacementDraft<'a> {
         Option<std::sync::Arc<crate::object_manifest::ManifestEntry>>,
     )>,
     index: u64,
-    retentions: Vec<(
-        u64,
-        Option<std::sync::Arc<crate::manifest_retention::RetainedManifest>>,
-    )>,
-    retention_deadlines: Vec<(u64, u64)>,
-    staging_allocations: Vec<(u64, Option<crate::staged_allocation::StagedAllocation>)>,
     publication_fence: u64,
     /// The cluster feature set as it stood: a declaration or a raise prepared against the draft
     /// changes it, and the live service must not keep that before the entry commits.
@@ -2184,9 +2075,6 @@ impl<'a> PlacementDraft<'a> {
             nodes,
             objects,
             index,
-            retentions: Vec::new(),
-            retention_deadlines: Vec::new(),
-            staging_allocations: Vec::new(),
             publication_fence,
             features,
             leases: Vec::new(),
@@ -2199,19 +2087,6 @@ impl Drop for PlacementDraft<'_> {
         self.service
             .object_manifests
             .restore_publication_fence(self.publication_fence);
-        for (id, previous) in self.staging_allocations.drain(..) {
-            self.service.object_manifests.restore_staging(id, previous);
-        }
-        for (id, previous) in self.retentions.drain(..) {
-            self.service
-                .object_manifests
-                .restore_retention_arc(id, previous);
-        }
-        for (id, deadline) in self.retention_deadlines.drain(..) {
-            self.service
-                .object_manifests
-                .restore_retention_deadline(id, deadline);
-        }
         for node in self.nodes.drain(..) {
             self.service.nodes.insert(node.node_id.clone(), node);
         }
@@ -4068,86 +3943,6 @@ mod tests {
         assert_eq!(service.nodes["group-0"].committed_bytes, 4);
     }
 
-    #[test]
-    fn retention_batch_preparation_restores_handles_before_committing_ordered_changes() {
-        use crate::manifest_retention::ManifestRetentionRequest;
-        use crate::object_manifest::{ManifestOutcome, ObjectManifest};
-        let (_files, mut peer) = batch_peer();
-        let (mut service, groups) = fixture(1, 0);
-        let live = ObjectManifest {
-            format_version: 2,
-            bucket: "bucket".into(),
-            key: "retained".into(),
-            generation: 1,
-            length: 0,
-            extents: Vec::new(),
-            deleted: false,
-        };
-        service
-            .object_manifests
-            .apply(&ManifestOutcome::decide(None, live).unwrap())
-            .unwrap();
-        let retain = ManifestRetentionRequest {
-            version: 1,
-            action: 1,
-            bucket: "bucket".into(),
-            key: "retained".into(),
-            generation: 1,
-            ..Default::default()
-        };
-        let first_id = service.placement_commit_index + 1;
-        let release = ManifestRetentionRequest {
-            version: 1,
-            action: 2,
-            retention_id: first_id,
-            ..Default::default()
-        };
-        let mut stale = retain.clone();
-        stale.generation = 99;
-        let saved = service.export_snapshot().to_bytes().unwrap();
-        let mut pending = VecDeque::new();
-        let mut requests = VecDeque::new();
-        let mut receivers = Vec::new();
-        for command in [retain.clone(), retain, release, stale] {
-            let (request, rx) = queued(
-                MetaRequest::ManifestRetention(command),
-                Instant::now() + Duration::from_secs(10),
-            );
-            requests.push_back(request);
-            receivers.push(rx);
-        }
-        propose_batch(
-            &mut peer,
-            &mut service,
-            &groups,
-            65536,
-            &mut requests,
-            &mut pending,
-        )
-        .unwrap();
-        assert_eq!(service.export_snapshot().to_bytes().unwrap(), saved);
-        assert!(receivers
-            .iter()
-            .all(|rx| matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty))));
-        peer.process_ready(|id, bytes| {
-            apply_committed(&mut service, &groups, 65536, &mut pending, id, bytes)
-        })
-        .unwrap();
-        assert!(receivers[..3]
-            .iter()
-            .all(|rx| rx.try_recv().unwrap().is_ok()));
-        assert!(receivers[3].try_recv().unwrap().is_err());
-        assert!(service
-            .object_manifests
-            .retained_manifest(first_id)
-            .is_none());
-        assert!(service
-            .object_manifests
-            .retained_manifest(first_id + 1)
-            .is_some());
-        assert_eq!(service.placement_commit_index, first_id + 2);
-    }
-
     mod metadata_feature_batch_tests {
         include!("metadata_feature_batch_tests.rs");
     }
@@ -4155,10 +3950,6 @@ mod tests {
         include!("metadata_feature_voter_batch_tests.rs");
     }
 
-    include!("compact_generation_batch_tests.rs");
-    include!("compact_append_command_tests.rs");
-    include!("reservation_tests.rs");
-    include!("append_plan_command_tests.rs");
     include!("feature_draft_tests.rs");
     include!("log_chunk_outcome_command_tests.rs");
     include!("log_chunk_commands_tests.rs");
@@ -4167,450 +3958,6 @@ mod tests {
     include!("log_chunk_cost_probes.rs");
     include!("chunk_manifest_batch_tests.rs");
     include!("chunk_manifest_read_tests.rs");
-
-    #[test]
-    fn compact_read_session_batches_restore_shared_records_before_committing_removal_and_creation()
-    {
-        use crate::manifest_retention::ManifestRetentionRequest;
-        use crate::object_manifest::{ManifestOutcome, ObjectManifest};
-        let (_files, mut peer) = batch_peer();
-        let (mut service, groups) = fixture(1, 0);
-        PlacementOutcome::publish_manifest(
-            &service,
-            ManifestOutcome::decide(
-                None,
-                ObjectManifest {
-                    format_version: 2,
-                    bucket: "bucket".into(),
-                    key: "reader".into(),
-                    generation: 1,
-                    ..Default::default()
-                },
-            )
-            .unwrap(),
-            0,
-        )
-        .unwrap()
-        .apply(&mut service)
-        .unwrap();
-        let open = ManifestRetentionRequest {
-            version: 2,
-            action: 5,
-            bucket: "bucket".into(),
-            key: "reader".into(),
-            ttl_ms: 60_000,
-            ..Default::default()
-        };
-        super::super::read_session_commands::prepare_at(
-            &service,
-            &open,
-            8192,
-            super::super::staged_lease_sweeper::now_ms().unwrap(),
-        )
-        .unwrap()
-        .0
-        .apply(&mut service)
-        .unwrap();
-        let id = service.placement_commit_index;
-        let original = service.object_manifests.retained_arc(id).unwrap();
-        let before = service.export_snapshot().to_bytes().unwrap();
-        let release = ManifestRetentionRequest {
-            version: 1,
-            action: 2,
-            retention_id: id,
-            ..Default::default()
-        };
-        let release_new = ManifestRetentionRequest {
-            retention_id: id + 2,
-            ..release.clone()
-        };
-        let mut requests = VecDeque::new();
-        let mut receivers = Vec::new();
-        let mut pending = VecDeque::new();
-        for command in [release, open, release_new] {
-            let (request, receiver) = queued(
-                MetaRequest::ManifestRetention(command),
-                Instant::now() + Duration::from_secs(10),
-            );
-            requests.push_back(request);
-            receivers.push(receiver);
-        }
-        propose_batch(
-            &mut peer,
-            &mut service,
-            &groups,
-            8192,
-            &mut requests,
-            &mut pending,
-        )
-        .unwrap();
-        assert_eq!(service.export_snapshot().to_bytes().unwrap(), before);
-        assert!(std::sync::Arc::ptr_eq(
-            &original,
-            &service.object_manifests.retained_arc(id).unwrap()
-        ));
-        assert!(receivers
-            .iter()
-            .all(|rx| matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty))));
-        peer.process_ready(|id, bytes| {
-            apply_committed(&mut service, &groups, 8192, &mut pending, id, bytes)
-        })
-        .unwrap();
-        assert!(receivers.iter().all(|rx| rx.try_recv().unwrap().is_ok()));
-        assert!(service.object_manifests.retained_manifest(id).is_none());
-        assert!(service.object_manifests.retained_manifest(id + 2).is_none());
-        assert_eq!(service.placement_commit_index, id + 3);
-    }
-
-    #[test]
-    fn read_session_batch_restores_compact_deadlines_and_commits_renewal_before_expiry() {
-        use crate::manifest_retention::ManifestRetentionRequest;
-        use crate::object_manifest::{ManifestOutcome, ObjectManifest};
-        let (_files, mut peer) = batch_peer();
-        let (mut service, groups) = fixture(1, 0);
-        PlacementOutcome::publish_manifest(
-            &service,
-            ManifestOutcome::decide(
-                None,
-                ObjectManifest {
-                    format_version: 2,
-                    bucket: "bucket".into(),
-                    key: "reader".into(),
-                    generation: 1,
-                    ..Default::default()
-                },
-            )
-            .unwrap(),
-            0,
-        )
-        .unwrap()
-        .apply(&mut service)
-        .unwrap();
-        let open = ManifestRetentionRequest {
-            version: 2,
-            action: 5,
-            bucket: "bucket".into(),
-            key: "reader".into(),
-            ttl_ms: 60_000,
-            ..Default::default()
-        };
-        super::super::read_session_commands::prepare_at(
-            &service,
-            &open,
-            8192,
-            super::super::staged_lease_sweeper::now_ms().unwrap(),
-        )
-        .unwrap()
-        .0
-        .apply(&mut service)
-        .unwrap();
-        let id = service.placement_commit_index;
-        let expiry = service
-            .object_manifests
-            .retained_manifest(id)
-            .unwrap()
-            .expires_at_ms;
-        let renew = ManifestRetentionRequest {
-            version: 2,
-            action: 6,
-            retention_id: id,
-            expected_expiry_ms: expiry,
-            ttl_ms: 120_000,
-            ..Default::default()
-        };
-        let stale_expiry = ManifestRetentionRequest {
-            action: 7,
-            ttl_ms: 0,
-            ..renew.clone()
-        };
-        let saved = service.export_snapshot().to_bytes().unwrap();
-        let mut requests = VecDeque::new();
-        let mut receivers = Vec::new();
-        let mut pending = VecDeque::new();
-        for command in [renew, stale_expiry] {
-            let (request, receiver) = queued(
-                MetaRequest::ManifestRetention(command),
-                Instant::now() + Duration::from_secs(10),
-            );
-            requests.push_back(request);
-            receivers.push(receiver);
-        }
-        propose_batch(
-            &mut peer,
-            &mut service,
-            &groups,
-            8192,
-            &mut requests,
-            &mut pending,
-        )
-        .unwrap();
-        assert_eq!(service.export_snapshot().to_bytes().unwrap(), saved);
-        assert!(receivers
-            .iter()
-            .all(|rx| matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty))));
-        peer.process_ready(|id, bytes| {
-            apply_committed(&mut service, &groups, 8192, &mut pending, id, bytes)
-        })
-        .unwrap();
-        assert!(receivers[0].try_recv().unwrap().is_ok());
-        assert!(receivers[1].try_recv().unwrap().is_err());
-        assert!(
-            service
-                .object_manifests
-                .retained_manifest(id)
-                .unwrap()
-                .expires_at_ms
-                > expiry
-        );
-    }
-
-    #[test]
-    fn prepared_staging_batch_restores_identity_and_commits_duplicate_requests_once() {
-        use crate::staged_allocation::StagedAllocationRequest;
-        let (_files, mut peer) = batch_peer();
-        let (mut service, groups) = fixture(1, 0);
-        let enable = StagedAllocationRequest {
-            version: 1,
-            action: 6,
-            ..Default::default()
-        };
-        super::super::staged_allocation_commands::prepare(&service, &groups, &enable, 8192)
-            .unwrap()
-            .0
-            .apply(&mut service)
-            .unwrap();
-        let before = service.placement_commit_index;
-        let reserve = StagedAllocationRequest {
-            version: 3,
-            action: 1,
-            allocation_id: before + 1,
-            page_count: 1,
-            bucket: "bucket".into(),
-            key: "identified".into(),
-            request_nonce: vec![7; 32],
-            ..Default::default()
-        };
-        let competing = StagedAllocationRequest {
-            request_nonce: vec![8; 32],
-            ..reserve.clone()
-        };
-        let abort = StagedAllocationRequest {
-            version: 1,
-            action: 3,
-            allocation_id: before + 1,
-            ..Default::default()
-        };
-        let saved = service.export_snapshot().to_bytes().unwrap();
-        let mut requests = VecDeque::new();
-        let mut receivers = Vec::new();
-        let mut pending = VecDeque::new();
-        for command in [reserve.clone(), reserve.clone(), competing, abort, reserve] {
-            let (request, receiver) = queued(
-                MetaRequest::StagedAllocation(command),
-                Instant::now() + Duration::from_secs(10),
-            );
-            requests.push_back(request);
-            receivers.push(receiver);
-        }
-        propose_batch(
-            &mut peer,
-            &mut service,
-            &groups,
-            65536,
-            &mut requests,
-            &mut pending,
-        )
-        .unwrap();
-        assert_eq!(service.export_snapshot().to_bytes().unwrap(), saved);
-        assert!(receivers
-            .iter()
-            .all(|rx| matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty))));
-        peer.process_ready(|id, bytes| {
-            apply_committed(&mut service, &groups, 65536, &mut pending, id, bytes)
-        })
-        .unwrap();
-        let first = receivers[0].try_recv().unwrap().unwrap();
-        assert_eq!(receivers[1].try_recv().unwrap().unwrap(), first);
-        assert!(receivers[2].try_recv().unwrap().is_err());
-        assert!(receivers[3].try_recv().unwrap().is_ok());
-        assert!(receivers[4].try_recv().unwrap().is_err());
-        assert_eq!(service.placement_commit_index, before + 2);
-        assert!(service
-            .object_manifests
-            .staged_allocation(before + 1)
-            .is_none());
-    }
-
-    #[test]
-    fn staging_batch_restores_reservations_and_objects_before_atomic_commit() {
-        use crate::object_manifest::{ManifestOutcome, ObjectManifest};
-        use crate::staged_allocation::StagedAllocationRequest;
-        let (_files, mut peer) = batch_peer();
-        let (mut service, groups) = fixture(1, 0);
-        let first_id = service.placement_commit_index + 1;
-        let reserve = StagedAllocationRequest {
-            version: 1,
-            action: 1,
-            page_count: 1,
-            bucket: "bucket".into(),
-            key: "owned".into(),
-            ..Default::default()
-        };
-        let live = ObjectManifest {
-            format_version: 2,
-            bucket: "bucket".into(),
-            key: "owned".into(),
-            generation: 1,
-            length: 0,
-            extents: Vec::new(),
-            deleted: false,
-        };
-        let publish = StagedAllocationRequest {
-            version: 1,
-            action: 4,
-            allocation_id: first_id,
-            outcome: Some(ManifestOutcome::decide(None, live.clone()).unwrap()),
-            ..Default::default()
-        };
-        let next = StagedAllocationRequest {
-            expected_generation: 1,
-            append: true,
-            ..reserve.clone()
-        };
-        let abort = StagedAllocationRequest {
-            version: 1,
-            action: 3,
-            allocation_id: first_id + 2,
-            ..Default::default()
-        };
-        let saved = service.export_snapshot().to_bytes().unwrap();
-        let mut requests = VecDeque::new();
-        let mut receivers = Vec::new();
-        let mut pending = VecDeque::new();
-        for command in [reserve, publish, next, abort] {
-            let (request, receiver) = queued(
-                MetaRequest::StagedAllocation(command),
-                Instant::now() + Duration::from_secs(10),
-            );
-            requests.push_back(request);
-            receivers.push(receiver);
-        }
-        propose_batch(
-            &mut peer,
-            &mut service,
-            &groups,
-            65536,
-            &mut requests,
-            &mut pending,
-        )
-        .unwrap();
-        assert_eq!(service.export_snapshot().to_bytes().unwrap(), saved);
-        assert!(receivers
-            .iter()
-            .all(|rx| matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty))));
-        peer.process_ready(|id, bytes| {
-            apply_committed(&mut service, &groups, 65536, &mut pending, id, bytes)
-        })
-        .unwrap();
-        assert!(receivers.iter().all(|rx| rx.try_recv().unwrap().is_ok()));
-        assert!(service
-            .object_manifests
-            .staged_allocation(first_id)
-            .is_none());
-        assert!(service
-            .object_manifests
-            .staged_allocation(first_id + 2)
-            .is_none());
-        assert_eq!(
-            service.object_manifests.get_manifest(&live.object_id()),
-            Some(live.clone())
-        );
-    }
-
-    #[test]
-    fn leased_staging_batch_restores_renewal_before_commit_and_refuses_stale_expiry() {
-        use crate::staged_allocation::StagedAllocationRequest;
-        let (_files, mut peer) = batch_peer();
-        let (mut service, groups) = fixture(1, 0);
-        let enable = StagedAllocationRequest {
-            version: 1,
-            action: 6,
-            ..Default::default()
-        };
-        let reserve = StagedAllocationRequest {
-            version: 2,
-            action: 1,
-            page_count: 1,
-            bucket: "bucket".into(),
-            key: "leased".into(),
-            ttl_ms: 60_000,
-            ..Default::default()
-        };
-        for command in [enable, reserve] {
-            super::super::staged_allocation_commands::prepare(&service, &groups, &command, 8192)
-                .unwrap()
-                .0
-                .apply(&mut service)
-                .unwrap();
-        }
-        let id = service.placement_commit_index;
-        let original = service
-            .object_manifests
-            .staged_allocation(id)
-            .unwrap()
-            .clone();
-        let renew = StagedAllocationRequest {
-            version: 2,
-            action: 8,
-            allocation_id: id,
-            expected_expiry_ms: original.expires_at_ms,
-            ttl_ms: 120_000,
-            ..Default::default()
-        };
-        let expire = StagedAllocationRequest {
-            version: 2,
-            action: 9,
-            allocation_id: id,
-            expected_expiry_ms: original.expires_at_ms,
-            ..Default::default()
-        };
-        let saved = service.export_snapshot().to_bytes().unwrap();
-        let mut requests = VecDeque::new();
-        let mut receivers = Vec::new();
-        let mut pending = VecDeque::new();
-        for command in [renew, expire] {
-            let (request, receiver) = queued(
-                MetaRequest::StagedAllocation(command),
-                Instant::now() + Duration::from_secs(10),
-            );
-            requests.push_back(request);
-            receivers.push(receiver);
-        }
-        propose_batch(
-            &mut peer,
-            &mut service,
-            &groups,
-            65536,
-            &mut requests,
-            &mut pending,
-        )
-        .unwrap();
-        assert_eq!(service.export_snapshot().to_bytes().unwrap(), saved);
-        peer.process_ready(|id, bytes| {
-            apply_committed(&mut service, &groups, 65536, &mut pending, id, bytes)
-        })
-        .unwrap();
-        assert!(receivers[0].try_recv().unwrap().is_ok());
-        assert!(receivers[1].try_recv().unwrap().is_err());
-        assert!(
-            service
-                .object_manifests
-                .staged_allocation(id)
-                .unwrap()
-                .expires_at_ms
-                > original.expires_at_ms
-        );
-    }
 
     #[test]
     fn object_allocations_commit_unique_namespaces_and_restore_speculative_batches() {
