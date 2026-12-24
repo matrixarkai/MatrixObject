@@ -327,7 +327,9 @@ leg() {
     kill -0 "$pressure_pid"
     grep -q 'NATIVE_CONCURRENT_PUBLICATION_START ' "$logs/$label.log"
     grep -q 'NATIVE_CONCURRENT_PUBLICATION_END ' "$logs/$label.log"
-    ! grep -q -E 'NATIVE_(REPLICA|READY_SYNC)_PHASE ' "$logs/$label.log"
+    if grep -q -E 'NATIVE_(REPLICA|READY_SYNC)_PHASE ' "$logs/$label.log"; then
+        return 1
+    fi
     if [[ "${MATRIXOBJECT_NATIVE_TRACE_REPLICA_CREATE_DISPATCH:-false}" == true && "$executable" == "$binary" ]]; then
         test "$(grep -c 'NATIVE_REPLICA_DISPATCH_PHASE .*samples=512 ' "$logs/$label.log")" -eq 6
     fi
@@ -344,13 +346,13 @@ if [[ -n "$fast_scratch" ]]; then
     for ((pair = 1; pair <= scale_pairs; pair++)); do
         if ((pair % 2)); then
             for objects in 128 16384; do
-                leg "revision-$objects-baseline-$pair" "$objects" off "$dwell" true
-                leg "revision-$objects-candidate-$pair" "$objects" off "$dwell" true "$binary" "" standard fast-commit
+                MATRIXOBJECT_REPLICA_PIPELINED_FRESH_HANDOFF=true leg "revision-$objects-baseline-$pair" "$objects" off "$comparison_dwell" true "$binary" "" standard fast-commit
+                MATRIXOBJECT_REPLICA_PIPELINED_FRESH_HANDOFF=true leg "revision-$objects-candidate-$pair" "$objects" off "$dwell" true "$binary" "" standard fast-commit
             done
         else
             for objects in 16384 128; do
-                leg "revision-$objects-candidate-$pair" "$objects" off "$dwell" true "$binary" "" standard fast-commit
-                leg "revision-$objects-baseline-$pair" "$objects" off "$dwell" true
+                MATRIXOBJECT_REPLICA_PIPELINED_FRESH_HANDOFF=true leg "revision-$objects-candidate-$pair" "$objects" off "$dwell" true "$binary" "" standard fast-commit
+                MATRIXOBJECT_REPLICA_PIPELINED_FRESH_HANDOFF=true leg "revision-$objects-baseline-$pair" "$objects" off "$comparison_dwell" true "$binary" "" standard fast-commit
             done
         fi
     done
