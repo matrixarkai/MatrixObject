@@ -47,6 +47,27 @@ FILENAME == pressure_device {
     next
 }
 
+$1 == "PRESSURE_TIMING" && $8 ~ /^block_start=[0-9]+[.][0-9]+$/ {
+    block_start = substr($8, 13) + 0
+    block_end = substr($2, 11) + 0
+    samples = substr($4, 9) + 0
+    mean_io = substr($5, 12) + 0
+    max_io = substr($6, 11) + 0
+    max_late = substr($7, 19) + 0
+    for (index_of_window = 1; index_of_window <= window_count; index_of_window++) {
+        label = labels[index_of_window]
+        if (!(label in ends) || block_start < starts[label] || block_end > ends[label]) {
+            continue
+        }
+        timing_blocks[label]++
+        timing_samples[label] += samples
+        timing_io[label] += samples * mean_io
+        if (max_io > timing_max_io[label]) timing_max_io[label] = max_io
+        if (max_late > timing_max_late[label]) timing_max_late[label] = max_late
+    }
+    next
+}
+
 $1 ~ /^[0-9]+[.][0-9]+$/ && $2 ~ /^worker=[0-9]+$/ && $3 ~ /^completed=[0-9]+$/ {
     timestamp = $1 + 0
     completed = substr($3, 11) + 0
@@ -84,6 +105,11 @@ END {
                 printf "%s NATIVE_PRESSURE_LOAD_DEVICE writes=%.0f write_ms_per_op=%.3f\n", \
                     label, load_writes, load_write_ms / load_writes
             }
+        }
+        if (timing_samples[label] > 0) {
+            printf "%s NATIVE_PRESSURE_IO blocks=%d samples=%d mean_io_ms=%.3f max_io_ms=%.3f max_start_late_ms=%.3f\n", \
+                label, timing_blocks[label], timing_samples[label], timing_io[label] / timing_samples[label], \
+                timing_max_io[label], timing_max_late[label]
         }
         if (label in ends) {
             printf "%s NATIVE_PRESSURE_RATE observed_syncs_per_second=%.2f target_syncs_per_second=%d workers_observed=%d workers_expected=%d\n", \
