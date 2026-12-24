@@ -296,6 +296,30 @@ at 16,384 objects. The local comparison at the same corpus size lowered
 median p95 by 5.27 ms and median device writes by 1.04%, with p95 rising in
 two of five matched pairs. [Local comparison](https://github.com/matrixarkai/MatrixObject/issues/1086#issuecomment-8023512676).
 
+## Combined replica and metadata publication settings
+
+A [hosted comparison](https://github.com/matrixarkai/MatrixObject/actions/runs/51585378076)
+tested standard ext4 with the default responder and handoff settings against
+ext4 fast commit with pipelined replica handoff and wider metadata responders.
+Both profiles used 12 replica executors, eight publishers, two metadata I/O
+threads, deferred completion, the server-default metadata checkpoint interval,
+and drained restores. Four background workers targeted 200 syncs/s.
+
+| Paired comparison | Matched pairs | Median p50 change | Median p95 change | Median device-write change |
+| --- | ---: | ---: | ---: | ---: |
+| Standard to combined profile at 128 objects | 5 | −2.250 ms | −4.702 ms | −33.115% |
+| Standard to combined profile at 16,384 objects | 6 | −3.002 ms | −5.297 ms | −36.823% |
+| Combined profile from 128 to 16,384 objects | 5 | +0.255 ms | −0.099 ms | +0.845% |
+
+At 16,384 objects, all six pairs improved p50, p95, and device writes.
+Client allocations held at 46,842 calls per 512 publications in all 24
+windows. The hosted scale changes were comparable in magnitude to those in an
+[identical-settings control](https://github.com/matrixarkai/MatrixObject/actions/runs/51576986333).
+In the [WSL comparison](https://github.com/matrixarkai/MatrixObject/issues/1086#issuecomment-8032507024),
+which used the fixture checkpoint interval, the combined profile reduced
+device writes in all six large-corpus pairs, while p50 and p95 rose in
+all three matched scale pairs. Flat latency across environments remains unverified.
+
 ## Warm publication latency across catalog sizes
 
 The optimized metaserver at commit `c0df2cb6` ran against fresh clusters at
