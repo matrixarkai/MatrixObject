@@ -145,7 +145,8 @@ pub struct NativeObjectClient {
     stage_holder_scratch: String,
     stage_nonce_scratch: Vec<u8>,
     extend_replica_scratch: Vec<InitializedReplica>,
-    publish_binding_scratch: Option<InitializedChunk>,
+    publish_binding_scratch: Vec<InitializedChunk>,
+    publish_extent_scratch: Vec<ChunkExtent>,
 }
 
 struct PublicationConnections {
@@ -206,7 +207,8 @@ impl NativeObjectClient {
             stage_holder_scratch: String::new(),
             stage_nonce_scratch: Vec::new(),
             extend_replica_scratch: Vec::new(),
-            publish_binding_scratch: None,
+            publish_binding_scratch: Vec::new(),
+            publish_extent_scratch: Vec::new(),
         }
     }
     pub fn with_chunk_bytes(mut self, bytes: u64) -> Result<Self, ObjectError> {
@@ -265,9 +267,11 @@ impl NativeObjectClient {
                 command.stage
             }
             Some(Operation::Publish(mut command)) => {
-                if let Some(log) = command.manifest.as_mut().and_then(|manifest| manifest.initialized_log.as_mut()) {
-                    if log.chunks.len() == 1 {
-                        self.publish_binding_scratch = log.chunks.pop();
+                if let Some(manifest) = command.manifest.as_mut().filter(|manifest| manifest.extents.len() == 1) {
+                    if let Some(log) = manifest.initialized_log.as_mut().filter(|log| log.chunks.len() == 1) {
+                        manifest.extents.clear();
+                        self.publish_extent_scratch = std::mem::take(&mut manifest.extents);
+                        self.publish_binding_scratch = std::mem::take(&mut log.chunks);
                     }
                 }
                 command.stage
@@ -1516,8 +1520,16 @@ impl NativeObjectClient {
         if expected_extents > MAX_CHUNK_EXTENTS {
             return Err(invalid("native publication exceeds the extent limit").into());
         }
-        manifest.extents.reserve_exact(expected_extents);
         let log = manifest.initialized_log.as_mut().unwrap();
+        let mut retained_binding =
+            if expected_extents == 1 && manifest.extents.is_empty() && log.chunks.is_empty() {
+                manifest.extents = std::mem::take(&mut self.publish_extent_scratch);
+                log.chunks = std::mem::take(&mut self.publish_binding_scratch);
+                log.chunks.pop()
+            } else {
+                None
+            };
+        manifest.extents.reserve_exact(expected_extents);
         log.chunks.reserve_exact(expected_extents);
         if let Some((base, range)) = &replacement {
             manifest.extents.extend_from_slice(&base.extents[..range.start]);
@@ -1534,7 +1546,7 @@ impl NativeObjectClient {
             )?);
             let source = owned.initialization.as_ref().unwrap();
             let binding = if expected_extents == 1 {
-                let mut binding = self.publish_binding_scratch.take().unwrap_or_default();
+                let mut binding = retained_binding.take().unwrap_or_default();
                 let InitializedChunk { extent_index, chunk_generation, writer_epoch, replicas } = source;
                 binding.extent_index = *extent_index;
                 binding.chunk_generation = *chunk_generation;
