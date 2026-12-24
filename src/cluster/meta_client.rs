@@ -1352,6 +1352,13 @@ impl RemoteMetaClient {
         request: &MetaRequest,
         code: MetaRequestCode,
     ) -> Result<Result<MetaReply, ObjectError>, ObjectError> {
+        #[cfg(test)]
+        let route_started = {
+            static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            (code == MetaRequestCode::ReadChunkRoute && *ENABLED.get_or_init(|| {
+                std::env::var("MATRIXOBJECT_NATIVE_TRACE_PUBLICATION_ROUTES").as_deref() == Ok("true")
+            })).then(Instant::now)
+        };
         let owned_frame;
         let frame = match request {
             MetaRequest::NativeObject(native) => {
@@ -1378,6 +1385,8 @@ impl RemoteMetaClient {
                 owned_frame.as_slice()
             }
         };
+        #[cfg(test)]
+        let route_encoded = route_started.map(|_| Instant::now());
         write_before(
             &mut self.writer,
             frame,
@@ -1393,6 +1402,8 @@ impl RemoteMetaClient {
                 })?,
         )
         .map_err(|err| transport_error(&self.endpoint, "sending a request", &err.to_string()))?;
+        #[cfg(test)]
+        let route_sent = route_started.map(|_| Instant::now());
         let deadline = Instant::now()
             .checked_add(self.read_timeout)
             .map(|deadline| self.deadline.map_or(deadline, |limit| limit.min(deadline)))
@@ -1411,6 +1422,8 @@ impl RemoteMetaClient {
                 &err.to_string(),
             )
         })?;
+        #[cfg(test)]
+        let route_header = route_started.map(|_| Instant::now());
         // A STAMP MISMATCH IS NOT UNREACHABILITY. The process answered; the two builds speak
         // different formats. Reported as a refusal so that a rolling restart does not look
         // like an outage.
@@ -1465,7 +1478,22 @@ impl RemoteMetaClient {
             return Ok(Ok(MetaReply::NotLeader));
         }
         if status == StatusCode::Ok {
+            #[cfg(test)]
+            let route_body = route_started.map(|_| Instant::now());
             let reply = MetaReply::decode(code, payload);
+            #[cfg(test)]
+            if let (Some(start), Some(encoded), Some(sent), Some(header), Some(body)) =
+                (route_started, route_encoded, route_sent, route_header, route_body)
+            {
+                eprintln!(
+                    "NATIVE_CLIENT_ROUTE_TRANSPORT encode_ns={} write_ns={} header_wait_ns={} payload_ns={} decode_ns={}",
+                    (encoded - start).as_nanos(),
+                    (sent - encoded).as_nanos(),
+                    (header - sent).as_nanos(),
+                    (body - header).as_nanos(),
+                    body.elapsed().as_nanos(),
+                );
+            }
             if reply.is_err() {
                 self.retire();
             }
