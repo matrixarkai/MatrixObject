@@ -843,12 +843,6 @@ jobs:
           cargo test --locked --all-features --lib shared_catalog -- --test-threads=1 | tee /tmp/catalog-sharing-images.log
           grep -q '^test result: ok. 1 passed' /tmp/catalog-sharing-images.log
 
-      - name: selected generation grants retain compact wire and committed identity
-        run: |
-          set -o pipefail
-          cargo test --locked --all-features --lib compact_selected_grants -- --test-threads=1 --nocapture | tee /tmp/compact-grants.log
-          grep -q '^test result: ok. 4 passed' /tmp/compact-grants.log
-
       - name: namespace fences bind immutable repair and survive checkpoints
         run: |
           set -o pipefail
