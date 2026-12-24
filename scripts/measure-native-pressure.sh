@@ -286,13 +286,12 @@ leg() {
         if [[ -n "$fast_scratch" ]]; then
             sync -f -- "$fast_scratch"
         fi
-        if env -u MATRIXOBJECT_REPLICA_OVERLAP_READY_REGISTRY -u MATRIXOBJECT_NATIVE_DRAIN_PREFILL_RESTORE "${settings[@]}" \
+        if env -u MATRIXOBJECT_TEST_TRACE_REPLICA_DURABILITY -u MATRIXOBJECT_NATIVE_TRACE_BATCHES -u MATRIXOBJECT_REPLICA_OVERLAP_READY_REGISTRY -u MATRIXOBJECT_NATIVE_DRAIN_PREFILL_RESTORE "${settings[@]}" \
         TMPDIR="$scratch/restore" MATRIXOBJECT_NATIVE_CONCURRENT_PREFILL_OBJECTS="$objects" \
         MATRIXOBJECT_NATIVE_RESTORE_PREFILL="$snapshot" \
         MATRIXOBJECT_NATIVE_METADATA_WAL_FILL="$wal_fill" \
         MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US="$dwell" \
         MATRIXOBJECT_REPLICA_OVERLAP_OWNERSHIP_SYNC="$ownership_overlap" \
-        MATRIXOBJECT_TEST_TRACE_REPLICA_DURABILITY=1 \
         "$executable" "${benchmark_args[@]}" 2>&1 | "${marker_awk[@]}" \
             -v label="$label" -v device="$device_stats" -v output="$logs/device.log" \
             -v load_device="$load_device_stats" -v load_output="$logs/pressure-device.log" '
@@ -328,10 +327,7 @@ leg() {
     kill -0 "$pressure_pid"
     grep -q 'NATIVE_CONCURRENT_PUBLICATION_START ' "$logs/$label.log"
     grep -q 'NATIVE_CONCURRENT_PUBLICATION_END ' "$logs/$label.log"
-    test "$(grep -c 'NATIVE_REPLICA_PHASE .*samples=512 ' "$logs/$label.log")" -eq 24
-    if [[ "$executable" == "$binary" ]]; then
-        test "$(grep -c 'NATIVE_READY_SYNC_PHASE .*samples=512 ' "$logs/$label.log")" -eq 9
-    fi
+    ! grep -q -E 'NATIVE_(REPLICA|READY_SYNC)_PHASE ' "$logs/$label.log"
     if [[ "${MATRIXOBJECT_NATIVE_TRACE_REPLICA_CREATE_DISPATCH:-false}" == true && "$executable" == "$binary" ]]; then
         test "$(grep -c 'NATIVE_REPLICA_DISPATCH_PHASE .*samples=512 ' "$logs/$label.log")" -eq 6
     fi
