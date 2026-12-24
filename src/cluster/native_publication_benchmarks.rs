@@ -642,7 +642,9 @@ fn measure_concurrent_native_publication() {
         let ownership_offsets = cluster.ownership_group_offsets();
         let block_sample = cluster.sample_block_writes();
         let before = cluster_write_bytes(&cluster);
-        let trace_metadata = trace_control || trace_routes || trace_mutations;
+        let trace_checkpoints =
+            std::env::var_os("MATRIXOBJECT_NATIVE_TRACE_CHECKPOINTS").is_some();
+        let trace_metadata = trace_control || trace_routes || trace_mutations || trace_checkpoints;
         let metadata_offsets = trace_metadata.then(|| cluster.metadata_trace_offsets());
         if trace_publication {
             eprintln!("NATIVE_CONCURRENT_PUBLICATION_START clients={width}");
@@ -788,6 +790,7 @@ fn measure_concurrent_native_publication() {
         if trace_publication {
             eprintln!("NATIVE_CONCURRENT_PUBLICATION_END clients={width}");
         }
+        let concurrent_end = trace_metadata.then(clock);
         let metadata_end_offsets = trace_metadata.then(|| cluster.metadata_trace_offsets());
         if measure_allocations {
             let (calls, bytes) = allocations;
@@ -817,10 +820,9 @@ fn measure_concurrent_native_publication() {
                 samples.len(), samples.len() * PAYLOAD.len(),
             );
         }
-        if let Some(start) = concurrent_start {
+        if let Some((start, end)) = concurrent_start.zip(concurrent_end) {
             eprintln!(
-                "NATIVE_METADATA_WINDOW clients={width} mode=concurrent start_ns={start} end_ns={}",
-                clock(),
+                "NATIVE_METADATA_WINDOW clients={width} mode=concurrent start_ns={start} end_ns={end}",
             );
             cluster.report_metadata_worker_trace(
                 &format!("clients={width}"),
