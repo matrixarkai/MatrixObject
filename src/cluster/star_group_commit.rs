@@ -41,6 +41,16 @@ impl Job {
     fn finish(self, result: ResultReply) {
         // The writer still owns the batch, but this job no longer has work queued.
         drop(self.offer);
+        #[cfg(test)]
+        {
+            static REUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *REUSE.get_or_init(|| {
+                std::env::var("MATRIXOBJECT_TEST_REUSE_REPLICA_REQUEST_BUFFER").as_deref() == Ok("true")
+            }) {
+                self.reply.finish_reusing_request(result, self.request);
+                return;
+            }
+        }
         self.reply.finish(result);
     }
 }
@@ -57,6 +67,42 @@ pub(super) enum ReplyTarget {
     TestCallback(Box<dyn FnOnce(ResultReply) + Send>),
 }
 impl ReplyTarget {
+    #[cfg(test)]
+    fn finish_reusing_request(self, result: ResultReply, request: Option<ReplicaRequest>) {
+        use crate::cluster::wire::{put_header, HEADER_BYTES};
+        use prost::Message;
+
+        match (self, result, request) {
+            (
+                Self::Deferred { completion, counters, max_payload_bytes },
+                Ok(ReplicaReply::LogOp(reply)),
+                Some(ReplicaRequest::LogOp(mut request)),
+            ) => {
+                let payload = reply.encoded_len();
+                let capacity = request.data.capacity();
+                if payload <= max_payload_bytes && capacity <= 8192
+                    && HEADER_BYTES + payload <= capacity && completion.covers_reused_capacity(capacity)
+                {
+                    request.data.clear();
+                    put_header(&mut request.data, StatusCode::Ok as u8, payload);
+                    reply.encode_raw(&mut request.data);
+                    static TRACE_REUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    if *TRACE_REUSE.get_or_init(|| {
+                        std::env::var_os("MATRIXOBJECT_TEST_TRACE_REUSED_REPLICA_REPLY").is_some()
+                    }) {
+                        eprintln!("NATIVE_REUSED_REPLICA_REPLY capacity={capacity}");
+                    }
+                    completion.finish_reused(request.data);
+                } else {
+                    drop(request);
+                    completion.finish(encode_frame_result(Ok(ReplicaReply::LogOp(reply)), &counters, max_payload_bytes));
+                }
+            }
+            (target, result, _) => target.finish(result),
+        }
+    }
+
+
     fn finish(self, result: ResultReply) {
         match self {
             Self::Inline => unreachable!("inline replies are returned to the current executor"),

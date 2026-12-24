@@ -33,28 +33,28 @@ struct Budget {
 }
 struct Charge {
     used: Arc<AtomicUsize>,
-    bytes: usize,
+    reserved: usize,
 }
 impl Budget {
-    fn reserve(&self, bytes: usize) -> Option<Charge> {
+    fn reserve(&self, reserved: usize) -> Option<Charge> {
         self.used
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(bytes).filter(|next| *next <= self.limit)
+                used.checked_add(reserved).filter(|next| *next <= self.limit)
             })
             .ok()?;
         Some(Charge {
             used: Arc::clone(&self.used),
-            bytes,
+            reserved,
         })
     }
 }
 impl Drop for Charge {
     fn drop(&mut self) {
-        self.used.fetch_sub(self.bytes, Ordering::AcqRel);
+        self.used.fetch_sub(self.reserved, Ordering::AcqRel);
     }
 }
 struct Reply {
-    bytes: Vec<u8>,
+    frame: Vec<u8>,
     charge: Charge,
     #[cfg(test)]
     create_completed: Option<((u64, u64), Instant)>,
@@ -141,14 +141,34 @@ pub(super) struct Completion {
     trace_route: bool,
 }
 impl Completion {
-    pub(super) fn finish(mut self, output: Vec<u8>) {
+    pub(super) fn finish(self, output: Vec<u8>) {
+        self.finish_with_reservation(output, false);
+    }
+
+    #[cfg(test)]
+    pub(super) fn covers_reused_capacity(&self, capacity: usize) -> bool {
+        self.charge.as_ref().is_some_and(|charge| charge.reserved >= capacity)
+    }
+
+    #[cfg(test)]
+    pub(super) fn finish_reused(self, output: Vec<u8>) {
+        assert!(self.covers_reused_capacity(output.capacity()));
+        self.finish_with_reservation(output, true);
+    }
+
+    fn finish_with_reservation(mut self, output: Vec<u8>, retain_input: bool) {
         #[cfg(test)]
         let timing = self.create_dispatch.map(|(coordinates, queue, started)| {
             (coordinates, queue, started.elapsed())
         });
-        drop(self.charge.take());
-        let response = self.budget.reserve(output.len()).map(|charge| Reply {
-            bytes: output,
+        let charge = if retain_input {
+            self.charge.take()
+        } else {
+            drop(self.charge.take());
+            self.budget.reserve(output.len())
+        };
+        let response = charge.map(|charge| Reply {
+            frame: output,
             charge,
             #[cfg(test)]
             create_completed: timing.map(|(coordinates, _, _)| (coordinates, Instant::now())),
@@ -296,7 +316,7 @@ impl Connection {
                             .route_completed
                             .map(|completed| (completed, Instant::now()));
                     }
-                    self.output = reply.bytes;
+                    self.output = reply.frame;
                     self.charge = Some(reply.charge);
                     self.output_written = 0;
                     self.deadline = deadline(options.write_timeout);
@@ -770,6 +790,36 @@ mod tests {
         assert_eq!(first_reply, [1]);
     }
     #[test]
+    fn reused_reply_keeps_the_input_reservation_until_release() {
+        let budget = Budget {
+            used: Arc::new(AtomicUsize::new(0)),
+            limit: 64,
+        };
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let completion = Completion {
+            charge: Some(budget.reserve(64).unwrap()),
+            reply: Some(sender),
+            budget: budget.clone(),
+            wake: None,
+            create_dispatch: None,
+            #[cfg(feature = "meta-server")]
+            trace_route: false,
+        };
+        let mut frame = Vec::with_capacity(64);
+        frame.extend_from_slice(&[7; 6]);
+        let original = frame.as_ptr();
+        assert!(completion.covers_reused_capacity(frame.capacity()));
+        assert!(!completion.covers_reused_capacity(65));
+        completion.finish_reused(frame);
+        let reply = receiver.recv().unwrap().unwrap();
+        assert_eq!(reply.frame.as_ptr(), original);
+        assert_eq!(reply.frame, vec![7; 6]);
+        assert!(budget.reserve(1).is_none());
+        drop(reply);
+        assert_eq!(budget.used.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
     fn deferred_completion_retains_budget_and_releases_on_abandonment() {
         let budget = Budget {
             used: Arc::new(AtomicUsize::new(0)),
@@ -790,7 +840,7 @@ mod tests {
         completion.finish(vec![7; 32]);
         assert_eq!(budget.used.load(Ordering::Acquire), 32);
         let reply = receive.recv().unwrap().unwrap();
-        assert_eq!(reply.bytes, vec![7; 32]);
+        assert_eq!(reply.frame, vec![7; 32]);
         drop(reply);
         assert_eq!(budget.used.load(Ordering::Acquire), 0);
         let (reply, receive) = mpsc::sync_channel(1);
@@ -936,7 +986,7 @@ mod tests {
         assert!(budget.reserve(usize::MAX).is_none());
         let (tx, rx) = mpsc::sync_channel(1);
         tx.send(Reply {
-            bytes: vec![0; 32],
+            frame: vec![0; 32],
             charge: first,
             create_completed: None,
             #[cfg(feature = "meta-server")]
