@@ -252,7 +252,7 @@ leg() {
     local ownership_overlap=${7:-${MATRIXOBJECT_REPLICA_OVERLAP_OWNERSHIP_SYNC:-false}}
     local wal_layout=${8:-standard}
     local wal_fill= snapshot="$scratch/snapshot-$objects" control_scratch=$scratch
-    if [[ "$label" == revision-*-candidate-* ]]; then
+    if [[ "$label" == revision-* ]]; then
         local scratch=$fast_scratch device_stats=$fast_device_stats
     fi
     if [[ "$wal_layout" == filled ]]; then
@@ -327,17 +327,17 @@ leg() {
         "$logs/$label.log" | tee -a "$logs/summary.log"
 }
 
-# Compare standard and fast-commit ext4; hold anchor handoff and peer streams fixed.
+# Compare recycled and replaced anchors on the same fast-commit ext4 filesystem.
 for ((pair = 1; pair <= scale_pairs; pair++)); do
     if ((pair % 2)); then
         for objects in 128 16384; do
-            MATRIXOBJECT_RAFT_STREAMS=1 MATRIXOBJECT_TEST_FRESH_ANCHOR_HANDOFF=true leg "revision-$objects-baseline-$pair" "$objects" off "$dwell" true
-            MATRIXOBJECT_RAFT_STREAMS=1 MATRIXOBJECT_TEST_FRESH_ANCHOR_HANDOFF=true leg "revision-$objects-candidate-$pair" "$objects" off "$dwell" true
+            MATRIXOBJECT_RAFT_STREAMS=1 MATRIXOBJECT_TEST_FRESH_ANCHOR_HANDOFF=true MATRIXOBJECT_REPLICA_RECYCLE_OWNERSHIP_ANCHOR=true leg "revision-$objects-baseline-$pair" "$objects" off "$dwell" true
+            MATRIXOBJECT_RAFT_STREAMS=1 MATRIXOBJECT_TEST_FRESH_ANCHOR_HANDOFF=true MATRIXOBJECT_REPLICA_RECYCLE_OWNERSHIP_ANCHOR=false leg "revision-$objects-candidate-$pair" "$objects" off "$dwell" true
         done
     else
         for objects in 16384 128; do
-            MATRIXOBJECT_RAFT_STREAMS=1 MATRIXOBJECT_TEST_FRESH_ANCHOR_HANDOFF=true leg "revision-$objects-candidate-$pair" "$objects" off "$dwell" true
-            MATRIXOBJECT_RAFT_STREAMS=1 MATRIXOBJECT_TEST_FRESH_ANCHOR_HANDOFF=true leg "revision-$objects-baseline-$pair" "$objects" off "$dwell" true
+            MATRIXOBJECT_RAFT_STREAMS=1 MATRIXOBJECT_TEST_FRESH_ANCHOR_HANDOFF=true MATRIXOBJECT_REPLICA_RECYCLE_OWNERSHIP_ANCHOR=false leg "revision-$objects-candidate-$pair" "$objects" off "$dwell" true
+            MATRIXOBJECT_RAFT_STREAMS=1 MATRIXOBJECT_TEST_FRESH_ANCHOR_HANDOFF=true MATRIXOBJECT_REPLICA_RECYCLE_OWNERSHIP_ANCHOR=true leg "revision-$objects-baseline-$pair" "$objects" off "$dwell" true
         done
     fi
 done
