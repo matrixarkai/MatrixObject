@@ -221,6 +221,10 @@ handoff. Use a separate pressure device, `syncs_per_second=200`,
 `pressure_workers=8`, `scale_pairs=6`, and the server-default checkpoint
 profile for the heavier 12-executor comparison.
 
+Select `ext4-fast-commit-1k-heavy-indexed` to run that profile with the
+stage-index allocation API. The benchmark reports the selected allocation
+path and records client allocation counts in its result artifact.
+
 The Native publication disk pressure workflow supports the
 `ext4-fast-commit` filesystem selection. It compares standard ext4 and ext4
 fast commit on dedicated workload images with ordered data and write barriers
