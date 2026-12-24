@@ -6,6 +6,8 @@ scratch=$(mktemp -d "${NATIVE_PRESSURE_SCRATCH_ROOT:-$RUNNER_TEMP}/native-pressu
 load_root=${NATIVE_PRESSURE_LOAD_ROOT:-$scratch}
 seed=$(mktemp -d /dev/shm/native-pressure.XXXXXX)
 pressure_pid=
+fast_scratch=$(mktemp -d "${NATIVE_PRESSURE_FAST_ROOT:?}/native-pressure.XXXXXX")
+mkdir "$fast_scratch/restore"
 report_pressure_windows() {
     awk -v target_rate="$PRESSURE_RATE" -v expected_workers="$pressure_workers" \
         -f scripts/measure-native-pressure-windows.awk "$logs/device.log" "$logs/pressure.log" |
@@ -21,7 +23,12 @@ cleanup() {
         -s "$logs/device.log" && -s "$logs/pressure.log" ]]; then
         report_pressure_windows || true
     fi
-    rm -rf -- "$scratch" "$seed"
+    local fast_source
+    fast_source=$(findmnt --target "$fast_scratch" --raw --noheadings --output SOURCE) || true
+    if [[ -n "$fast_source" ]]; then
+        sudo cat "/proc/fs/ext4/${fast_source##*/}/fc_info" > "$logs/fast-commit-stats.log" || true
+    fi
+    rm -rf -- "$scratch" "$fast_scratch" "$seed"
 }
 trap cleanup EXIT
 mkdir "$scratch/restore"
@@ -230,6 +237,13 @@ if [[ "$load_root" != "$scratch" ]]; then
     fi
 fi
 
+fast_device=$(findmnt --target "$fast_scratch" --raw --noheadings --output MAJ:MIN)
+fast_device_stats="/sys/dev/block/$fast_device/stat"
+if [[ "$fast_device" == "$device" || ! -r "$fast_device_stats" ]]; then
+    echo 'Expected a separate workload device for fast commits.' >&2
+    exit 1
+fi
+
 leg() {
     local label=$1 objects=$2 overlap=$3
     local dwell=${4:-${MATRIXOBJECT_REPLICA_OWNERSHIP_DWELL_US:-0}}
@@ -237,7 +251,10 @@ leg() {
     local executable=${6:-$binary}
     local ownership_overlap=${7:-${MATRIXOBJECT_REPLICA_OVERLAP_OWNERSHIP_SYNC:-false}}
     local wal_layout=${8:-standard}
-    local wal_fill= snapshot="$scratch/snapshot-$objects"
+    local wal_fill= snapshot="$scratch/snapshot-$objects" control_scratch=$scratch
+    if [[ "$label" == revision-*-candidate-* ]]; then
+        local scratch=$fast_scratch device_stats=$fast_device_stats
+    fi
     if [[ "$wal_layout" == filled ]]; then
         wal_fill=$metadata_wal_fill_size
         snapshot+=-filled
@@ -252,7 +269,7 @@ leg() {
     local attempt
     for attempt in 1 2 3; do
         # Finish teardown before creating a fresh restore from the same snapshot.
-        sync -f -- "$scratch"
+        sync -f -- "$control_scratch" "$fast_scratch"
         if env -u MATRIXOBJECT_REPLICA_OVERLAP_READY_REGISTRY -u MATRIXOBJECT_NATIVE_DRAIN_PREFILL_RESTORE "${settings[@]}" \
         TMPDIR="$scratch/restore" MATRIXOBJECT_NATIVE_CONCURRENT_PREFILL_OBJECTS="$objects" \
         MATRIXOBJECT_NATIVE_RESTORE_PREFILL="$snapshot" \
@@ -310,17 +327,17 @@ leg() {
         "$logs/$label.log" | tee -a "$logs/summary.log"
 }
 
-# Hold metadata peer streams and group settings fixed across both arms.
+# Compare standard and fast-commit ext4; hold anchor handoff and peer streams fixed.
 for ((pair = 1; pair <= scale_pairs; pair++)); do
     if ((pair % 2)); then
         for objects in 128 16384; do
-            MATRIXOBJECT_RAFT_STREAMS=1 MATRIXOBJECT_TEST_FRESH_ANCHOR_HANDOFF=false leg "revision-$objects-baseline-$pair" "$objects" off "$dwell" true
+            MATRIXOBJECT_RAFT_STREAMS=1 MATRIXOBJECT_TEST_FRESH_ANCHOR_HANDOFF=true leg "revision-$objects-baseline-$pair" "$objects" off "$dwell" true
             MATRIXOBJECT_RAFT_STREAMS=1 MATRIXOBJECT_TEST_FRESH_ANCHOR_HANDOFF=true leg "revision-$objects-candidate-$pair" "$objects" off "$dwell" true
         done
     else
         for objects in 16384 128; do
             MATRIXOBJECT_RAFT_STREAMS=1 MATRIXOBJECT_TEST_FRESH_ANCHOR_HANDOFF=true leg "revision-$objects-candidate-$pair" "$objects" off "$dwell" true
-            MATRIXOBJECT_RAFT_STREAMS=1 MATRIXOBJECT_TEST_FRESH_ANCHOR_HANDOFF=false leg "revision-$objects-baseline-$pair" "$objects" off "$dwell" true
+            MATRIXOBJECT_RAFT_STREAMS=1 MATRIXOBJECT_TEST_FRESH_ANCHOR_HANDOFF=true leg "revision-$objects-baseline-$pair" "$objects" off "$dwell" true
         done
     fi
 done
