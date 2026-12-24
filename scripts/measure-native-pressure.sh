@@ -341,13 +341,13 @@ if [[ -n "$fast_scratch" ]]; then
     for ((pair = 1; pair <= scale_pairs; pair++)); do
         if ((pair % 2)); then
             for objects in 128 16384; do
-                leg "revision-$objects-baseline-$pair" "$objects" off "$dwell" true
-                leg "revision-$objects-candidate-$pair" "$objects" off "$dwell" true "$binary" "" standard fast-commit
+                MATRIXOBJECT_REPLICA_OVERLAP_FRESH_DIRECTORY=false leg "revision-$objects-baseline-$pair" "$objects" on "$dwell" true "$binary" "" standard fast-commit
+                MATRIXOBJECT_REPLICA_OVERLAP_FRESH_DIRECTORY=true leg "revision-$objects-candidate-$pair" "$objects" on "$dwell" true "$binary" "" standard fast-commit
             done
         else
             for objects in 16384 128; do
-                leg "revision-$objects-candidate-$pair" "$objects" off "$dwell" true "$binary" "" standard fast-commit
-                leg "revision-$objects-baseline-$pair" "$objects" off "$dwell" true
+                MATRIXOBJECT_REPLICA_OVERLAP_FRESH_DIRECTORY=true leg "revision-$objects-candidate-$pair" "$objects" on "$dwell" true "$binary" "" standard fast-commit
+                MATRIXOBJECT_REPLICA_OVERLAP_FRESH_DIRECTORY=false leg "revision-$objects-baseline-$pair" "$objects" on "$dwell" true "$binary" "" standard fast-commit
             done
         fi
     done
