@@ -215,6 +215,12 @@ for the workload settings and recovery tests.
 
 ## Production replica writer on ext4 fast commit
 
+Select `ext4-fast-commit-1k-heavy` for a 1 KiB fast-commit candidate with
+128 KiB background writes, wider metadata responders, and pipelined replica
+handoff. Use a separate pressure device, `syncs_per_second=200`,
+`pressure_workers=8`, `scale_pairs=6`, and the server-default checkpoint
+profile for the heavier 12-executor comparison.
+
 The Native publication disk pressure workflow supports the
 `ext4-fast-commit` filesystem selection. It compares standard ext4 and ext4
 fast commit on dedicated workload images with ordered data and write barriers
