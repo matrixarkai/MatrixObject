@@ -58,11 +58,15 @@ struct Reply {
     charge: Charge,
     #[cfg(test)]
     create_completed: Option<((u64, u64), Instant)>,
+    #[cfg(all(test, feature = "meta-server"))]
+    route_completed: Option<Instant>,
 }
 struct Job {
     code: u8,
     #[cfg(test)]
     probe_dispatch: Option<(&'static str, Instant)>,
+    #[cfg(all(test, feature = "meta-server"))]
+    route_queued: Option<Instant>,
     #[cfg(test)]
     create_dispatch: Option<((u64, u64), Instant)>,
     peer_fingerprint: Option<[u8; 32]>,
@@ -108,6 +112,17 @@ fn trace_native_create_dispatch(code: u8, payload: &[u8]) -> Option<((u64, u64),
     let coordinates = LogOpRequest::sealed_create_coordinates(payload)?;
     Some((coordinates, Instant::now()))
 }
+#[cfg(all(test, feature = "meta-server"))]
+fn trace_metadata_route(code: u8) -> bool {
+    use super::meta_wire::MetaRequestCode;
+
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    code == MetaRequestCode::ReadChunkRoute as u8
+        && *ENABLED.get_or_init(|| {
+            std::env::var("MATRIXOBJECT_NATIVE_TRACE_PUBLICATION_ROUTES").as_deref() == Ok("true")
+        })
+}
+
 /// A response may finish after its request executor is available again.
 pub(super) enum Response<D> {
     Immediate(Vec<u8>),
@@ -122,6 +137,8 @@ pub(super) struct Completion {
     wake: Option<readiness::Notify>,
     #[cfg(test)]
     create_dispatch: Option<((u64, u64), Duration, Instant)>,
+    #[cfg(all(test, feature = "meta-server"))]
+    trace_route: bool,
 }
 impl Completion {
     pub(super) fn finish(mut self, output: Vec<u8>) {
@@ -135,6 +152,8 @@ impl Completion {
             charge,
             #[cfg(test)]
             create_completed: timing.map(|(coordinates, _, _)| (coordinates, Instant::now())),
+            #[cfg(all(test, feature = "meta-server"))]
+            route_completed: self.trace_route.then(Instant::now),
         });
         if let Some(reply) = self.reply.take() {
             let _ = reply.try_send(response);
@@ -197,6 +216,8 @@ struct Connection {
     pending: Option<Receiver<Option<Reply>>>,
     #[cfg(test)]
     create_output: Option<((u64, u64), Duration, Instant)>,
+    #[cfg(all(test, feature = "meta-server"))]
+    route_output: Option<(Instant, Instant)>,
 }
 fn deadline(timeout: Duration) -> Instant {
     Instant::now()
@@ -229,6 +250,8 @@ impl Connection {
             pending: None,
             #[cfg(test)]
             create_output: None,
+            #[cfg(all(test, feature = "meta-server"))]
+            route_output: None,
         })
     }
     fn respond(&mut self, output: Vec<u8>, budget: &Budget, options: &Options) -> bool {
@@ -266,6 +289,12 @@ impl Connection {
                             let received = Instant::now();
                             (coordinates, received.duration_since(completed), received)
                         });
+                    }
+                    #[cfg(all(test, feature = "meta-server"))]
+                    {
+                        self.route_output = reply
+                            .route_completed
+                            .map(|completed| (completed, Instant::now()));
                     }
                     self.output = reply.bytes;
                     self.charge = Some(reply.charge);
@@ -306,6 +335,13 @@ impl Connection {
                         return true
                     }
                     Err(_) => return false,
+                }
+                #[cfg(all(test, feature = "meta-server"))]
+                if let Some((completed, received)) = self.route_output.take() {
+                    eprintln!(
+                        "NATIVE_METADATA_ROUTE_OUTPUT handoff_ns={} flush_ns={}",
+                        (received - completed).as_nanos(), received.elapsed().as_nanos(),
+                    );
                 }
                 if self.close_after_write {
                     return false;
@@ -394,6 +430,8 @@ impl Connection {
             code: self.header[1],
             #[cfg(test)]
             probe_dispatch: trace_native_probe_dispatch(self.header[1], &self.payload),
+            #[cfg(all(test, feature = "meta-server"))]
+            route_queued: trace_metadata_route(self.header[1]).then(Instant::now),
             #[cfg(test)]
             create_dispatch: trace_native_create_dispatch(self.header[1], &self.payload),
             peer_fingerprint: self.peer_fingerprint,
@@ -519,7 +557,13 @@ fn accept_loop_with_peer_context<D: FnOnce(Completion)>(
                     let started = Instant::now();
                     (coordinates, started.duration_since(queued), started)
                 });
+                #[cfg(all(test, feature = "meta-server"))]
+                let route_started = job.route_queued.map(|_| Instant::now());
                 let response = respond(job.code, job.payload, job.peer_fingerprint);
+                #[cfg(all(test, feature = "meta-server"))]
+                let route_timing = job.route_queued.zip(route_started).map(|(queued, started)| {
+                    (started - queued, started.elapsed())
+                });
                 #[cfg(test)]
                 if let Some(((phase, queued), started)) = job.probe_dispatch.zip(started) {
                     eprintln!(
@@ -534,10 +578,19 @@ fn accept_loop_with_peer_context<D: FnOnce(Completion)>(
                     wake: job.wake,
                     #[cfg(test)]
                     create_dispatch,
+                    #[cfg(all(test, feature = "meta-server"))]
+                    trace_route: job.route_queued.is_some(),
                 };
                 match response {
                     Response::Immediate(output) => completion.finish(output),
                     Response::Deferred(submit) => submit(completion),
+                }
+                #[cfg(all(test, feature = "meta-server"))]
+                if let Some((queue, service)) = route_timing {
+                    eprintln!(
+                        "NATIVE_METADATA_ROUTE_RESPONDER queue_ns={} service_ns={}",
+                        queue.as_nanos(), service.as_nanos(),
+                    );
                 }
             });
         }
@@ -729,6 +782,8 @@ mod tests {
             budget: budget.clone(),
             wake: None,
             create_dispatch: None,
+            #[cfg(feature = "meta-server")]
+            trace_route: false,
         };
         assert!(budget.reserve(1).is_none());
         assert!(matches!(receive.try_recv(), Err(TryRecvError::Empty)));
@@ -745,6 +800,8 @@ mod tests {
             budget: budget.clone(),
             wake: None,
             create_dispatch: None,
+            #[cfg(feature = "meta-server")]
+            trace_route: false,
         };
         drop(completion);
         assert!(matches!(
@@ -768,6 +825,8 @@ mod tests {
                 budget: budget.clone(),
                 wake: None,
                 create_dispatch: None,
+                #[cfg(feature = "meta-server")]
+                trace_route: false,
             };
             if disconnected {
                 drop(receive);
@@ -880,6 +939,8 @@ mod tests {
             bytes: vec![0; 32],
             charge: first,
             create_completed: None,
+            #[cfg(feature = "meta-server")]
+            route_completed: None,
         })
         .unwrap_or_else(|_| panic!("receiver is open"));
         // A client closing before consuming its reply returns the reserved memory.
