@@ -279,7 +279,8 @@ leg() {
     local ownership_overlap=${7:-${MATRIXOBJECT_REPLICA_OVERLAP_OWNERSHIP_SYNC:-false}}
     local wal_layout=${8:-standard}
     local wal_fill= snapshot="$scratch/snapshot-$objects" control_scratch=$scratch
-    if [[ ${9:-standard} == fast-commit ]]; then
+    local workload_filesystem=${9:-standard}
+    if [[ "$workload_filesystem" == fast-commit ]]; then
         local scratch=$fast_scratch device_stats=$fast_device_stats
     fi
     if [[ "$wal_layout" == filled ]]; then
@@ -293,6 +294,10 @@ leg() {
     if [[ "$drain" == true ]]; then
         settings+=(MATRIXOBJECT_NATIVE_DRAIN_PREFILL_RESTORE=1)
     fi
+    printf '%s NATIVE_PRESSURE_LEG corpus=%s workload_filesystem=%s drain_restore=%s ownership_dwell_us=%s ownership_overlap=%s ready_registry_overlap=%s wal_layout=%s wide_responders=%s pipelined_fresh_handoff=%s\n' \
+        "$label" "$objects" "$workload_filesystem" "$drain" "$dwell" "$ownership_overlap" "$overlap" "$wal_layout" \
+        "${MATRIXOBJECT_META_WIDE_RESPONDERS:-false}" "${MATRIXOBJECT_REPLICA_PIPELINED_FRESH_HANDOFF:-false}" \
+        | tee -a "$logs/summary.log"
     local -a marker_awk=(awk)
     local awk_version
     awk_version=$(awk -W version 2>/dev/null || true)
