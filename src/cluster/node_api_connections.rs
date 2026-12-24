@@ -53,8 +53,24 @@ impl Drop for Charge {
         self.used.fetch_sub(self.bytes, Ordering::AcqRel);
     }
 }
+pub(super) enum ResponseFrame {
+    Allocated(Vec<u8>),
+    #[cfg(test)]
+    Inline { frame: [u8; 160], length: usize },
+}
+
+impl ResponseFrame {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Allocated(frame) => frame,
+            #[cfg(test)]
+            Self::Inline { frame, length } => &frame[..*length],
+        }
+    }
+}
+
 struct Reply {
-    bytes: Vec<u8>,
+    frame: ResponseFrame,
     charge: Charge,
     #[cfg(test)]
     create_completed: Option<((u64, u64), Instant)>,
@@ -141,14 +157,18 @@ pub(super) struct Completion {
     trace_route: bool,
 }
 impl Completion {
-    pub(super) fn finish(mut self, output: Vec<u8>) {
+    pub(super) fn finish(self, output: Vec<u8>) {
+        self.finish_frame(ResponseFrame::Allocated(output));
+    }
+
+    pub(super) fn finish_frame(mut self, output: ResponseFrame) {
         #[cfg(test)]
         let timing = self.create_dispatch.map(|(coordinates, queue, started)| {
             (coordinates, queue, started.elapsed())
         });
         drop(self.charge.take());
-        let response = self.budget.reserve(output.len()).map(|charge| Reply {
-            bytes: output,
+        let response = self.budget.reserve(output.as_slice().len()).map(|charge| Reply {
+            frame: output,
             charge,
             #[cfg(test)]
             create_completed: timing.map(|(coordinates, _, _)| (coordinates, Instant::now())),
@@ -208,7 +228,7 @@ struct Connection {
     header_read: usize,
     payload: Vec<u8>,
     payload_read: usize,
-    output: Vec<u8>,
+    output: ResponseFrame,
     output_written: usize,
     charge: Option<Charge>,
     deadline: Instant,
@@ -242,7 +262,7 @@ impl Connection {
             header_read: 0,
             payload: Vec::new(),
             payload_read: 0,
-            output: Vec::new(),
+            output: ResponseFrame::Allocated(Vec::new()),
             output_written: 0,
             charge: None,
             deadline: deadline(options.read_timeout),
@@ -263,7 +283,7 @@ impl Connection {
             return false;
         };
         self.charge = Some(charge);
-        self.output = output;
+        self.output = ResponseFrame::Allocated(output);
         self.output_written = 0;
         self.deadline = deadline(options.write_timeout);
         true
@@ -296,7 +316,7 @@ impl Connection {
                             .route_completed
                             .map(|completed| (completed, Instant::now()));
                     }
-                    self.output = reply.bytes;
+                    self.output = reply.frame;
                     self.charge = Some(reply.charge);
                     self.output_written = 0;
                     self.deadline = deadline(options.write_timeout);
@@ -307,9 +327,10 @@ impl Connection {
                 Err(TryRecvError::Empty) => return true,
             }
         }
-        if !self.output.is_empty() {
-            if self.output_written < self.output.len() {
-                match self.stream.write(&self.output[self.output_written..]) {
+        let output = self.output.as_slice();
+        if !output.is_empty() {
+            if self.output_written < output.len() {
+                match self.stream.write(&output[self.output_written..]) {
                     Ok(0) => return false,
                     Ok(n) => {
                         self.output_written += n;
@@ -323,7 +344,7 @@ impl Connection {
                     Err(_) => return false,
                 }
             }
-            if self.output_written == self.output.len() {
+            if self.output_written == output.len() {
                 match self.stream.flush() {
                     Ok(()) => {}
                     Err(error)
@@ -353,7 +374,7 @@ impl Connection {
                         handoff.as_nanos(), received.elapsed().as_nanos(),
                     );
                 }
-                self.output = Vec::new();
+                self.output = ResponseFrame::Allocated(Vec::new());
                 self.charge = None;
                 self.header_read = 0;
                 self.payload_read = 0;
@@ -790,7 +811,7 @@ mod tests {
         completion.finish(vec![7; 32]);
         assert_eq!(budget.used.load(Ordering::Acquire), 32);
         let reply = receive.recv().unwrap().unwrap();
-        assert_eq!(reply.bytes, vec![7; 32]);
+        assert_eq!(reply.frame.as_slice(), &[7; 32]);
         drop(reply);
         assert_eq!(budget.used.load(Ordering::Acquire), 0);
         let (reply, receive) = mpsc::sync_channel(1);
@@ -936,7 +957,7 @@ mod tests {
         assert!(budget.reserve(usize::MAX).is_none());
         let (tx, rx) = mpsc::sync_channel(1);
         tx.send(Reply {
-            bytes: vec![0; 32],
+            frame: ResponseFrame::Allocated(vec![0; 32]),
             charge: first,
             create_completed: None,
             #[cfg(feature = "meta-server")]

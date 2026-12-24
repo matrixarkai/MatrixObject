@@ -208,8 +208,8 @@ jobs:
         run: |
           if [[ "$PRESSURE_FILESYSTEM" == ext4-fast-commit ]] &&
              [[ "$SEPARATE_PRESSURE_DEVICE" != true ||
-                -n "${BASELINE_COMMIT}" ]]; then
-            echo 'Fast-commit comparison requires ext4, a separate pressure device, and one executable.' >&2
+                -z "${BASELINE_COMMIT}" ]]; then
+            echo 'This fast-commit comparison requires a separate pressure device and a stock revision.' >&2
             exit 1
           fi
           if [[ "$PRESSURE_FILESYSTEM" == runner-root ]]; then

@@ -68,6 +68,34 @@ impl ReplyTarget {
                 counters,
                 max_payload_bytes,
             } => {
+                #[cfg(test)]
+                if let Ok(ReplicaReply::LogOp(reply)) = &result {
+                    use crate::cluster::connections::ResponseFrame;
+                    use crate::cluster::wire::{HEADER_BYTES, PROTOCOL_STAMP};
+                    use prost::Message;
+                    static INLINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    if *INLINE.get_or_init(|| {
+                        std::env::var("MATRIXOBJECT_TEST_INLINE_REPLICA_REPLY").as_deref() == Ok("true")
+                    }) {
+                        let payload = reply.encoded_len();
+                        let mut frame = [0; 160];
+                        if payload <= max_payload_bytes && payload <= frame.len() - HEADER_BYTES {
+                            let length = HEADER_BYTES + payload;
+                            frame[0] = PROTOCOL_STAMP;
+                            frame[1] = StatusCode::Ok as u8;
+                            frame[2..HEADER_BYTES].copy_from_slice(&(payload as u32).to_be_bytes());
+                            reply.encode_raw(&mut &mut frame[HEADER_BYTES..length]);
+                            static TRACE_INLINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                            if *TRACE_INLINE.get_or_init(|| {
+                                std::env::var_os("MATRIXOBJECT_TEST_TRACE_INLINE_REPLICA_REPLY").is_some()
+                            }) {
+                                eprintln!("NATIVE_INLINE_REPLICA_REPLY frame_len={length}");
+                            }
+                            completion.finish_frame(ResponseFrame::Inline { frame, length });
+                            return;
+                        }
+                    }
+                }
                 completion.finish(encode_frame_result(result, &counters, max_payload_bytes));
             }
             #[cfg(test)]

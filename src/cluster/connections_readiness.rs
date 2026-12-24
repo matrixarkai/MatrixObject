@@ -40,7 +40,7 @@ impl Waiter {
             connections
                 .iter()
                 .filter(|c| c.pending.is_none())
-                .map(|c| (c.stream.raw(), !c.output.is_empty() || c.stream.wants_write())),
+                .map(|c| (c.stream.raw(), !c.output.as_slice().is_empty() || c.stream.wants_write())),
             timeout,
             stop,
         )
@@ -85,9 +85,9 @@ mod tests {
         let mut byte = [0];
         connection.stream.read_exact(&mut byte).unwrap();
         assert_eq!(byte, [7]);
-        connection.output = vec![1];
+        connection.output = super::super::ResponseFrame::Inline { frame: [1; 160], length: 1 };
         assert!(waiter.wait(&listener, std::slice::from_ref(&connection), 128, &stop));
-        connection.output.clear();
+        connection.output = super::super::ResponseFrame::Allocated(Vec::new());
         let (_reply, pending) = std::sync::mpsc::sync_channel(1);
         connection.pending = Some(pending);
         drop(client);
