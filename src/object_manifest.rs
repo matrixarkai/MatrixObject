@@ -333,15 +333,6 @@ fn invalid(message: &str) -> ObjectError {
 thread_local! {
     static VALIDATE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
-/// Full manifest validations on this thread since the last reset (tests only).
-#[cfg(all(test, feature = "metadata-consensus"))]
-pub(crate) fn validate_calls() -> usize {
-    VALIDATE_CALLS.with(|calls| calls.get())
-}
-#[cfg(all(test, feature = "metadata-consensus"))]
-pub(crate) fn reset_validate_calls() {
-    VALIDATE_CALLS.with(|calls| calls.set(0));
-}
 #[cfg(all(test, feature = "metadata-consensus"))]
 thread_local! {
     static RANGE_EXTENTS_CHECKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -804,17 +795,6 @@ impl ManifestCatalog {
     pub fn staged_allocation(&self, id: u64) -> Option<&crate::staged_allocation::StagedAllocation> {
         self.staged.get(&id)
     }
-    #[cfg(feature = "meta-server")]
-    pub(crate) fn expired_staged(&self, now: u64) -> impl Iterator<Item = (u64, u64)> + '_ {
-        self.staged.values().filter(move |record| record.expires_at_ms != 0 && record.expires_at_ms <= now)
-            .map(|record| (record.allocation_id, record.expires_at_ms))
-    }
-    pub(crate) fn staged_ids(&self, after: u64, limit: usize) -> (Vec<u64>, bool) {
-        let mut rows = self.staged.range((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded));
-        let ids = rows.by_ref().take(limit).map(|(id, _)| *id).collect();
-        (ids, rows.next().is_some())
-    }
-    pub(crate) fn staged_count(&self) -> usize { self.staged.len() }
     pub(crate) fn max_staged_id(&self) -> u64 { self.staged.last_key_value().map_or(0, |(id, _)| *id) }
     pub(crate) fn check_staging(&self, change: &crate::staged_allocation::StagedAllocationChange) -> Result<(), ObjectError> {
         let record = match (&change.before, &change.after) {
@@ -913,11 +893,6 @@ impl ManifestCatalog {
     pub(crate) fn max_retention_id(&self) -> u64 {
         self.retained.last_key_value().map_or(0, |(id, _)| *id)
     }
-    pub(crate) fn retention_ids(&self, after: u64, limit: usize) -> (Vec<u64>, bool) {
-        let mut ids = self.retained.range((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded));
-        let page = ids.by_ref().take(limit).map(|(id, _)| *id).collect();
-        (page, ids.next().is_some())
-    }
     pub(crate) fn check_retention(&self, change: &crate::manifest_retention::ManifestRetentionChange) -> Result<(), ObjectError> {
         let record = match (&change.before, &change.after) {
             (None, Some(after)) => after,
@@ -949,10 +924,6 @@ impl ManifestCatalog {
     pub(crate) fn restore_retention(&mut self, id: u64, value: Option<crate::manifest_retention::RetainedManifest>) {
         self.restore_retention_arc(id, value.map(Arc::new));
     }
-    #[cfg(feature = "metadata-consensus")]
-    pub(crate) fn retained_arc(&self, id: u64) -> Option<Arc<crate::manifest_retention::RetainedManifest>> {
-        self.retained.get(&id).cloned()
-    }
     pub(crate) fn restore_retention_arc(&mut self, id: u64, value: Option<Arc<crate::manifest_retention::RetainedManifest>>) {
         if let Some(previous) = self.retained.remove(&id) {
             self.retention_bytes -= entry_size(previous.as_ref());
@@ -960,18 +931,6 @@ impl ManifestCatalog {
         if let Some(value) = value {
             self.retention_bytes += entry_size(value.as_ref());
             self.retained.insert(id, value);
-        }
-    }
-    pub(crate) fn expired_retention(&self, now: u64) -> impl Iterator<Item = (u64, u64)> + '_ {
-        self.retained.values().filter(move |record| record.expires_at_ms != 0 && record.expires_at_ms <= now)
-            .map(|record| (record.retention_id, record.expires_at_ms))
-    }
-    #[cfg(feature = "metadata-consensus")]
-    pub(crate) fn restore_retention_deadline(&mut self, id: u64, deadline: u64) {
-        if let Some(record) = self.retained.get_mut(&id) {
-            self.retention_bytes -= entry_size(record.as_ref());
-            Arc::make_mut(record).expires_at_ms = deadline;
-            self.retention_bytes += entry_size(record.as_ref());
         }
     }
     pub(crate) fn check_retention_deadline(&self, change: &crate::manifest_retention::RetentionDeadlineChange)

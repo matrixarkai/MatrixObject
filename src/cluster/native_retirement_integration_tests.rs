@@ -477,7 +477,7 @@ fn authenticated_retirement_verifies_each_member_before_completion() {
         assert!(record.online && !record.draining);
     }
     let draining_member = &checks[0].member.as_ref().unwrap().member_id;
-    let now = crate::cluster::staged_lease_sweeper::now_ms().unwrap();
+    let now = crate::cluster::lease_sweeper::now_ms().unwrap();
     let record = client.heartbeat_placement_node(draining_member, 0, CAPACITY, true, true, now).unwrap();
     assert!(record.draining);
     let revision = stage.revision;

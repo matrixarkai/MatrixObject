@@ -170,8 +170,6 @@ mod meta_identity;
 mod peer_membership;
 pub use peer_membership::{MembershipOperation, MembershipRequest, MembershipStatus};
 #[cfg(feature = "meta-server")]
-pub mod append_plan;
-#[cfg(feature = "meta-server")]
 pub mod gateway_calibration;
 #[cfg(feature = "meta-server")]
 pub mod gateway_detector;
@@ -179,7 +177,6 @@ pub mod gateway_detector;
 pub mod gateway_picker;
 #[cfg(feature = "meta-server")]
 pub mod gateway_roster;
-#[cfg(feature = "meta-server")]
 #[cfg(feature = "meta-server")]
 pub mod meta_message;
 #[cfg(feature = "meta-server")]
@@ -191,11 +188,7 @@ pub use metadata_tenant_admission::NativeTenantAdmission;
 #[cfg(feature = "meta-server")]
 pub mod meta_wire;
 #[cfg(feature = "meta-server")]
-mod read_session_commands;
-#[cfg(feature = "meta-server")]
-mod staged_allocation_commands;
-#[cfg(feature = "meta-server")]
-mod staged_lease_sweeper;
+mod lease_sweeper;
 #[cfg(feature = "meta-server")]
 mod features_commands;
 mod log_chunk_commands;
@@ -267,10 +260,6 @@ mod native_storage_authority;
 pub use log_op::{LogOpReply, LogOpRequest, PublishedPrefixObservation};
 #[cfg(feature = "replica-server")]
 mod chunk_log;
-#[cfg(feature = "replica-server")]
-mod object_append_plan;
-#[cfg(feature = "replica-server")]
-pub use object_append_plan::{plan_object_append, ObjectAppendPlan, ObjectAppendPlanError};
 #[cfg(feature = "replica-server")]
 pub use chunk_log::{AppendIdentity, ChunkLogError, ChunkLogReader, ChunkLogWriter, LogCallError, SealedFooter, LOG_QUORUM, LOG_REPLICAS};
 #[cfg(all(test, feature = "replica-server"))]

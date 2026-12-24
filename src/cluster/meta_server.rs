@@ -723,11 +723,11 @@ impl MetaNodeServer {
             let stop = Arc::clone(&self.stop);
             let limit = self.options.max_payload_bytes;
             handles.push(std::thread::spawn(move || {
-                while !stop.wait_for(super::staged_lease_sweeper::INTERVAL) {
-                    let Ok(now) = super::staged_lease_sweeper::now_ms() else { continue };
+                while !stop.wait_for(super::lease_sweeper::INTERVAL) {
+                    let Ok(now) = super::lease_sweeper::now_ms() else { continue };
                     let commands = match meta.lock() {
                         Ok(guard) if !guard.failed =>
-                            super::staged_lease_sweeper::all_commands(&guard.service, now),
+                            super::lease_sweeper::all_commands(&guard.service, now),
                         _ => break,
                     };
                     for command in commands {
@@ -1120,26 +1120,14 @@ fn apply_with_admission(
             }
             Some(super::native_object_commands::prepare_with_admission(
                 &guard.service, &guard.groups, command, max_payload_bytes,
-                super::staged_lease_sweeper::now_ms()?, _admission.as_ref(),
+                super::lease_sweeper::now_ms()?, _admission.as_ref(),
             )?)
         }
         MetaRequest::LogChunk(command) if !command.is_read() => {
-            match super::log_chunk_commands::prepare(&guard.service, &guard.groups, command, super::staged_lease_sweeper::now_ms()?)? {
+            match super::log_chunk_commands::prepare(&guard.service, &guard.groups, command, super::lease_sweeper::now_ms()?)? {
                 super::log_chunk_commands::Decision::Change(outcome, reply) => Some((outcome, reply)),
                 super::log_chunk_commands::Decision::Unchanged(reply) => return Ok(reply),
             }
-        }
-        MetaRequest::StagedAllocation(command) if !command.is_read() => {
-            if guard.storage.is_none() {
-                return Err(ObjectError::PreconditionFailed("staged allocation requires durable metadata storage".into()));
-            }
-            Some(super::staged_allocation_commands::prepare(&guard.service, &guard.groups, command, max_payload_bytes)?)
-        }
-        MetaRequest::ManifestRetention(command) if !command.is_read() => {
-            if guard.storage.is_none() {
-                return Err(ObjectError::PreconditionFailed("retention requires durable metadata storage".into()));
-            }
-            Some(decide_retention(&guard.service, command, max_payload_bytes)?)
         }
         MetaRequest::AllocateObjectPages { page_count } => {
             if guard.storage.is_none() {
@@ -1376,66 +1364,6 @@ pub(super) fn decide_manifest(
     Ok((decided, reply))
 }
 
-pub(super) fn decide_retention(
-    service: &MatrixMetaService,
-    command: &crate::manifest_retention::ManifestRetentionRequest,
-    limit: usize,
-) -> Result<(crate::placement_outcome::PlacementOutcome, MetaReply), ObjectError> {
-    use crate::manifest_retention::{ManifestRetentionChange, ManifestRetentionReply, RetainedManifest};
-    command.validate()?;
-    if matches!(command.version, 2 | 3) {
-        return super::read_session_commands::prepare_at(service, command, limit,
-            super::staged_lease_sweeper::now_ms()?);
-    }
-    let mut outcome = crate::placement_outcome::PlacementOutcome::capture(service, Vec::new(), None)?;
-    let mut reply = ManifestRetentionReply { version: 1, ..Default::default() };
-    let change = match command.action {
-        1 => {
-            let manifest = service.object_manifests.get(&super::meta_message::object_id(&command.bucket, &command.key))
-                .filter(|manifest| !manifest.deleted && manifest.generation == command.generation)
-                .map(|manifest| manifest.to_manifest()).ok_or_else(|| ObjectError::PreconditionFailed("current manifest generation cannot be retained".into()))?;
-            let record = RetainedManifest {
-                retention_id: service.placement_commit_index.checked_add(1)
-                    .ok_or_else(|| ObjectError::PreconditionFailed("retention identity exhausted".into()))?,
-                manifest: Some(manifest),
-                expires_at_ms: 0,
-            };
-            reply.retained = Some(record.clone());
-            Some(ManifestRetentionChange { before: None, after: Some(record) })
-        }
-        2 => {
-            if command.retention_id > service.placement_commit_index {
-                return Err(ObjectError::PreconditionFailed("retention handle is from a future position".into()));
-            }
-            match service.object_manifests.retained_manifest(command.retention_id) {
-                Some(record) if record.expires_at_ms != 0 => {
-                    outcome.version = 10;
-                    outcome.after_index = outcome.before_index.checked_add(1)
-                        .ok_or_else(|| ObjectError::PreconditionFailed("metadata position exhausted".into()))?;
-                    outcome.read_session_removal = Some(crate::read_session_outcome::ReadSessionRemoval {
-                        retention_id: command.retention_id, expected_expiry_ms: record.expires_at_ms,
-                    });
-                    None
-                }
-                Some(record) => Some(ManifestRetentionChange { before: Some(record.clone()), after: None }),
-                None => None,
-            }
-        }
-        _ => return Err(ObjectError::InvalidArgument("retention decision requires mutation".into())),
-    };
-    if let Some(change) = change {
-        service.object_manifests.check_retention(&change)?;
-        outcome.version = 3;
-        outcome.after_index = outcome.before_index.checked_add(1)
-            .ok_or_else(|| ObjectError::PreconditionFailed("metadata position exhausted".into()))?;
-        outcome.retention = Some(change);
-    }
-    outcome.to_payload()?;
-    let reply = MetaReply::ManifestRetention(reply);
-    crate::cluster::message::check_reply_size(reply.payload_len(), limit)?;
-    Ok((outcome, reply))
-}
-
 pub(super) fn apply_with_groups(
     service: &mut MatrixMetaService,
     request: MetaRequest,
@@ -1468,18 +1396,18 @@ pub(super) fn apply_with_groups(
     if let MetaRequest::NativeObject(command) = &request {
         if command.read.as_ref().is_some_and(|read| read.kind == 7) {
             return super::native_object_commands::read_placement(
-                service, groups, command, limit, super::staged_lease_sweeper::now_ms()?,
+                service, groups, command, limit, super::lease_sweeper::now_ms()?,
             );
         }
         if !command.is_read() {
-            let (outcome, reply) = super::native_object_commands::prepare(service, groups, command, limit, super::staged_lease_sweeper::now_ms()?)?;
+            let (outcome, reply) = super::native_object_commands::prepare(service, groups, command, limit, super::lease_sweeper::now_ms()?)?;
             outcome.apply(service)?;
             return Ok(reply);
         }
     }
     if let MetaRequest::LogChunk(command) = &request {
         if !command.is_read() {
-            return match super::log_chunk_commands::prepare(service, groups, command, super::staged_lease_sweeper::now_ms()?)? {
+            return match super::log_chunk_commands::prepare(service, groups, command, super::lease_sweeper::now_ms()?)? {
                 super::log_chunk_commands::Decision::Change(outcome, reply) => {
                     outcome.apply(service)?;
                     Ok(reply)
@@ -1487,46 +1415,6 @@ pub(super) fn apply_with_groups(
                 super::log_chunk_commands::Decision::Unchanged(reply) => Ok(reply),
             };
         }
-    }
-    if let MetaRequest::StagedAllocation(command) = &request {
-        if !command.is_read() {
-            let (outcome, reply) = super::staged_allocation_commands::prepare(service, groups, command, limit)?;
-            outcome.apply(service)?;
-            return Ok(reply);
-        }
-    }
-    if let MetaRequest::ManifestRetention(command) = &request {
-        if !command.is_read() {
-            let (outcome, reply) = decide_retention(service, command, limit)?;
-            outcome.apply(service)?;
-            return Ok(reply);
-        }
-    }
-    if let MetaRequest::PlanAppendRoutes(command) = &request {
-        command.validate()?;
-        let (current, stored) = service.object_manifests.get_with_digest(&super::meta_message::object_id(&command.bucket, &command.key))?
-            .ok_or_else(|| ObjectError::PreconditionFailed("append plan prior manifest missing".into()))?;
-        if current.deleted || current.format_version != 2 || current.generation != command.generation
-            || stored.digest != command.manifest_sha256 {
-            return Err(ObjectError::PreconditionFailed("append plan prior manifest changed".into()));
-        }
-        let MetaReply::Plan(plan) = apply_to_meta(service, MetaRequest::PlanObjectPlacement {
-            bucket: command.bucket.clone(), key: command.key.clone(), length: command.length,
-            replica_count: command.replica_count,
-        }, limit)? else { unreachable!() };
-        if plan.node_ids.iter().any(|id| groups.get(id).is_none()) {
-            return Err(ObjectError::PreconditionFailed("append plan selected an unconfigured group".into()));
-        }
-        let routes = if plan.node_ids.len() <= 32 {
-            plan.node_ids.iter().map(|id| groups.routing_view(id)).collect::<Result<Vec<_>, _>>()?
-        } else { Vec::new() };
-        let value = super::append_plan::AppendPlanReply { version: 1,
-            plan: MetaReply::Plan(plan).encode_payload(), routes, generation: command.generation,
-            manifest_sha256: command.manifest_sha256.clone() };
-        value.checked_plan()?;
-        let reply = MetaReply::AppendPlan(value);
-        super::message::check_reply_size(reply.payload_len(), limit.min(super::append_plan::MAX_REPLY_BYTES))?;
-        return Ok(reply);
     }
     if let MetaRequest::PlanObjectPlacementRoutes { bucket, key, length, replica_count }
     | MetaRequest::PlanObjectWriteRoutes { bucket, key, length, replica_count }
@@ -1736,30 +1624,11 @@ pub(super) fn apply_to_meta(
     match request {
         MetaRequest::Features(command) if command.is_read() => super::features_commands::read(guard, &command),
         MetaRequest::Features(_) => Err(ObjectError::InvalidArgument("feature changes require catalog dispatch".into())),
-        MetaRequest::NativeObject(command) if command.is_read() => super::native_object_commands::read(guard, &command, max_payload_bytes, super::staged_lease_sweeper::now_ms()?),
+        MetaRequest::NativeObject(command) if command.is_read() => super::native_object_commands::read(guard, &command, max_payload_bytes, super::lease_sweeper::now_ms()?),
         MetaRequest::NativeObject(_) => Err(ObjectError::InvalidArgument("native object mutations require catalog dispatch".into())),
         MetaRequest::LogChunk(command) if command.is_read() => super::log_chunk_commands::read(guard, &command),
         MetaRequest::LogChunk(_) => Err(ObjectError::InvalidArgument("log chunk changes require catalog dispatch".into())),
         MetaRequest::PublishChunkManifest(_) => Err(ObjectError::InvalidArgument("chunk manifest publication requires durable dispatch".into())),
-        MetaRequest::StagedAllocation(command) => super::staged_allocation_commands::read(guard, &command, max_payload_bytes),
-        MetaRequest::ManifestRetention(command) => {
-            command.validate()?;
-            let mut value = crate::manifest_retention::ManifestRetentionReply { version: 1, ..Default::default() };
-            match command.action {
-                3 => {
-                    let record = guard.object_manifests.retained_manifest(command.retention_id)
-                        .ok_or_else(|| ObjectError::NotFound("retained manifest missing".into()))?;
-                    let remaining = super::read_session_commands::remaining(record)?;
-                    if remaining != 0 { value.version = 3; value.lease_ms = remaining; }
-                    value.retained = Some(record.clone());
-                }
-                4 => (value.retention_ids, value.has_more) = guard.object_manifests.retention_ids(command.retention_id, command.limit as usize),
-                _ => return Err(ObjectError::InvalidArgument("retention mutation requires durable dispatch".into())),
-            }
-            let reply = MetaReply::ManifestRetention(value);
-            crate::cluster::message::check_reply_size(reply.payload_len(), max_payload_bytes)?;
-            Ok(reply)
-        }
         MetaRequest::ChunkCatalog(_) => Err(ObjectError::InvalidArgument("catalog update requires durable dispatch".into())),
         MetaRequest::AllocateObjectPages { .. } => Err(ObjectError::InvalidArgument(
             "allocation requires durable dispatch".into(),
@@ -1824,7 +1693,6 @@ pub(super) fn apply_to_meta(
         MetaRequest::PlanObjectWriteRoutes { .. } => Err(ObjectError::PreconditionFailed(
             "write plan routes require the chunk catalog".into(),
         )),
-        MetaRequest::PlanAppendRoutes(_) => Err(ObjectError::PreconditionFailed("append plan routes require the chunk catalog".into())),
         MetaRequest::PlanObjectWriteRoutesWide { .. } => Err(ObjectError::PreconditionFailed(
             "wide write plan routes require the chunk catalog".into(),
         )),
@@ -2537,8 +2405,6 @@ mod catalog_recovery_tests;
 mod catalog_command_tests;
 
 #[cfg(test)]
-#[path = "manifest_retention_tests.rs"]
-mod manifest_retention_tests;
 
 
 #[cfg(test)]

@@ -12,7 +12,6 @@
 //                 server_read the metadata server answers a whole-manifest read
 //                 ranged      the metadata server answers a read of 4 MiB in the middle
 //                 client_decode the client decodes and validates the whole-manifest reply
-//                 entries     print raft entries one append costs (page model: reserve + publish)
 mod log_chunk_cost_probes {
     use super::*;
     use crate::cluster::log_chunk_commands::{self as lcc, Decision, LogChunkRequest};
@@ -165,25 +164,6 @@ mod log_chunk_cost_probes {
                         other => panic!("unexpected reply {other:?}"),
                     }
                 }
-            }
-            "entries" => {
-                assert_eq!(model, "page");
-                // a page append reserves, then publishes; count the entries the state machine commits
-                crate::cluster::staged_allocation_commands::prepare_at(
-                    &service,
-                    &groups,
-                    &crate::staged_allocation::StagedAllocationRequest { version: 1, action: 6, ..Default::default() },
-                    8192,
-                    1,
-                )
-                .unwrap()
-                .0
-                .apply(&mut service)
-                .unwrap();
-                let mut manifest = manifest.clone();
-                let before = service.placement_commit_index;
-                append_once(&mut service, &groups, &mut manifest);
-                println!("page model: {} raft entries per append (object at {} extents)", service.placement_commit_index - before, entries);
             }
             other => panic!("unknown BENCH_PHASE {other}"),
         }
