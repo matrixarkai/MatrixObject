@@ -120,6 +120,10 @@ mod tests {
             crate::etag(&bytes[8 + "MOSRSCHUNK22".len()..bytes.len() - 64])
         );
         let mut stream = capture(original.clone(), id()).unwrap().unwrap();
+        let expected_segments = 1 + original.pages.values().map(|state| {
+            3 + usize::from(state.ec_parity_fragment.is_some())
+        }).sum::<usize>();
+        assert_eq!(stream.segments.len(), expected_segments);
         for state in original.pages.values() {
             assert!(stream
                 .segments
