@@ -34,6 +34,19 @@ NR == FNR {
     next
 }
 
+FILENAME == pressure_device {
+    # The marker and uptime occupy four fields. Linux diskstats fields 5
+    # and 8 are the completed-write count and time spent writing in ms.
+    if (NF >= 12 && $2 == "start") {
+        load_writes_start[$1] = $9
+        load_write_ms_start[$1] = $12
+    } else if (NF >= 12 && $2 == "end") {
+        load_writes_end[$1] = $9
+        load_write_ms_end[$1] = $12
+    }
+    next
+}
+
 $1 ~ /^[0-9]+[.][0-9]+$/ && $2 ~ /^worker=[0-9]+$/ && $3 ~ /^completed=[0-9]+$/ {
     timestamp = $1 + 0
     completed = substr($3, 11) + 0
@@ -64,6 +77,14 @@ END {
     }
     for (index_of_window = 1; index_of_window <= window_count; index_of_window++) {
         label = labels[index_of_window]
+        if ((label in load_writes_start) && (label in load_writes_end)) {
+            load_writes = load_writes_end[label] - load_writes_start[label]
+            load_write_ms = load_write_ms_end[label] - load_write_ms_start[label]
+            if (load_writes > 0 && load_write_ms >= 0) {
+                printf "%s NATIVE_PRESSURE_LOAD_DEVICE writes=%.0f write_ms_per_op=%.3f\n", \
+                    label, load_writes, load_write_ms / load_writes
+            }
+        }
         if (label in ends) {
             printf "%s NATIVE_PRESSURE_RATE observed_syncs_per_second=%.2f target_syncs_per_second=%d workers_observed=%d workers_expected=%d\n", \
                 label, rates[label], target_rate, observed[label], expected_workers
