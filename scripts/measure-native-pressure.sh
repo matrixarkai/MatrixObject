@@ -348,13 +348,13 @@ if [[ -n "$fast_scratch" ]]; then
     for ((pair = 1; pair <= scale_pairs; pair++)); do
         if ((pair % 2)); then
             for objects in 128 16384; do
-                MATRIXOBJECT_TEST_FRESH_ANCHOR_HANDOFF=false leg "revision-$objects-baseline-$pair" "$objects" off "$dwell" true "$binary" "" standard fast-commit
-                MATRIXOBJECT_TEST_FRESH_ANCHOR_HANDOFF=true leg "revision-$objects-candidate-$pair" "$objects" off "$dwell" true "$binary" "" standard fast-commit
+                MATRIXOBJECT_REPLICA_PIPELINED_FRESH_HANDOFF=false leg "revision-$objects-baseline-$pair" "$objects" off "$dwell" true "$binary" "" standard fast-commit
+                MATRIXOBJECT_REPLICA_PIPELINED_FRESH_HANDOFF=true leg "revision-$objects-candidate-$pair" "$objects" off "$dwell" true "$binary" "" standard fast-commit
             done
         else
             for objects in 16384 128; do
-                MATRIXOBJECT_TEST_FRESH_ANCHOR_HANDOFF=true leg "revision-$objects-candidate-$pair" "$objects" off "$dwell" true "$binary" "" standard fast-commit
-                MATRIXOBJECT_TEST_FRESH_ANCHOR_HANDOFF=false leg "revision-$objects-baseline-$pair" "$objects" off "$dwell" true "$binary" "" standard fast-commit
+                MATRIXOBJECT_REPLICA_PIPELINED_FRESH_HANDOFF=true leg "revision-$objects-candidate-$pair" "$objects" off "$dwell" true "$binary" "" standard fast-commit
+                MATRIXOBJECT_REPLICA_PIPELINED_FRESH_HANDOFF=false leg "revision-$objects-baseline-$pair" "$objects" off "$dwell" true "$binary" "" standard fast-commit
             done
         fi
     done
