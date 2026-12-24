@@ -538,7 +538,14 @@ fn run_pipelined_fresh(
             };
             jobs.push(first);
         }
-        let Ok(_turn) = writer.lock() else { return };
+        let queue_trace = jobs.first().and_then(|first| {
+            let offered = first.offered_at?;
+            let op = first.request.as_ref().and_then(fresh_create)?;
+            let locking = std::time::Instant::now();
+            Some(((op.volume, op.chunk), locking.saturating_duration_since(offered), locking))
+        });
+        let Ok(turn) = writer.lock() else { return };
+        let queue_trace = queue_trace.map(|(chunk, queued, locking)| (chunk, queued, locking.elapsed()));
         match commit_pipelined_fresh(&replica, &mut jobs, &mut next, &receiver, &mut pending, reserved, limit, &mut reply_scratch) {
             Ok(Some(next_reserved)) => {
                 reserved = next_reserved;
@@ -556,6 +563,13 @@ fn run_pipelined_fresh(
                 }
                 return;
             }
+        }
+        drop(turn);
+        if let Some(((volume, chunk), queued, writer_wait)) = queue_trace {
+            eprintln!(
+                "NATIVE_REPLICA_QUEUE volume={volume} chunk={chunk} queued_ns={} batching_ns=0 writer_wait_ns={}",
+                queued.as_nanos(), writer_wait.as_nanos(),
+            );
         }
     }
 }
