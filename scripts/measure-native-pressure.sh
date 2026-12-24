@@ -187,15 +187,31 @@ def write_and_sync(worker):
             time.sleep(worker / rate)
         count = 0
         next_start = time.monotonic()
+        samples = 0
+        worst_io = 0.0
+        total_io = 0.0
+        worst_lateness = 0.0
         while True:
+            started = time.monotonic()
             offset = count % 64 * len(payload)
             if os.pwrite(fd, payload, offset) != len(payload):
                 raise OSError("short pressure write")
             os.fdatasync(fd)
+            finished = time.monotonic()
+            io_time = finished - started
+            samples += 1
+            worst_io = max(worst_io, io_time)
+            total_io += io_time
+            worst_lateness = max(worst_lateness, started - next_start)
             count += 1
             if count == 1 or count % 16 == 0:
                 with log_lock:
                     print(f"{time.monotonic():.6f} worker={worker} completed={count}")
+                    print(f"PRESSURE_TIMING timestamp={finished:.6f} worker={worker} samples={samples} "
+                          f"mean_io_ms={1000 * total_io / samples:.3f} max_io_ms={1000 * worst_io:.3f} "
+                          f"max_start_late_ms={1000 * worst_lateness:.3f}")
+                samples = 0
+                worst_io = total_io = worst_lateness = 0.0
             # Preserve the schedule across ordinary wakeup delay. After an
             # overrun, start a new interval instead of catching up in a burst.
             now = time.monotonic()
