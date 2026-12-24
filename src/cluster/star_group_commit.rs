@@ -27,6 +27,17 @@ struct Job {
 }
 
 impl Job {
+    fn admitted_to_batch(self) -> Self {
+        #[cfg(test)]
+        {
+            let mut job = self;
+            job.batch_admission = job.offered_at.map(|offered| offered.elapsed());
+            job
+        }
+        #[cfg(not(test))]
+        self
+    }
+
     fn finish(self, result: ResultReply) {
         // The writer still owns the batch, but this job no longer has work queued.
         drop(self.offer);
@@ -422,13 +433,7 @@ fn collect_ready(
         };
         bytes = next;
         mutations = next_mutations;
-        #[cfg(test)]
-        let job = {
-            let mut job = job;
-            job.batch_admission = job.offered_at.map(|offered| offered.elapsed());
-            job
-        };
-        jobs.push(job);
+        jobs.push(job.admitted_to_batch());
     }
     None
 }
@@ -534,7 +539,7 @@ fn run_pipelined_fresh(
             let Some(first) = pending.take().or_else(|| receiver.recv().ok()) else {
                 return;
             };
-            jobs.push(first);
+            jobs.push(first.admitted_to_batch());
         }
         #[cfg(test)]
         let queue_trace = jobs.first().and_then(|first| {
@@ -666,7 +671,7 @@ fn commit_pipelined_fresh(
         #[cfg(test)]
         { directory_time = start.elapsed(); }
         if let Some(first) = pending.take().or_else(|| receiver.try_recv().ok()) {
-            next.push(first);
+            next.push(first.admitted_to_batch());
             *pending = collect_ready(receiver, None, next, limit);
         }
         guard = lock()?;
@@ -706,10 +711,10 @@ fn commit_pipelined_fresh(
     drop(guard);
     #[cfg(test)]
     let trace = trace_durability_start().map(|finished| {
-        let mut chunks = [((0, 0), std::time::Duration::ZERO); MAX_GROUP_REQUESTS];
+        let mut chunks = [((0, 0), std::time::Duration::ZERO, None); MAX_GROUP_REQUESTS];
         for ((request, job), sample) in requests.iter().zip(jobs.iter()).zip(chunks.iter_mut()) {
             let pre_apply = job.offered_at.map_or(lock_time, |offered| start.saturating_duration_since(offered));
-            *sample = ((request.volume, request.chunk), pre_apply);
+            *sample = ((request.volume, request.chunk), pre_apply, job.batch_admission);
         }
         (chunks, finished.duration_since(start))
     });
@@ -722,8 +727,11 @@ fn commit_pipelined_fresh(
     }
     #[cfg(test)]
     if let Some((chunks, apply)) = trace {
-        for ((volume, chunk), pre_apply) in chunks.into_iter().take(count) {
+        for ((volume, chunk), pre_apply, batch_admission) in chunks.into_iter().take(count) {
             trace_replica_durability((volume, chunk), count, pre_apply, lock_time, apply, std::time::Duration::ZERO, true);
+            if let Some(wait) = batch_admission {
+                trace_batch_admission((volume, chunk), wait);
+            }
             eprintln!("NATIVE_FRESH_SYNC volume={volume} chunk={chunk} jobs={count} reservation_ns={} files_ns={} directory_ns={} registry_wait_ns=0 ready_lock_ns=0 ready_ns={}", reservation.as_nanos(), files.as_nanos(), directory_time.as_nanos(), ready_time.as_nanos());
             eprintln!("NATIVE_READY_SYNC volume={volume} chunk={chunk} ready_registry_sync_ns={} ready_anchor_file_ns={} ready_anchor_publish_ns={}", ready_timings.registry.get().as_nanos(), ready_timings.anchor_file.get().as_nanos(), ready_timings.anchor_publish.get().as_nanos());
             eprintln!("NATIVE_RESERVATION_SYNC volume={volume} chunk={chunk} reservation_registry_wait_ns={} anchor_file_ns={} anchor_publish_ns={}", timings.registry.get().as_nanos(), timings.anchor_file.get().as_nanos(), timings.anchor_publish.get().as_nanos());
@@ -768,6 +776,14 @@ fn fresh_create(request: &ReplicaRequest) -> Option<&super::super::log_op::LogOp
         }
         _ => None,
     }
+}
+
+#[cfg(test)]
+fn trace_batch_admission((volume, chunk): (u64, u64), wait: std::time::Duration) {
+    eprintln!(
+        "NATIVE_REPLICA_BATCH_ADMISSION volume={volume} chunk={chunk} batch_admission_ns={}",
+        wait.as_nanos(),
+    );
 }
 
 #[cfg(test)]
@@ -1103,11 +1119,7 @@ fn commit_jobs_with_ready(
         for (chunk, pre_apply, batch_admission) in chunks {
             trace_replica_durability(chunk, jobs, pre_apply, lock, apply, sync, success);
             if let Some(wait) = batch_admission {
-                let (volume, chunk) = chunk;
-                eprintln!(
-                    "NATIVE_REPLICA_BATCH_ADMISSION volume={volume} chunk={chunk} batch_admission_ns={}",
-                    wait.as_nanos(),
-                );
+                trace_batch_admission(chunk, wait);
             }
         }
     }
