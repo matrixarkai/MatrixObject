@@ -666,14 +666,34 @@ fn commit_pipelined_fresh(
         drop(guard);
         #[cfg(test)]
         let start = std::time::Instant::now();
-        batch.sync_files(false)?;
+        #[cfg(all(test, target_os = "linux"))]
+        let filesystem_barrier = std::env::var_os("MATRIXOBJECT_TEST_PIPELINED_FILESYSTEM_BARRIER")
+            .as_deref() == Some(std::ffi::OsStr::new("true"));
+        #[cfg(not(all(test, target_os = "linux")))]
+        let filesystem_barrier = false;
+        #[cfg(all(test, target_os = "linux"))]
+        if filesystem_barrier {
+            use std::os::fd::AsRawFd;
+            let dir = std::fs::File::open(&directory).map_err(io_error)?;
+            // The fresh-chunk fixture places all files directly under this directory.
+            // SAFETY: dir retains the live descriptor until the call completes.
+            if unsafe { libc::syncfs(dir.as_raw_fd()) } != 0 {
+                return Err(io_error(std::io::Error::last_os_error()));
+            }
+            batch.finish_worker_file_sync();
+        }
+        if !filesystem_barrier {
+            batch.sync_files(false)?;
+        }
         #[cfg(test)]
         { files = start.elapsed(); }
-        #[cfg(test)]
-        let start = std::time::Instant::now();
-        crate::log_chunk::sync_log_directory(&directory).map_err(io_error)?;
-        #[cfg(test)]
-        { directory_time = start.elapsed(); }
+        if !filesystem_barrier {
+            #[cfg(test)]
+            let start = std::time::Instant::now();
+            crate::log_chunk::sync_log_directory(&directory).map_err(io_error)?;
+            #[cfg(test)]
+            { directory_time = start.elapsed(); }
+        }
         if let Some(first) = pending.take().or_else(|| receiver.try_recv().ok()) {
             next.push(first.admitted_to_batch());
             *pending = collect_ready(receiver, None, next, limit);
