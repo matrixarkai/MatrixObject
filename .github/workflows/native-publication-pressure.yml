@@ -1,5 +1,5 @@
 name: Native publication disk pressure
-run-name: Native pressure / ${{ inputs.filesystem }} / ${{ inputs.syncs_per_second }} syncs / ${{ inputs.ownership_dwell_us }} us dwell / restore drain ${{ inputs.drain_restore }} / checkpoint ${{ inputs.metadata_checkpoint_profile }}
+run-name: Native pressure${{ inputs.compare_ext4_fast_commit && ' (fast commit)' || '' }} / ${{ inputs.filesystem }} / ${{ inputs.syncs_per_second }} syncs / ${{ inputs.ownership_dwell_us }} us dwell / restore drain ${{ inputs.drain_restore }} / checkpoint ${{ inputs.metadata_checkpoint_profile }}
 on:
   workflow_dispatch:
     inputs:
@@ -31,6 +31,10 @@ on:
       drain_restore:
         description: Flush restored snapshot before replica startup and compare against undrained restore
         default: true
+        type: boolean
+      compare_ext4_fast_commit:
+        description: Compare standard and fast-commit ext4 on separate workload devices
+        default: false
         type: boolean
       baseline_commit:
         description: Optional full commit SHA for a compatible comparison executable
@@ -203,8 +207,16 @@ jobs:
       - name: Run matched comparisons
         env:
           PRESSURE_FILESYSTEM: ${{ inputs.filesystem }}
+          BASELINE_COMMIT: ${{ inputs.baseline_commit }}
+          COMPARE_EXT4_FAST_COMMIT: ${{ inputs.compare_ext4_fast_commit }}
           SEPARATE_PRESSURE_DEVICE: ${{ inputs.separate_pressure_device }}
         run: |
+          if [[ "$COMPARE_EXT4_FAST_COMMIT" == true ]] &&
+             [[ "$PRESSURE_FILESYSTEM" != ext4 || "$SEPARATE_PRESSURE_DEVICE" != true ||
+                -n "${BASELINE_COMMIT}" ]]; then
+            echo 'Fast-commit comparison requires ext4, a separate pressure device, and one executable.' >&2
+            exit 1
+          fi
           if [[ "$PRESSURE_FILESYSTEM" == runner-root ]]; then
             if [[ "$SEPARATE_PRESSURE_DEVICE" == true ]]; then
               echo "A separate pressure device requires the ext4 benchmark filesystem."
@@ -216,17 +228,30 @@ jobs:
 
           volume=$(mktemp -d "$RUNNER_TEMP/native-pressure-volume.XXXXXX")
           cleanup_mounts() {
-            for target in "$volume/pressure" "$volume/mount"; do
+            for target in "$volume/pressure" "$volume/fast" "$volume/mount"; do
               if mountpoint -q "$target"; then sudo umount "$target"; fi
             done
           }
           trap cleanup_mounts EXIT
           mkdir "$volume/mount"
           fallocate -l 4G "$volume/ext4.img"
-          mkfs.ext4 -q -F "$volume/ext4.img"
+          ext4_options=()
+          if [[ "$COMPARE_EXT4_FAST_COMMIT" == true ]]; then
+            ext4_options=(-b 4096 -O ^fast_commit)
+          fi
+          mkfs.ext4 -q -F "${ext4_options[@]}" "$volume/ext4.img"
           sudo mount -o loop,data=ordered,barrier=1 "$volume/ext4.img" "$volume/mount"
           sudo chown "$(id -u):$(id -g)" "$volume/mount"
           export NATIVE_PRESSURE_SCRATCH_ROOT="$volume/mount"
+          if [[ "$COMPARE_EXT4_FAST_COMMIT" == true ]]; then
+            mkdir "$volume/fast"
+            fallocate -l 4G "$volume/fast.img"
+            mkfs.ext4 -q -F -b 4096 -O fast_commit "$volume/fast.img"
+            sudo mount -o loop,data=ordered,barrier=1 "$volume/fast.img" "$volume/fast"
+            sudo chown "$(id -u):$(id -g)" "$volume/fast"
+            export NATIVE_PRESSURE_FAST_ROOT="$volume/fast"
+            tune2fs -l "$volume/fast.img" | grep 'Filesystem features:.*fast_commit'
+          fi
           if [[ "$SEPARATE_PRESSURE_DEVICE" == true ]]; then
             mkdir "$volume/pressure"
             fallocate -l 128M "$volume/pressure.img"
