@@ -63,6 +63,24 @@ struct Entry {
     #[prost(bytes = "vec", tag = "2")]
     outcome: Vec<u8>,
 }
+impl Entry {
+    fn borrowed_outcome(bytes: &[u8]) -> Option<&[u8]> {
+        // Match prost's canonical version-one encoding and borrow the outcome.
+        let after_version = bytes.strip_prefix(&[8, 1])?;
+        if after_version.is_empty() {
+            return Some(after_version);
+        }
+
+        let mut outcome = after_version.strip_prefix(&[18])?;
+        let framed_len = outcome.len();
+        let length = prost::encoding::decode_varint(&mut outcome).ok()?;
+        (length != 0
+            && length == outcome.len() as u64
+            && framed_len - outcome.len() == prost::encoding::encoded_len_varint(length))
+            .then_some(outcome)
+    }
+}
+
 #[derive(Clone, PartialEq, Message)]
 struct Bootstrap {
     #[prost(uint32, tag = "1")]
@@ -617,17 +635,18 @@ fn run(
                 let _observation = progress.applying_outcome();
                 let mut node = application.borrow_mut();
                 if !bytes.is_empty() {
-                    let entry =
-                        Entry::decode(bytes).map_err(|e| RaftError::Storage(e.to_string()))?;
-                    if entry.version != 1 || entry.encode_to_vec() != bytes {
-                        return Err(RaftError::Storage("invalid chunk consensus entry".into()));
-                    }
-                    if !entry.outcome.is_empty() {
-                        if entry.outcome.starts_with(crate::chunk_namespace_fence::MAGIC) {
-                            crate::chunk_namespace_fence::NamespaceFenceOutcome::from_payload(&entry.outcome)
+                    let outcome = Entry::borrowed_outcome(bytes).ok_or_else(|| {
+                        match Entry::decode(bytes) {
+                            Ok(_) => RaftError::Storage("invalid chunk consensus entry".into()),
+                            Err(error) => storage(error),
+                        }
+                    })?;
+                    if !outcome.is_empty() {
+                        if outcome.starts_with(crate::chunk_namespace_fence::MAGIC) {
+                            crate::chunk_namespace_fence::NamespaceFenceOutcome::from_payload(outcome)
                                 .and_then(|outcome| outcome.apply(&mut node.service)).map_err(storage)?;
                         } else {
-                        let outcome = PageOutcome::from_payload(&entry.outcome)
+                        let outcome = PageOutcome::from_payload(outcome)
                             .map_err(|e| RaftError::Storage(e.to_string()))?;
                         let page = outcome
                             .page_id()
@@ -906,7 +925,7 @@ fn prepare_write_batch(
             continue;
         }
         request.progress.mark(RequestPhase::Preparing);
-        let (payload, reply, over_batch_limit) =
+        let (entry, reply, over_batch_limit) =
             preparation.stage(mutation_page(&request.request), |candidate| {
                 let (outcome, reply) =
                     match prepare_on_candidate(candidate, &request.request, max_pages, limit) {
@@ -914,20 +933,66 @@ fn prepare_write_batch(
                         Err(error) => (Vec::new(), Some(Err(error))),
                     };
                 let has_outcome = !outcome.is_empty();
-                let payload = Entry { version: 1, outcome }.encode_to_vec();
+                let entry = Entry { version: 1, outcome };
                 let over_batch_limit =
-                    !batch.is_empty() && bytes.saturating_add(payload.len()) > 4 * 1024 * 1024;
-                ((payload, reply, over_batch_limit), has_outcome && !over_batch_limit)
+                    !batch.is_empty() && bytes.saturating_add(entry.encoded_len()) > 4 * 1024 * 1024;
+                ((entry, reply, over_batch_limit), has_outcome && !over_batch_limit)
             });
         if over_batch_limit {
             *deferred = Some(request);
             break;
         }
+        let payload = entry.encode_to_vec();
         bytes += payload.len();
         batch.push((payload, (request, reply)));
         if bytes >= 4 * 1024 * 1024 { break; }
     }
     Ok(batch)
+}
+
+#[cfg(test)]
+mod entry_wire_tests {
+    use super::*;
+
+    #[test]
+    fn committed_entry_borrows_the_canonical_prost_outcome() {
+        for length in [0, 1, 127, 128, 16_383, 16_384, 65_536] {
+            let outcome = vec![0x71; length];
+            let wire = Entry {
+                version: 1,
+                outcome: outcome.clone(),
+            }
+            .encode_to_vec();
+            let borrowed = Entry::borrowed_outcome(&wire).unwrap();
+            assert_eq!(borrowed, outcome);
+            assert_eq!(borrowed.as_ptr(), wire[wire.len() - length..].as_ptr());
+        }
+    }
+
+    #[test]
+    fn committed_entry_refuses_noncanonical_or_malformed_encodings() {
+        let invalid: &[&[u8]] = &[
+            &[],
+            &[8, 0],
+            &[8, 2],
+            &[8, 129, 0],
+            &[8, 1, 8, 1],
+            &[8, 1, 18, 0],
+            &[8, 1, 18, 129, 0, 7],
+            &[8, 1, 18, 2, 7],
+            &[8, 1, 18, 1, 7, 0],
+            &[8, 1, 18, 1, 7, 18, 1, 8],
+            &[18, 1, 7, 8, 1],
+            &[8, 1, 24, 1],
+            &[8, 1, 18, 255, 255, 255, 255, 255, 255, 255, 255, 255, 2],
+        ];
+        for bytes in invalid {
+            assert!(Entry::borrowed_outcome(bytes).is_none(), "{bytes:?}");
+            let previously_accepted = Entry::decode(*bytes)
+                .is_ok_and(|entry| entry.version == 1 && entry.encode_to_vec() == *bytes);
+            assert!(!previously_accepted, "{bytes:?}");
+        }
+    }
 }
 
 #[cfg(test)]

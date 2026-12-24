@@ -93,13 +93,17 @@ impl Read for Stream {
         Ok(0)
     }
 }
-fn field(tag: u8, length: u64) -> Vec<u8> {
-    let mut bytes = vec![tag];
-    prost::encoding::encode_varint(length, &mut bytes);
-    bytes
+fn append_field_header(out: &mut Vec<u8>, tag: u8, length: u64) {
+    out.push(tag);
+    prost::encoding::encode_varint(length, out);
 }
+
+fn field_header_len(length: u64) -> usize {
+    1 + prost::encoding::encoded_len_varint(length)
+}
+
 fn framed_len(length: usize) -> u64 {
-    1 + prost::encoding::encoded_len_varint(length as u64) as u64 + length as u64
+    field_header_len(length as u64) as u64 + length as u64
 }
 
 pub(super) fn capture(
@@ -129,14 +133,16 @@ pub(super) fn capture(
     if header.encoded_len() > MAX_CHECKPOINT_BYTES {
         return Ok(None);
     }
-    let header = header.encode_to_vec();
+    let header_length = header.encoded_len();
+    let mut prelude = Vec::with_capacity(2 + framed_len(header_length) as usize);
+    prelude.extend_from_slice(&[8, 2]);
+    append_field_header(&mut prelude, 18, header_length as u64);
+    header.encode(&mut prelude).map_err(storage)?;
     let mut stream = Stream {
         segments: VecDeque::new(),
         length: 0,
     };
-    stream.owned(vec![8, 2]);
-    stream.owned(field(18, header.len() as u64));
-    stream.owned(header);
+    stream.owned(prelude);
     for (id, state) in pages {
         let header = PageHeader {
             volume: id.chunk_id.volume_id(),
@@ -157,16 +163,26 @@ pub(super) fn capture(
         if header.encoded_len() > MAX_CHECKPOINT_BYTES || state.data.len() > MAX_CHECKPOINT_BYTES {
             return Ok(None);
         }
-        let header = header.encode_to_vec();
-        let length = framed_len(header.len())
-            + framed_len(state.data.len())
-            + framed_len(state.fragment_bytes().len());
-        stream.owned(field(26, length));
-        stream.owned(field(10, header.len() as u64));
-        stream.owned(header);
-        stream.owned(field(18, state.data.len() as u64));
+        let header_length = header.encoded_len();
+        let data_length = state.data.len();
+        let fragment_length = state.fragment_bytes().len();
+        let length =
+            framed_len(header_length) + framed_len(data_length) + framed_len(fragment_length);
+        // Group consecutive wire headers while the page payload stays borrowed.
+        let mut prefix = Vec::with_capacity(
+            field_header_len(length)
+                + framed_len(header_length) as usize
+                + field_header_len(data_length as u64),
+        );
+        append_field_header(&mut prefix, 26, length);
+        append_field_header(&mut prefix, 10, header_length as u64);
+        header.encode(&mut prefix).map_err(storage)?;
+        append_field_header(&mut prefix, 18, data_length as u64);
+        stream.owned(prefix);
         stream.push(state.data.clone());
-        stream.owned(field(26, state.fragment_bytes().len() as u64));
+        let mut footer = Vec::with_capacity(field_header_len(fragment_length as u64));
+        append_field_header(&mut footer, 26, fragment_length as u64);
+        stream.owned(footer);
         if let Some(bytes) = &state.ec_parity_fragment {
             stream.push(bytes.clone());
         }
