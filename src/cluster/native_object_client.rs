@@ -144,6 +144,7 @@ pub struct NativeObjectClient {
     publication_connections: Option<PublicationConnections>,
     stage_holder_scratch: String,
     stage_nonce_scratch: Vec<u8>,
+    extend_replica_scratch: Vec<InitializedReplica>,
 }
 
 struct PublicationConnections {
@@ -203,6 +204,7 @@ impl NativeObjectClient {
             publication_connections: None,
             stage_holder_scratch: String::new(),
             stage_nonce_scratch: Vec::new(),
+            extend_replica_scratch: Vec::new(),
         }
     }
     pub fn with_chunk_bytes(mut self, bytes: u64) -> Result<Self, ObjectError> {
@@ -255,7 +257,11 @@ impl NativeObjectClient {
         let result = self.call_native_request(&request);
         let MetaRequest::NativeObject(native) = request else { unreachable!() };
         let stage = match native.operation {
-            Some(Operation::Extend(command)) => command.stage,
+            Some(Operation::Extend(command)) => {
+                self.extend_replica_scratch =
+                    command.chunk.unwrap().initialization.unwrap().replicas;
+                command.stage
+            }
             Some(Operation::Publish(command)) => command.stage,
             _ => unreachable!(),
         };
@@ -782,7 +788,7 @@ impl NativeObjectClient {
             }
             collect_member_replies(&mut pending, &mut replies, #[cfg(test)] None);
         }
-        let mut replicas = Vec::with_capacity(3);
+        let mut identities: [(String, [u8; 16]); 3] = Default::default();
         let mut create_capacity = probe_create.then_some(super::log_op::MAX_OP_DATA);
         for (index, ((client, result), member_id)) in
             clients.iter_mut().zip(replies).zip(group.member_ids).enumerate()
@@ -811,11 +817,7 @@ impl NativeObjectClient {
             create_capacity = create_capacity.and_then(|limit| {
                 capacity_of(&probe, &self.replica).ok().map(|capacity| limit.min(capacity))
             });
-            replicas.push(InitializedReplica {
-                member_id,
-                storage_incarnation: root.to_vec(),
-                ..Default::default()
-            });
+            identities[index] = (member_id, root);
         }
         #[cfg(test)]
         let probe_time = probing.map(|start| start.elapsed());
@@ -830,6 +832,15 @@ impl NativeObjectClient {
                     .checked_add(c.extent.as_ref().unwrap().length)
                     .ok_or_else(|| invalid("stage offset overflow"))
             })?;
+        let extent_index = stage.chunks.len().try_into()
+            .map_err(|_| invalid("too many chunks"))?;
+        let mut replicas = std::mem::take(&mut self.extend_replica_scratch);
+        replicas.resize_with(identities.len(), InitializedReplica::default);
+        for (replica, (member_id, root)) in replicas.iter_mut().zip(identities) {
+            replica.member_id = member_id;
+            replica.storage_incarnation.clear();
+            replica.storage_incarnation.extend_from_slice(&root);
+        }
         let route_group = InlineRouteString::capture(&group.placement_id);
         let owned = NativeOwnedChunk {
             extent: Some(ChunkExtent {
@@ -840,11 +851,7 @@ impl NativeObjectClient {
                 ..Default::default()
             }),
             initialization: Some(InitializedChunk {
-                extent_index: stage
-                    .chunks
-                    .len()
-                    .try_into()
-                    .map_err(|_| invalid("too many chunks"))?,
+                extent_index,
                 replicas,
                 ..Default::default()
             }),
