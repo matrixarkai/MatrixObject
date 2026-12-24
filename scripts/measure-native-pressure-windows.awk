@@ -87,6 +87,11 @@ END {
             sub(/-false-/, "-true-", partner)
             report_pair(label, partner)
         }
+        if (label ~ /^revision-128-(baseline|candidate)-[0-9]+$/) {
+            partner = label
+            sub(/^revision-128-/, "revision-16384-", partner)
+            report_pair(label, partner)
+        }
         if (label ~ /^last-file-128-(false|true)-[0-9]+$/) {
             partner = label
             sub(/-128-/, "-16384-", partner)
