@@ -144,6 +144,9 @@ fn native_object_process_node() {
     let mut server = MetaNodeServer::bind(
         &address,
         MetaNodeOptions {
+            worker_threads: std::env::var("MATRIXOBJECT_METASERVER_THREADS")
+                .map(|value| value.parse().expect("invalid benchmark metadata I/O thread count"))
+                .unwrap_or_else(|_| MetaNodeOptions::default().worker_threads),
             max_payload_bytes: 2 * 1024 * 1024,
             ..Default::default()
         },
