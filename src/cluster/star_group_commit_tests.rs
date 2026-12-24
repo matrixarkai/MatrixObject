@@ -164,6 +164,63 @@ fn idle_fresh_create_releases_state_but_keeps_the_mutation_turn() {
 }
 
 #[test]
+fn pipelined_fresh_acknowledges_current_batch_before_staging_the_successor() {
+    use crate::cluster::log_chunk_store::LogChunkStore;
+    use crate::cluster::log_op::{LogOpRequest, FLAG_CREATE_SEALED};
+
+    let fixture = Fixture::new();
+    let root = {
+        let mut guard = fixture.node.lock().unwrap();
+        let mut store = LogChunkStore::open(fixture.path.parent().unwrap()).unwrap();
+        store.set_publication_writes(true);
+        let root = store.apply(&LogOpRequest::storage_probe()).unwrap().storage_incarnation().unwrap();
+        guard.log_chunks = Some(store);
+        root
+    };
+    let create = |chunk| {
+        let mut request = LogOpRequest::append_published(
+            3, chunk, 1, 9, 0, b"data".to_vec(), [3; 16], 4, [7; 16],
+        ).for_storage(root, [7; 16]);
+        request.flags = FLAG_CREATE_SEALED;
+        job(ReplicaRequest::LogOp(request), 256)
+    };
+    let (first, first_reply) = create(11);
+    let (second, second_reply) = create(12);
+    let (sender, receiver) = mpsc::sync_channel(1);
+    // The first batch was already selected when the successor arrived.
+    let mut jobs = vec![first];
+    let mut next = Vec::new();
+    let mut pending = None;
+    let mut replies = Vec::new();
+    assert!(sender.send(second).is_ok());
+
+    // Reserve the selected first batch using the stock reservation path before
+    // exposing the successor to the handoff stage.
+    let first_request = fresh_create(jobs[0].request.as_ref().unwrap()).unwrap();
+    let mut guard = fixture.node.lock().unwrap();
+    let store = guard.log_chunks.as_mut().unwrap();
+    store.reserve_initial_pipeline_test_batch(&[first_request]).unwrap();
+    drop(guard);
+
+    assert_eq!(
+        commit_pipelined_fresh(&fixture.node, &mut jobs, &mut next, &receiver, &mut pending, true, MAX_PAYLOAD_BYTES, &mut replies).unwrap(),
+        Some(true),
+    );
+    assert!(matches!(first_reply.try_recv(), Ok(Ok(ReplicaReply::LogOp(reply))) if reply.sealed));
+    assert!(matches!(second_reply.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    assert!(!fixture.path.parent().unwrap().join("0000000000000003-000000000000000c.log").exists());
+    assert_eq!(next.len(), 1);
+    assert!(jobs.is_empty());
+
+    assert_eq!(
+        commit_pipelined_fresh(&fixture.node, &mut next, &mut jobs, &receiver, &mut pending, true, MAX_PAYLOAD_BYTES, &mut replies).unwrap(),
+        Some(false),
+    );
+    assert!(matches!(second_reply.try_recv(), Ok(Ok(ReplicaReply::LogOp(reply))) if reply.sealed));
+    assert_eq!(fixture.node.lock().unwrap().log_chunks.as_ref().unwrap().native_anchor_commits(), 3);
+}
+
+#[test]
 fn queued_native_creates_share_reservation_and_completion_anchors() {
     use crate::cluster::log_chunk_store::LogChunkStore;
     use crate::cluster::log_op::{LogOpRequest, FLAG_CREATE_SEALED};

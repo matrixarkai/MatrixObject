@@ -278,6 +278,173 @@ fn mixed_completion_and_reservation_share_one_recovery_boundary() {
 }
 
 #[test]
+fn fresh_batch_handoff_makes_only_the_completed_batch_readable() {
+    use super::super::log_op::{LogOpRequest, FLAG_CREATE_SEALED};
+
+    let directory = Directory::new();
+    let mut chunks = store(&directory.0);
+    let root = probe_storage(&mut chunks);
+    let create = |chunk| {
+        let mut request = LogOpRequest::append_published(
+            3, chunk, 1, 9, 0, b"data".to_vec(), [3; 16], 4, [7; 16],
+        ).for_storage(root, [7; 16]);
+        request.flags = FLAG_CREATE_SEALED;
+        request
+    };
+    let first = create(11);
+    let next = create(12);
+    let mut current = chunks.prepare_fresh_sealed_batch(&[&first]).unwrap().unwrap();
+    assert_eq!(chunks.native_anchor_commits(), 1);
+    assert!(chunks.prepare_fresh_batch_handoff(&current, &[&next]).is_err());
+    current.sync_files(false).unwrap();
+    sync_directory(&directory.0).unwrap();
+    assert!(chunks.prepare_fresh_batch_handoff(&current, &[&first]).unwrap().is_none());
+
+    let (sync, completed) = chunks.prepare_fresh_batch_handoff(&current, &[&next]).unwrap().unwrap();
+    let completed: Vec<_> = chunks.finish_fresh_batch_handoff(current, completed, sync.sync())
+        .unwrap().collect();
+    assert_eq!(chunks.native_anchor_commits(), 2);
+    assert_eq!(completed.len(), 1);
+    assert!(completed[0].as_ref().unwrap().sealed);
+    assert!(!directory.0.join("0000000000000003-000000000000000c.log").exists());
+
+    let mut staged = chunks.stage_handed_off_reservations(&[&next]);
+    staged.sync_files(false).unwrap();
+    sync_directory(&directory.0).unwrap();
+    let mut replies = chunks.finish_fresh_sealed_batch(staged).unwrap();
+    assert!(replies.next().unwrap().unwrap().sealed);
+    assert!(replies.next().is_none());
+    drop(replies);
+    assert_eq!(chunks.native_anchor_commits(), 3);
+    drop(chunks);
+
+    let authority = NativeStorageAuthority::open(&directory.0).unwrap();
+    assert!(authority.is_ready(3, 11));
+    assert!(authority.is_ready(3, 12));
+    assert_eq!(authority.anchor.sequence, 4);
+}
+
+#[test]
+fn fresh_batch_handoff_restarts_before_staging_the_successor() {
+    use super::super::log_op::{LogOpRequest, FLAG_CREATE_SEALED};
+
+    let directory = Directory::new();
+    let mut chunks = store(&directory.0);
+    let root = probe_storage(&mut chunks);
+    let create = |chunk| {
+        let mut request = LogOpRequest::append_published(
+            3, chunk, 1, 9, 0, b"data".to_vec(), [3; 16], 4, [7; 16],
+        ).for_storage(root, [7; 16]);
+        request.flags = FLAG_CREATE_SEALED;
+        request
+    };
+    let current = create(11);
+    let successor = create(12);
+    let mut batch = chunks.prepare_fresh_sealed_batch(&[&current]).unwrap().unwrap();
+    batch.sync_files(false).unwrap();
+    sync_directory(&directory.0).unwrap();
+    let (sync, ready) = chunks.prepare_fresh_batch_handoff(&batch, &[&successor]).unwrap().unwrap();
+    let mut replies = chunks.finish_fresh_batch_handoff(batch, ready, sync.sync()).unwrap();
+    assert!(replies.next().unwrap().unwrap().sealed);
+    assert!(replies.next().is_none());
+    drop(replies);
+    drop(chunks);
+
+    let mut reopened = store(&directory.0);
+    let probe = |chunk| LogOpRequest::publication_probe(3, chunk, 1)
+        .for_storage(root, [7; 16]);
+    assert!(reopened.apply(&probe(11)).unwrap().sealed);
+    assert!(reopened.apply(&probe(12)).is_err());
+    assert!(reopened.apply(&successor).unwrap().sealed);
+    assert!(reopened.apply(&probe(12)).unwrap().sealed);
+}
+
+#[test]
+fn failed_fresh_batch_handoff_recovers_the_prior_reservation() {
+    use super::super::log_op::{LogOpRequest, FLAG_CREATE_SEALED};
+
+    let directory = Directory::new();
+    let mut chunks = store(&directory.0);
+    let root = probe_storage(&mut chunks);
+    let create = |chunk| {
+        let mut request = LogOpRequest::append_published(
+            3, chunk, 1, 9, 0, b"data".to_vec(), [3; 16], 4, [7; 16],
+        ).for_storage(root, [7; 16]);
+        request.flags = FLAG_CREATE_SEALED;
+        request
+    };
+    let current = create(11);
+    let next = create(12);
+    let mut batch = chunks.prepare_fresh_sealed_batch(&[&current]).unwrap().unwrap();
+    batch.sync_files(false).unwrap();
+    sync_directory(&directory.0).unwrap();
+    let (sync, ready_count) = chunks.prepare_fresh_batch_handoff(&batch, &[&next]).unwrap().unwrap();
+
+    let paths = AnchorPaths::new(NativeStorageAuthority::path(&directory.0));
+    let saved_pending = paths.pending.with_extension("fixture-saved");
+    if paths.pending.exists() {
+        std::fs::rename(&paths.pending, &saved_pending).unwrap();
+    }
+    std::fs::create_dir(&paths.pending).unwrap();
+    let synced = sync.sync();
+    assert!(synced.is_err());
+    assert!(chunks.finish_fresh_batch_handoff(batch, ready_count, synced).is_err());
+    std::fs::remove_dir(&paths.pending).unwrap();
+    if saved_pending.exists() {
+        std::fs::rename(saved_pending, &paths.pending).unwrap();
+    }
+    drop(chunks);
+
+    let recovered = NativeStorageAuthority::open(&directory.0).unwrap();
+    assert_eq!(recovered.owners.get(&(3, 11)).unwrap().state, PENDING);
+    assert!(recovered.authorize(3, 11, 1, [7; 16]).is_err());
+    assert!(!recovered.owners.contains_key(&(3, 12)));
+    assert!(!directory.0.join("0000000000000003-000000000000000c.log").exists());
+}
+
+#[cfg(all(target_os = "linux", feature = "metadata-consensus"))]
+#[test]
+fn warmed_fresh_handoff_preparation_uses_no_heap_allocations() {
+    use crate::cluster::meta_server::native_object_path_tests::allocation_measurement;
+    use super::super::log_op::{LogOpRequest, FLAG_CREATE_SEALED};
+
+    let directory = Directory::new();
+    let mut chunks = store(&directory.0);
+    let root = probe_storage(&mut chunks);
+    let create = |chunk| {
+        let mut request = LogOpRequest::append_published(
+            3, chunk, 1, 9, 0, b"data".to_vec(), [3; 16], 4, [7; 16],
+        ).for_storage(root, [7; 16]);
+        request.flags = FLAG_CREATE_SEALED;
+        request
+    };
+    let first = create(11);
+    let second = create(12);
+    let third = create(13);
+    let mut batch = chunks.prepare_fresh_sealed_batch(&[&first]).unwrap().unwrap();
+
+    for (next, measure) in [(&second, false), (&third, true)] {
+        batch.sync_files(false).unwrap();
+        sync_directory(&directory.0).unwrap();
+        if measure {
+            allocation_measurement::start();
+        }
+        let prepared = chunks.prepare_fresh_batch_handoff(&batch, &[next]);
+        if measure {
+            assert_eq!(allocation_measurement::finish(), (0, 0));
+        }
+        let (sync, ready) = prepared.unwrap().unwrap();
+        assert!(chunks.finish_fresh_batch_handoff(batch, ready, sync.sync()).unwrap()
+            .all(|reply| reply.unwrap().sealed));
+        batch = chunks.stage_handed_off_reservations(&[next]);
+    }
+
+    batch.sync_files(false).unwrap();
+    sync_directory(&directory.0).unwrap();
+    assert!(chunks.finish_fresh_sealed_batch(batch).unwrap().all(|reply| reply.unwrap().sealed));
+}
+
+#[test]
 fn fresh_sealed_batch_commits_distinct_owners_and_preserves_retry_checks() {
     use super::super::log_op::{LogOpRequest, FLAG_CREATE_SEALED};
 
