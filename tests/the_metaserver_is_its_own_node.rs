@@ -268,6 +268,23 @@ fn the_metaserver_node_stops_placement_and_not_reads() {
     let token = node_regime::run_token("metaserver-node");
 
     let mut meta_node = processes::start_metaserver(meta_binary, &token, ROSTER_NODES);
+    // The seeded nodes carry a placeholder stamp that the metaserver expires; heartbeat them with
+    // the current time so they are genuinely live for the whole test.
+    {
+        let mut live = store::cluster::RemoteMetaClient::connect(
+            &meta_node.endpoint,
+            &store::cluster::MetaClientOptions::default(),
+        )
+        .expect("the metaserver accepts a heartbeat client");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        for index in 0..ROSTER_NODES {
+            live.heartbeat_placement_node(&format!("data-{index}"), 0, 1 << 30, false, true, now)
+                .expect("a seeded node takes a live heartbeat");
+        }
+    }
     let replicas: Vec<processes::NodeProcess> = (0..REPLICA_NODES)
         .map(|_| processes::start_replica(replica_binary, &token))
         .collect();
