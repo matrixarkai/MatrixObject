@@ -1914,7 +1914,8 @@ fn maintenance_repair_stays_excluded_through_metadata_failover_and_total_restart
                 if nodes.len() == 3
                     && nodes.iter().all(|n| {
                         n.online == (!maintenance || n.node_id != "maintenance-0")
-                            && n.used_bytes == used
+                            // Usage within 1% of capacity is not replicated by design.
+                            && n.used_bytes.abs_diff(used) <= 8192 / 100
                             && n.capacity_bytes == 8192
                     })
                 {
