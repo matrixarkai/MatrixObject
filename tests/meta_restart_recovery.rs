@@ -124,7 +124,10 @@ fn interrupted_snapshot_and_bootstrap_do_not_replace_committed_state() {
     );
     assert!(!dir.snapshot().exists());
     let node = start(&dir.0, "3");
-    let roster = client(&node).list_placement_nodes().unwrap();
+    let mut c = client(&node);
+    revive(&mut c);
+    let roster = c.list_placement_nodes().unwrap();
+    drop(c);
     drop(node);
     std::fs::write(dir.0.join("metadata.pending"), b"partial snapshot").unwrap();
     let node = start(&dir.0, "1");
