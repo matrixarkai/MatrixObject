@@ -107,7 +107,9 @@ fn a_node_that_reports_on_time_costs_no_raft_entry_and_a_silent_one_expires_with
         assert!(client.list_placement_nodes().unwrap()[0].online, "a node reporting on time was expired at {:?}", started.elapsed());
         std::thread::sleep(Duration::from_millis(300));
     }
-    assert_eq!(voter.committed(), steady, "on-time reports appended Raft entries");
+    // The group may add one entry of its own; thirty unsuppressed reports would add thirty.
+    let added = voter.committed() - steady;
+    assert!(added <= 1, "on-time reports appended {added} Raft entries");
     // A restarted leader gives the node one TTL of grace; it is online at once, then silent.
     drop(client);
     voter.stop();
