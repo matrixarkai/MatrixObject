@@ -9,6 +9,21 @@ use matrixobjectstore_rs::cluster::{
 use node_regime::processes;
 use std::path::{Path, PathBuf};
 
+/// The wall clock in milliseconds: nodes must be heartbeated with the current time, because the
+/// metaserver expires a node whose stamp is older than its TTL.
+fn wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+/// Make every seeded node genuinely live (a seeded node carries a placeholder stamp).
+fn revive(c: &mut RemoteMetaClient) {
+    for id in ["data-0", "data-1", "data-2"] {
+        c.heartbeat_placement_node(id, 0, 1 << 30, false, true, wall_ms()).unwrap();
+    }
+}
+
 struct StateDir(PathBuf);
 impl StateDir {
     fn new() -> Self {
@@ -48,7 +63,8 @@ fn roster_and_commit_index_survive_process_kills() {
     let node = start(&dir.0, "3");
     let mut c = client(&node);
     let bootstrap = std::fs::read(dir.snapshot()).unwrap();
-    c.heartbeat_placement_node("data-0", 10, 1 << 30, true, true, 50)
+    revive(&mut c);
+    c.heartbeat_placement_node("data-0", 10, 1 << 30, true, true, wall_ms())
         .unwrap();
     let roster = c.list_placement_nodes().unwrap();
     let status = c.probe().into_result().unwrap();
@@ -62,7 +78,7 @@ fn roster_and_commit_index_survive_process_kills() {
     let mut c = client(&node);
     assert_eq!(c.list_placement_nodes().unwrap(), roster);
     assert_eq!(c.probe().into_result().unwrap(), status);
-    assert_eq!(c.expire_placement_node_heartbeats(10, 100).unwrap(), 3);
+    assert_eq!(c.expire_placement_node_heartbeats(10, wall_ms() + 1000).unwrap(), 3);
     drop(node);
     let node = start(&dir.0, "0");
     let mut c = client(&node);
@@ -120,6 +136,7 @@ fn failed_outcome_append_recovers_last_durable_state() {
     let dir = StateDir::new();
     let node = start(&dir.0, "3");
     let mut c = client(&node);
+    revive(&mut c);
     let roster = c.list_placement_nodes().unwrap();
     let saved = std::fs::read(dir.snapshot()).unwrap();
     // Limit only this disposable child so its next durable append cannot complete.
@@ -127,7 +144,7 @@ fn failed_outcome_append_recovers_last_durable_state() {
         .args(["--pid", &node.pid.to_string(), "--fsize=1:1"])
         .status().unwrap().success());
     assert!(c
-        .heartbeat_placement_node("data-0", 10, 1 << 30, true, true, 50)
+        .heartbeat_placement_node("data-0", 10, 1 << 30, true, true, wall_ms())
         .is_err());
     assert!(c.list_placement_nodes().is_err());
     assert!(c.probe().into_result().is_err());
@@ -198,7 +215,7 @@ fn explicit_roster_and_binary_heartbeats_survive_changed_bootstrap() {
         .unwrap()
         .iter()
         .all(|node| !node.online));
-    c.heartbeat_placement_node("node-a", 11, 1024, false, true, 10)
+    c.heartbeat_placement_node("node-a", 11, 1024, false, true, wall_ms())
         .unwrap();
     let saved = c.list_placement_nodes().unwrap();
     drop(c);

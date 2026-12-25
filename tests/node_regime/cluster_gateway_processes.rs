@@ -170,7 +170,7 @@ impl Cluster {
         .unwrap();
         for member in &members {
             client
-                .heartbeat_placement_node(member, 0, 1 << 28, false, true, 100)
+                .heartbeat_placement_node(member, 0, 1 << 28, false, true, wall_ms())
                 .unwrap();
         }
         let gateway = gateway_process(&endpoints, group_id, extra);
