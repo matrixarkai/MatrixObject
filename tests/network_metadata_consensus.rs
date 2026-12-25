@@ -16,13 +16,6 @@ use std::{
 thread_local! {
     /// The zero-fill chunk the next `Group` created on this thread gives its voters.
     static ZERO_FILL: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
-@@END
-@@FILE /root/mo_retire/tests/network_metadata_consensus.rs
-@@OLD
-        if SUPPRESS_REPORTS.with(|flag| flag.get()) {
-            environment.push(("MATRIXOBJECT_METASERVER_SUPPRESS_UNCHANGED_REPORTS", "1"));
-        }
-@@NEW
     // MATRIXOBJECT_METASERVER_MAX_OBJECTS for the voters of the next Group built on this thread.
     static OBJECT_CAP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// Whether the next `Group` created on this thread lets its leader decide expiry from what it has heard.
@@ -220,9 +213,6 @@ impl Group {
         }
         if let Some(ttl) = &self.heartbeat_ttl {
             environment.push(("MATRIXOBJECT_METASERVER_HEARTBEAT_TTL_MS", ttl));
-        }
-        if SUPPRESS_REPORTS.with(|flag| flag.get()) {
-            environment.push(("MATRIXOBJECT_METASERVER_SUPPRESS_UNCHANGED_REPORTS", "1"));
         }
         if LEADER_LIVENESS.with(|flag| flag.get()) {
             environment.push(("MATRIXOBJECT_METASERVER_LEADER_LIVENESS", "1"));
