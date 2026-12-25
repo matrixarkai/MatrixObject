@@ -72,7 +72,7 @@ on:
         default: false
         type: boolean
       separate_pressure_device:
-        description: Put background writes on a separate ext4 loop device on the same backing filesystem
+        description: Put background writes on a separate ext4 loop device (automatic for fast-commit profiles)
         default: false
         type: boolean
       scale_pairs:
@@ -221,11 +221,12 @@ jobs:
             fast_block_size=1024
             PRESSURE_FILESYSTEM=ext4-fast-commit
           fi
-          if [[ "$PRESSURE_FILESYSTEM" == ext4-fast-commit ]] &&
-             [[ "$SEPARATE_PRESSURE_DEVICE" != true ||
-                -n "${BASELINE_COMMIT}" ]]; then
-            echo 'Fast-commit comparison requires ext4, a separate pressure device, and one executable.' >&2
-            exit 1
+          if [[ "$PRESSURE_FILESYSTEM" == ext4-fast-commit ]]; then
+            if [[ -n "$BASELINE_COMMIT" ]]; then
+              echo 'Fast-commit comparison requires one executable.' >&2
+              exit 1
+            fi
+            SEPARATE_PRESSURE_DEVICE=true
           fi
           if [[ "$PRESSURE_FILESYSTEM" == runner-root ]]; then
             if [[ "$SEPARATE_PRESSURE_DEVICE" == true ]]; then
