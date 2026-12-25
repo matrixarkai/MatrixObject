@@ -156,6 +156,8 @@ pub mod placement;
 #[cfg(feature = "replica-server")]
 pub mod replica_set;
 #[cfg(feature = "replica-server")]
+pub mod striped_replica_set;
+#[cfg(feature = "replica-server")]
 #[path = "replica_rpc_server.rs"]
 pub mod server;
 
@@ -209,6 +211,8 @@ pub use client::{RemoteReplicaClient, ReplicaClientOptions};
 pub use placement::{
     check_quorums, majority, InProcessReplicaSet, ReplicaFanout, ReplicaPlacement,
 };
+#[cfg(feature = "replica-server")]
+pub use striped_replica_set::{StripedReplicaSet, StripedRepairReport};
 #[cfg(feature = "replica-server")]
 pub use replica_set::{
     PageRepairBatch, PageRepairEntry, PageRepairReport, PageRepairStatus, RemoteReplicaSet,
