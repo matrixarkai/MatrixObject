@@ -27,7 +27,7 @@ thread_local! {
 /// one node, set to a value that names the step.
 fn mark(client: &mut RemoteMetaClient, step: u64) {
     client
-        .heartbeat_placement_node("data-0", step + 1, 1 << 30, false, true, step + 10)
+        .heartbeat_placement_node("data-0", step + 1, 1 << 30, false, true, wall_ms())
         .unwrap();
 }
 /// The used bytes the group shows for the node `mark` writes.
@@ -394,7 +394,7 @@ fn process_quorum_preserves_outcomes_across_leader_loss_and_total_restart() {
             .any(|node| node.node_id == "data-0" && node.used_bytes == 32));
     }
     client
-        .heartbeat_placement_node("data-0", 321, 1 << 30, true, true, 500)
+        .heartbeat_placement_node("data-0", 321, 1 << 30, true, true, wall_ms())
         .unwrap();
     let roster = client.list_placement_nodes().unwrap();
     drop(client);
@@ -407,7 +407,7 @@ fn process_quorum_preserves_outcomes_across_leader_loss_and_total_restart() {
     );
     assert!(
         isolated
-            .heartbeat_placement_node("data-0", 999, 1 << 30, false, true, 600)
+            .heartbeat_placement_node("data-0", 999, 1 << 30, false, true, wall_ms())
             .is_err(),
         "isolated leader acknowledged a mutation"
     );
@@ -604,7 +604,7 @@ fn configured_placement_writes_real_chunk_processes_and_recovers_after_failover(
             RemoteReplicaClient::connect(&node.endpoint, &ReplicaClientOptions::default()).unwrap();
         replica.ping().unwrap();
         client
-            .heartbeat_placement_node(&format!("chunk-{i}"), 0, 1 << 28, false, true, 100)
+            .heartbeat_placement_node(&format!("chunk-{i}"), 0, 1 << 28, false, true, wall_ms())
             .unwrap();
     }
     let roster = client.list_placement_nodes().unwrap();
@@ -800,7 +800,7 @@ fn a_chunk_object_round_trips_through_a_star_quorum_and_a_wrong_digest_fails_its
     )
     .unwrap();
     for member in &members {
-        client.heartbeat_placement_node(member, 0, 1 << 28, false, true, 100).unwrap();
+        client.heartbeat_placement_node(member, 0, 1 << 28, false, true, wall_ms()).unwrap();
     }
     let options = ObjectWriteOptions {
         page_bytes: 4096,
@@ -1165,7 +1165,7 @@ fn a_reclaim_sweep_frees_the_pages_of_deleted_and_overwritten_objects_and_only_t
     )
     .unwrap();
     for member in &members {
-        client.heartbeat_placement_node(member, 0, 1 << 28, false, true, 100).unwrap();
+        client.heartbeat_placement_node(member, 0, 1 << 28, false, true, wall_ms()).unwrap();
     }
     let options = ObjectWriteOptions {
         page_bytes: 4096,
@@ -1518,11 +1518,13 @@ fn metadata_checkpoints_restore_roster_and_lagging_processes() {
     let other = (leader + 2) % 3;
     group.kill(lagging);
     let mut client = group.client(leader);
+    // The seeded nodes carry a placeholder stamp that expires; data-2 must be live for the plans below.
+    client.heartbeat_placement_node("data-2", 0, 1 << 30, false, true, wall_ms()).unwrap();
     for id in 0..300u64 {
         mark(&mut client, id);
     }
     client
-        .heartbeat_placement_node("data-0", 12345, 1 << 30, true, true, 900)
+        .heartbeat_placement_node("data-0", 12345, 1 << 30, true, true, wall_ms())
         .unwrap();
     let roster = client.list_placement_nodes().unwrap();
     node_regime::checkpoints::wait_for_checkpoint(
@@ -1547,7 +1549,7 @@ fn metadata_checkpoints_restore_roster_and_lagging_processes() {
     let active = group.leader();
     let mut client = group.client(active);
     client
-        .heartbeat_placement_node("data-1", 777, 1 << 30, true, false, 901)
+        .heartbeat_placement_node("data-1", 777, 1 << 30, true, false, wall_ms())
         .unwrap();
     let final_roster = client.list_placement_nodes().unwrap();
     assert_ne!(final_roster, roster);
@@ -1565,7 +1567,7 @@ fn metadata_checkpoints_restore_roster_and_lagging_processes() {
         .plan_object_placement("bucket", "after-recovery", 64, 2)
         .is_err());
     client
-        .heartbeat_placement_node("data-1", 777, 1 << 30, false, true, 902)
+        .heartbeat_placement_node("data-1", 777, 1 << 30, false, true, wall_ms())
         .unwrap();
     client
         .plan_object_placement("bucket", "after-recovery", 64, 2)
@@ -2844,10 +2846,10 @@ fn a_chunk_write_and_append_switch_groups_when_a_member_of_the_chosen_group_stop
     let mut client = RemoteMetaClient::connect(&meta_endpoint, &meta_options()).unwrap();
     // group-a is online and group-b is not: the first write can only be placed on group-a
     for id in 1..=3 {
-        client.heartbeat_placement_node(&format!("star-{id}"), 0, 1 << 28, false, true, 100).unwrap();
+        client.heartbeat_placement_node(&format!("star-{id}"), 0, 1 << 28, false, true, wall_ms()).unwrap();
     }
     for id in 4..=6 {
-        client.heartbeat_placement_node(&format!("star-{id}"), 0, 1 << 28, false, false, 100).unwrap();
+        client.heartbeat_placement_node(&format!("star-{id}"), 0, 1 << 28, false, false, wall_ms()).unwrap();
     }
     let options = ObjectWriteOptions {
         page_bytes: 4096,
@@ -2873,7 +2875,7 @@ fn a_chunk_write_and_append_switch_groups_when_a_member_of_the_chosen_group_stop
         std::thread::sleep(Duration::from_millis(150));
         let mut other = RemoteMetaClient::connect(&waker_endpoint, &meta_options()).unwrap();
         for id in 4..=6 {
-            other.heartbeat_placement_node(&format!("star-{id}"), 0, 1 << 28, false, true, 200).unwrap();
+            other.heartbeat_placement_node(&format!("star-{id}"), 0, 1 << 28, false, true, wall_ms()).unwrap();
         }
     });
     let policy = FailoverPolicy {
@@ -2955,7 +2957,7 @@ fn the_s3_door_over_chunk_objects_serves_listing_conditions_copy_batch_multipart
     };
     let mut client = RemoteMetaClient::connect(&meta_endpoint, &meta_options()).unwrap();
     for member in &members {
-        client.heartbeat_placement_node(member, 0, 1 << 28, false, true, 100).unwrap();
+        client.heartbeat_placement_node(member, 0, 1 << 28, false, true, wall_ms()).unwrap();
     }
     let options = ObjectWriteOptions {
         page_bytes: 4096,
@@ -3151,7 +3153,7 @@ fn the_s3_door_over_chunk_objects_creates_configures_lists_and_deletes_buckets()
     };
     let mut client = RemoteMetaClient::connect(&meta_endpoint, &meta_options()).unwrap();
     for member in &members {
-        client.heartbeat_placement_node(member, 0, 1 << 28, false, true, 100).unwrap();
+        client.heartbeat_placement_node(member, 0, 1 << 28, false, true, wall_ms()).unwrap();
     }
     let options = ObjectWriteOptions {
         page_bytes: 4096,
@@ -3276,7 +3278,7 @@ fn the_s3_door_over_chunk_objects_keeps_attributes_locks_versions_quotas_and_a_c
     };
     let mut client = RemoteMetaClient::connect(&meta_endpoint, &meta_options()).unwrap();
     for member in &members {
-        client.heartbeat_placement_node(member, 0, 1 << 28, false, true, 100).unwrap();
+        client.heartbeat_placement_node(member, 0, 1 << 28, false, true, wall_ms()).unwrap();
     }
     let options = ObjectWriteOptions {
         page_bytes: 4096,

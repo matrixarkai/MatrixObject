@@ -32,7 +32,7 @@
 //! | `MATRIXOBJECT_REPLICA_OVERLAP_READY_REGISTRY` | `false` | synchronize the unpublished ready registry alongside fresh chunk storage |
 //! | `MATRIXOBJECT_REPLICA_OVERLAP_FRESH_DIRECTORY` | `false` | synchronize the fresh chunk directory alongside file data when ready-registry overlap is enabled |
 //! | `MATRIXOBJECT_REPLICA_IO_THREADS` | request executors | I/O loops; positive and at most request executors; 128 connection slots and one payload byte budget per loop |
-//! | `MATRIXOBJECT_REPLICA_LOCAL_RECOVERY` | `xor` | `peers` uses a durable journal and configured replica repair instead of a local XOR sidecar |
+//! | `MATRIXOBJECT_REPLICA_LOCAL_RECOVERY` | `peers` with a journal and `MATRIXOBJECT_CHUNK_METADATA_ENDPOINTS`, else `xor` | `peers` uses a durable journal and configured replica repair instead of a local XOR sidecar; `xor` keeps one |
 //! | `MATRIXOBJECT_REPLICA_MAX_PAYLOAD_BYTES` | `8388608` | largest payload one frame may declare |
 //! | `MATRIXOBJECT_REPLICA_CAPACITY_BYTES` | `268435456` | total page payload bytes; positive |
 //! | `MATRIXOBJECT_REPLICA_MAX_PAGES` | `65536` | page identities, including empty pages; positive |
@@ -158,7 +158,14 @@ fn main() {
     let resident_page_entries = env_usize("MATRIXOBJECT_REPLICA_RESIDENT_PAGE_ENTRIES", 4096);
     let local_recovery = match std::env::var("MATRIXOBJECT_REPLICA_LOCAL_RECOVERY") {
         Ok(value) => value,
-        Err(std::env::VarError::NotPresent) => "xor".into(),
+        // `peers` needs a durable journal and somebody to repair from: a node enrolled with a
+        // metadata cluster has its peers' repair behind it. A lone journal keeps the local XOR
+        // sidecar, which is the only recovery it has.
+        Err(std::env::VarError::NotPresent) => {
+            let journaled = std::env::var_os("MATRIXOBJECT_REPLICA_JOURNAL").is_some();
+            let enrolled = std::env::var_os("MATRIXOBJECT_CHUNK_METADATA_ENDPOINTS").is_some();
+            if journaled && enrolled { "peers" } else { "xor" }.into()
+        }
         Err(_) => {
             eprintln!("MATRIXOBJECT_REPLICA_LOCAL_RECOVERY must be valid text");
             std::process::exit(2);

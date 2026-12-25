@@ -25,7 +25,7 @@
 //! | `MATRIXOBJECT_METASERVER_MAX_OBJECTS` | `100000` | most objects the catalog may name before creating another is refused with `catalog full` (HTTP 507 at the gateway); 1..=100000, the ceiling the format allows. A tombstone counts: deleting an object keeps its slot. Enforced where the leader decides a publication, never at apply or restore |
 //! | `MATRIXOBJECT_METASERVER_FORGET_PREFIXES` | *(unset)* | comma-separated `bucket/key-prefix` list of keys that are NEVER REUSED (nobody creates a key twice; no create arrives after its delete): a delete under one may drop its tombstone, so the catalog does not fill with tombstones. Only effective once the cluster has raised the forget-prefix feature bit (never raised by default). ORDINARY OBJECTS MUST NOT be listed: dropping the tombstone repeats generation 1 for a recreated key |
 //! | `MATRIXOBJECT_METASERVER_ADDR` | `127.0.0.1:17200` | address to bind; port `0` lets the kernel choose |
-//! | `MATRIXOBJECT_METASERVER_HEARTBEAT_TTL_MS` | `15000` | automatic expiry TTL, 1000..3600000 ms; `0` turns expiry off. The default is five chunk report intervals |
+//! | `MATRIXOBJECT_METASERVER_HEARTBEAT_TTL_MS` | `15000` | automatic expiry TTL, 1000..3600000 ms; anything else, `0` included, is refused before serving. The default is five chunk report intervals |
 //! | `MATRIXOBJECT_METASERVER_SUPPRESS_UNCHANGED_REPORTS` | `1` | `1` answers a chunk health report that changes nothing replicated (same capacity, usage within 1%, replicated stamp younger than a third of the heartbeat TTL) without a log entry; every change and a keepalive every TTL/3 are still replicated; `0` replicates every report. Needs the heartbeat TTL on |
 //! | `MATRIXOBJECT_METASERVER_LEADER_LIVENESS` | `0` | `1` lets the leader decide who is silent from what it has heard, kept in its memory: a node that reports on time costs no log entry however old its replicated stamp is, and a new leader gives every node one TTL of grace. The replicated `last_heartbeat_ms` then means "last replicated". Implies report suppression |
 //! | `MATRIXOBJECT_METASERVER_THREADS` | logical CPUs, clamped to `4..=16` | connections served at once |
@@ -299,13 +299,13 @@ fn main() {
     // ON BY DEFAULT. A data node that stops reporting must leave placement; with expiry off a
     // stopped node stays "online" until something else notices. The default is five of the
     // chunkserver's default 3 s report intervals, so two lost reports never expire a live node.
-    // `0` is the explicit off switch, for deployments that drive health some other way.
+    // There is no off switch: out of range, `0` included, is refused before serving.
     let heartbeat_ttl_ms = env_usize("MATRIXOBJECT_METASERVER_HEARTBEAT_TTL_MS", 15_000) as u64;
-    if heartbeat_ttl_ms != 0 {
-        if let Err(error) = server.enable_heartbeat_expiry(heartbeat_ttl_ms) {
-            eprintln!("invalid heartbeat expiry: {error}");
-            std::process::exit(2);
-        }
+    if let Err(error) = server.enable_heartbeat_expiry(heartbeat_ttl_ms) {
+        eprintln!(
+            "invalid MATRIXOBJECT_METASERVER_HEARTBEAT_TTL_MS {heartbeat_ttl_ms}: {error}"
+        );
+        std::process::exit(2);
     }
 
     // The limit on creating a new object. Out of range is refused, not clamped: a limit that is not the

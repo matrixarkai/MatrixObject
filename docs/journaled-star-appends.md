@@ -9,11 +9,13 @@ compatible.
 
 ## Recovery profile
 
-Standalone nodes retain local XOR recovery by default. Rust options default to
-`local_recovery_sidecar: true`; `chunkserver` defaults
-`MATRIXOBJECT_REPLICA_LOCAL_RECOVERY` to `xor`.
+Rust options default to `local_recovery_sidecar: true`. `chunkserver` defaults
+`MATRIXOBJECT_REPLICA_LOCAL_RECOVERY` to `peers` when the node has a durable journal
+(`MATRIXOBJECT_REPLICA_JOURNAL`) and is enrolled with a metadata cluster
+(`MATRIXOBJECT_CHUNK_METADATA_ENDPOINTS`), and to `xor` otherwise: a standalone node with no peers
+to repair it keeps its local XOR sidecar. Set the variable to override either way.
 
-The three-member Star bring-up script uses `peers`. This profile requires a durable
+The three-member Star bring-up script sets `peers` explicitly. This profile requires a durable
 standalone journal and relies on configured replica repair and the journal for
 recovery instead of keeping a redundant local XOR sidecar. It preserves payload
 checksums, read verification, journal synchronization and the client's `N=3, W=3,
