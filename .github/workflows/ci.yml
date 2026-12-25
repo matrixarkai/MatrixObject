@@ -685,12 +685,6 @@ jobs:
           grep -q '^running 1 test$' /tmp/feature-raise.log
           grep -q 'test result: ok. 1 passed' /tmp/feature-raise.log
 
-      - name: the read grace bit is known and raised like the others
-        run: |
-          set -o pipefail
-          cargo test --locked --all-features --lib cluster::features_commands::tests::the_read_grace_bit_is_known_and_is_raised_like_the_others -- --exact | tee /tmp/read-grace-bit.log
-          grep -q 'test result: ok. 1 passed' /tmp/read-grace-bit.log
-
       - name: minimum supported Rust
         run: |
           rustup toolchain install 1.89.0 --profile minimal --no-self-update

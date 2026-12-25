@@ -8,14 +8,14 @@
 #[test]
 fn a_feature_outcome_applied_to_the_draft_is_undone_with_it() {
     use crate::cluster::{FeaturesRequest, MetaRequestCode};
-    use crate::cluster_features::{FEATURE_COMPACT_APPEND, FEATURE_CHUNK_MANIFEST};
+    use crate::cluster_features::{FEATURE_LOG_CHUNK_LEASES, FEATURE_CHUNK_MANIFEST};
     let (mut service, _groups) = fixture(1, 0);
     let index = service.placement_commit_index;
     let before = service.export_snapshot().to_bytes().unwrap();
     {
         let draft = PlacementDraft::with_records(&mut service, Vec::new(), Vec::new());
         // declared by two voters in one batch: the second is prepared against the first
-        for (voter, bits) in [(1, FEATURE_CHUNK_MANIFEST), (2, FEATURE_CHUNK_MANIFEST | FEATURE_COMPACT_APPEND)] {
+        for (voter, bits) in [(1, FEATURE_CHUNK_MANIFEST), (2, FEATURE_CHUNK_MANIFEST | FEATURE_LOG_CHUNK_LEASES)] {
             let outcome = super::super::features_commands::prepare(
                 draft.service,
                 &FeaturesRequest::declare(voter, bits),

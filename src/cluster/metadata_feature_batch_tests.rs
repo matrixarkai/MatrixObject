@@ -2,9 +2,9 @@
 // Copyright 2026 MatrixArkAI
 use super::*;
 use crate::cluster::FeaturesRequest;
-use crate::cluster_features::{FEATURE_COMPACT_APPEND, FEATURE_RESERVE_NEXT};
+use crate::cluster_features::{FEATURE_LOG_CHUNK_LEASES, FEATURE_FORGET_PREFIX};
 
-const BOTH: u64 = FEATURE_COMPACT_APPEND | FEATURE_RESERVE_NEXT;
+const BOTH: u64 = FEATURE_LOG_CHUNK_LEASES | FEATURE_FORGET_PREFIX;
 
 #[test]
 fn metadata_feature_batch_waits_for_commit_and_replays_in_order() {
