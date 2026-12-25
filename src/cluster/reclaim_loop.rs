@@ -16,13 +16,9 @@
 //!   doors make N inventory scans per interval.
 //! * **A restart is safe.** What the sweep remembers between rounds is in memory only. A door
 //!   that restarts starts every grace clock again, so it frees later and never earlier.
-//! * **It never frees a page of a page-granular object.** The live set is built from the chunk
-//!   catalog alone, so a page that belongs to an object published the page-granular way would
-//!   look unnamed. A round therefore refuses, and forgets what it had seen, while the metadata
-//!   plane holds any such object that is not deleted. A door must still be able to start, so
-//!   this is a refusal per round and not a failure to start, and it is LOUD: a warning with the
-//!   count the first time and then every tenth round, and [`ReclaimStatus::line`]
-//!   (`reclaim_refused_page_objects=N`) so that a sweep that never runs can be seen.
+//! * **The live set is the chunk catalog.** Objects are chunk manifests and nothing else, and a
+//!   metadata plane that holds anything older refuses to load it, so no page can be named by a
+//!   manifest the sweep does not read.
 //! * **A failure ends the round, not the loop.** The connection is dropped and the next round
 //!   opens a new one.
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -40,8 +36,6 @@ pub const DEFAULT_GRACE_MS: u64 = 3_600_000;
 pub const MIN_GRACE_MS: u64 = 60_000;
 /// The most grace accepted (seven days): beyond it the setting is a typing mistake.
 pub const MAX_GRACE_MS: u64 = 604_800_000;
-/// A refused round is reported the first time and then once in this many.
-pub const REFUSAL_LOG_EVERY: u64 = 10;
 /// The least interval accepted between two rounds.
 pub const MIN_INTERVAL_MS: u64 = 1_000;
 
@@ -89,17 +83,10 @@ pub fn resolve_reclaim(grace: Option<&str>, interval: Option<&str>) -> Result<Re
 #[derive(Debug, Default)]
 pub struct ReclaimStatus {
     rounds: AtomicU64,
-    refused: AtomicU64,
-    page_objects: AtomicU64,
     freed: AtomicU64,
 }
 
 impl ReclaimStatus {
-    /// Rounds that did not run because a page-granular object exists.
-    pub fn refused_page_objects(&self) -> u64 {
-        self.refused.load(Ordering::SeqCst)
-    }
-
     /// Rounds attempted, whatever their outcome.
     pub fn rounds(&self) -> u64 {
         self.rounds.load(Ordering::SeqCst)
@@ -110,38 +97,13 @@ impl ReclaimStatus {
         self.freed.load(Ordering::SeqCst)
     }
 
-    /// The page-granular objects the last round found, 0 once none was left.
-    pub fn page_objects(&self) -> u64 {
-        self.page_objects.load(Ordering::SeqCst)
-    }
-
     /// One line an operator or a probe can read.
     pub fn line(&self) -> String {
         format!(
-            "reclaim_refused_page_objects={} page_objects={} rounds={} freed_pages={}",
-            self.refused_page_objects(),
-            self.page_objects(),
+            "reclaim rounds={} freed_pages={}",
             self.rounds(),
             self.freed_pages()
         )
-    }
-}
-
-/// The message of the refusal to start over a data directory written by an earlier build.
-pub fn older_data_directory_message(page_objects: u64) -> String {
-    format!(
-        "older data directory not supported: the metadata plane holds {page_objects} page-granular objects that are not \
-         deleted, and this build stores and reads chunk objects only; data directories from earlier builds are not supported"
-    )
-}
-
-/// Refuse to start over objects this build cannot read or reclaim: any page-granular object that is not
-/// deleted means the data directory was written by an earlier build, and there is no migration.
-pub fn refuse_older_data_directory(client: &mut RemoteMetaClient) -> Result<(), String> {
-    match client.count_page_objects() {
-        Ok(0) => Ok(()),
-        Ok(count) => Err(older_data_directory_message(count)),
-        Err(error) => Err(format!("the metadata plane could not be checked for objects from an earlier build: {error}")),
     }
 }
 
@@ -196,15 +158,6 @@ where
         options: &ObjectWriteOptions,
         status: &ReclaimStatus,
     ) -> Result<ReclaimReport, ObjectError> {
-        let page_objects = client.count_page_objects()?;
-        status.page_objects.store(page_objects, Ordering::SeqCst);
-        if page_objects > 0 {
-            *candidates = Candidates::new();
-            status.refused.fetch_add(1, Ordering::SeqCst);
-            return Err(ObjectError::InvalidArgument(format!(
-                "the reclaim sweep is refused while {page_objects} page-granular objects exist: their pages are named by no chunk manifest"
-            )));
-        }
         let report = client.reclaim_sweep(candidates, now_ms, grace_ms, options)?;
         status.freed.fetch_add(report.freed.len() as u64, Ordering::SeqCst);
         Ok(report)
@@ -218,7 +171,6 @@ where
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|elapsed| elapsed.as_millis() as u64)
                 .unwrap_or(0);
-            let refused_before = self.status.refused_page_objects();
             match self.round(now_ms) {
                 Ok(report) if !report.freed.is_empty() => eprintln!(
                     "reclaim: freed {} pages ({} in the inventory, {} unnamed) {}",
@@ -228,12 +180,6 @@ where
                     self.status.line()
                 ),
                 Ok(_) => {}
-                // the first refusal and then one in ten, so a sweep that never runs is loud and not a flood
-                Err(error) if self.status.refused_page_objects() > refused_before => {
-                    if (self.status.refused_page_objects() - 1) % REFUSAL_LOG_EVERY == 0 {
-                        eprintln!("WARNING: {error}; {}", self.status.line());
-                    }
-                }
                 Err(error) => eprintln!("reclaim round failed: {error}"),
             }
             let mut waited = 0;
@@ -267,13 +213,5 @@ mod tests {
         }
         // the interval may not exceed the grace
         assert!(resolve_reclaim(Some("60000"), Some("60001")).is_err());
-    }
-
-    #[test]
-    fn the_refusal_over_an_older_data_directory_names_it_and_says_there_is_no_migration() {
-        let message = older_data_directory_message(3);
-        assert!(message.contains("older data directory not supported"), "{message}");
-        assert!(message.contains("3 page-granular objects"), "{message}");
-        assert!(message.contains("data directories from earlier builds are not supported"), "{message}");
     }
 }

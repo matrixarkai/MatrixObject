@@ -83,51 +83,6 @@ fn catalog_encoding_and_equality_do_not_depend_on_insertion_order() {
 }
 
 #[test]
-fn a_snapshot_listing_keeps_its_order_and_revision_during_live_writes() {
-    let mut live = seed(128);
-    let captured = live.clone();
-    let mut after = String::new();
-    let mut revision = Vec::new();
-    let mut keys = Vec::new();
-    let mut pages = 0;
-    loop {
-        let mut request = ManifestListRequest {
-            version: 2,
-            bucket: "b".into(),
-            after: after.clone(),
-            limit: 7,
-            expected_revision: revision.clone(),
-            ..Default::default()
-        };
-        let page = captured.list_page(&request).unwrap();
-        if revision.is_empty() {
-            revision = page.revision.clone();
-        }
-        assert_eq!(page.revision, revision);
-        assert!(!page.entries.is_empty());
-        after = page.entries.last().unwrap().key.clone();
-        keys.extend(page.entries.into_iter().map(|entry| entry.key));
-        live.apply(&ManifestOutcome::decide(None, value(128 + pages)).unwrap())
-            .unwrap();
-        pages += 1;
-        request.expected_revision = revision.clone();
-        assert!(matches!(
-            live.list_page(&request),
-            Err(ObjectError::PreconditionFailed(_))
-        ));
-        if !page.has_more {
-            break;
-        }
-        assert!(pages <= 19);
-    }
-    assert_eq!(
-        keys,
-        (0..128).map(|index| value(index).key).collect::<Vec<_>>()
-    );
-    assert_eq!(captured.len(), 128);
-}
-
-#[test]
 fn a_captured_catalog_can_be_read_while_the_live_catalog_changes() {
     let mut live = seed(2048);
     let captured = live.clone();

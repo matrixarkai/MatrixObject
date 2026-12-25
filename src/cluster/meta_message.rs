@@ -181,7 +181,6 @@ pub enum MetaRequest {
         key: String,
     },
     ListChunkManifests(crate::object_manifest::ManifestListRequest),
-    ListManifests(crate::object_manifest::ManifestListRequest),
     Membership(super::MembershipRequest),
     ChunkCatalog(super::ChunkCatalogCommand),
     ReadChunkRoute { placement_id: String },
@@ -242,7 +241,6 @@ impl MetaRequest {
             MetaRequest::ReadChunkRoutes { .. } => MetaRequestCode::ReadChunkRoutes,
             MetaRequest::ReadChunkRoutesWide { .. } => MetaRequestCode::ReadChunkRoutesWide,
             MetaRequest::ListChunkRoutes { .. } => MetaRequestCode::ListChunkRoutes,
-            MetaRequest::ListManifests(_) => MetaRequestCode::ListManifests,
             MetaRequest::Features(_) => MetaRequestCode::Features,
             MetaRequest::LogChunk(_) => MetaRequestCode::LogChunk,
             MetaRequest::NativeObject(_) => MetaRequestCode::NativeObject,
@@ -287,7 +285,7 @@ impl MetaRequest {
             MetaRequest::ReadChunkRoutes { placement_ids }
             | MetaRequest::ReadChunkRoutesWide { placement_ids } => return super::chunk_group_route::RouteReads { version: 1, placement_ids: placement_ids.clone() }.encode_to_vec(),
             MetaRequest::ListChunkRoutes { after, limit } => return super::chunk_group_route::RoutePageRead { version: 1, after: after.clone(), limit: *limit }.encode_to_vec(),
-            MetaRequest::ListManifests(request) | MetaRequest::ListChunkManifests(request) => return request.encode_to_vec(),
+            MetaRequest::ListChunkManifests(request) => return request.encode_to_vec(),
             MetaRequest::Features(request) => return request.encode_to_vec(),
             MetaRequest::LogChunk(request) => return request.encode_to_vec(),
             MetaRequest::NativeObject(request) => return request.encode_to_vec(),
@@ -390,9 +388,6 @@ impl MetaRequest {
             let request = super::chunk_group_route::RouteReads::from_wide_payload(payload)?;
             return Ok(Self::ReadChunkRoutesWide { placement_ids: request.placement_ids });
         }
-        if code == MetaRequestCode::ListManifests {
-            return crate::object_manifest::ManifestListRequest::from_payload(payload).map(Self::ListManifests);
-        }
         if code == MetaRequestCode::ListChunkManifests {
             return crate::object_manifest::ManifestListRequest::from_payload(payload).map(Self::ListChunkManifests);
         }
@@ -460,7 +455,6 @@ impl MetaRequest {
             | MetaRequestCode::ReadChunkRoutes
             | MetaRequestCode::ReadChunkRoutesWide
             | MetaRequestCode::ListChunkRoutes
-            | MetaRequestCode::ListManifests
             | MetaRequestCode::Features
             | MetaRequestCode::LogChunk
             | MetaRequestCode::NativeObject
@@ -698,7 +692,7 @@ impl MetaReply {
             return super::chunk_group_route::RouteBatch::from_wide_payload(payload)
                 .map(Self::ChunkRoutes);
         }
-        if matches!(code, MetaRequestCode::ListManifests | MetaRequestCode::ListChunkManifests) {
+        if code == MetaRequestCode::ListChunkManifests {
             return crate::object_manifest::ManifestListPage::from_payload(payload).map(Self::Manifests);
         }
         if code == MetaRequestCode::Features {
@@ -740,7 +734,6 @@ impl MetaReply {
             | MetaRequestCode::ReadChunkRoutes
             | MetaRequestCode::ReadChunkRoutesWide
             | MetaRequestCode::ListChunkRoutes
-            | MetaRequestCode::ListManifests
             | MetaRequestCode::Features
             | MetaRequestCode::LogChunk
             | MetaRequestCode::NativeObject

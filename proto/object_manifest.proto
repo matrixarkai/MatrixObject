@@ -33,26 +33,6 @@ message ManifestOutcome {
 message ManifestCatalogImage {
   uint32 format_version = 1;
   repeated ObjectManifest objects = 2;
-  repeated RetainedManifest retained = 3; // catalog version 2
-  repeated StagedAllocation staged = 4; // catalog version 3
-  uint64 publication_fence = 5; // catalog version 4
-}
-message RetainedManifest {
-  uint64 retention_id = 1;
-  ObjectManifest manifest = 2;
-  uint64 expires_at_ms = 3; // zero is permanent; nonzero protects a read session
-}
-message StagedAllocation {
-  uint32 version = 1;
-  uint64 allocation_id = 2;
-  uint32 page_count = 3;
-  string bucket = 4;
-  string key = 5;
-  uint64 expected_generation = 6; // zero requires absence
-  bool append = 7;
-  uint64 expires_at_ms = 8; // version 2; version 1 requires zero
-  bytes request_nonce = 9; // version 3, 32 bytes
-  uint64 request_ttl_ms = 10; // version 3, immutable initial TTL
 }
 
 // Unique within one retained metadata history. Page indexes are 0..page_count-1.

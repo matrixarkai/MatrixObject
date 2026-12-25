@@ -25,33 +25,12 @@ without measuring memory, open sockets and foreground latency.
 
 ## Ordered implementation
 
-### 1. Protect readers and staged publications
+### 1. Protect readers
 
-Introduce explicit read sessions and staged-write ownership. A reader must keep
-its selected manifest generation alive until completion or a bounded session
-expiry. A writer must retain allocated pages until publication is confirmed or
-its fenced staging ownership expires. Retried operations must distinguish an
-unconfirmed publication from a refused publication.
-
-Explicit durable generation handles are now available through
-`retain_manifest` and `read_retained_object`; see `the retired page-granular guides`.
-These handles require explicit release and do not change ordinary reads.
-Renewable, expiring sessions and an automatic session-read helper are available
-through `the retired page-granular guides`. Ordinary whole-object, range and batch reads
-now acquire exact-generation sessions in fenced catalogs. Native batch selection,
-duplicate-grant sharing and cleanup on failed admission are enforced. Selected
-grant acknowledgements omit the full manifest and are bounded at 63 bytes. Unfenced
-catalogs and pre-activation readers still require migration and drain; session
-journal decisions are independent of extent-list size.
-Explicit owned allocation, publication, resume and abort are available through
-`the retired page-granular guides`. A durable publication fence and atomic live-source
-copy are available through `the retired page-granular guides`. Opt-in staged deadlines,
-renewal and bounded automatic cleanup are available through `the retired page-granular guides`.
-Explicit durable chunk namespace closure and immutable repair pins are available
-through `chunk-namespace-fences.md`. Persistable allocation retry identity is
-available through `the retired page-granular guides`. Automatic fence propagation and
-reader rollout and drain remain unfinished.
-Keep reclamation disabled while completing them.
+A reader must keep its selected object generation alive until completion. Retried
+operations must distinguish an unconfirmed publication from a refused publication.
+Explicit chunk namespace closure and immutable repair pins are available through
+`chunk-namespace-fences.md`. Keep reclamation disabled while completing the rest.
 
 Choose and document failover semantics before adding deletion: either restore
 protection durably or invalidate old sessions and wait out their protection
@@ -167,13 +146,8 @@ an owned, fenced append through three metadata voters and three Star replicas.
 A fixed 4-KiB suffix added 12,552 bytes to the three data journals at every tested
 prefix size. At 4,095 prior extents, publication sent 604,919 bytes and the three
 metadata WALs grew by 1,816,467 bytes. Full manifests in publication, its reply
-and planning explain that original amplification cost. Opt-in compact publication
-now reduces those last-case publication and WAL counts to 190 and 2,283 bytes,
-respectively, with the same suffix data-journal cost. It requires all metadata
-voters and journal readers to support the version 12 outcome before use.
-The compact append helper also uses digest-bound planning, removing the prefix
-extent list from planning replies. Prefix hashing and catalog copies remain
-proportional to the prefix. The protocol includes ownership/CAS guards,
+and planning explain that original amplification cost; the publication that caused it is no longer part of this build.
+The protocol includes ownership/CAS guards,
 mixed-history recovery, metadata leader-loss and minority-read validation.
 The complete local release API window now receives 544 metadata reply bytes at
 each tested prefix size and sends 353–360 bytes for the fixed suffix and group.

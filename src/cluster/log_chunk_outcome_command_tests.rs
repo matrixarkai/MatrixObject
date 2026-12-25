@@ -344,7 +344,7 @@ mod log_chunk_outcome_tests {
         outcome.log_chunk = None;
         assert!(outcome.to_payload().is_err(), "version 15 carries its change");
         let mut outcome = sound.clone();
-        outcome.retention_deadline = Some(Default::default());
+        outcome.forget = true;
         assert!(outcome.to_payload().is_err(), "unrelated state changes");
         let mut outcome = sound.clone();
         outcome.features = Some(Default::default());

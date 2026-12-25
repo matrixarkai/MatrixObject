@@ -15,8 +15,7 @@ It is off by default and does not retire initialized native objects.
 A key may be listed as a forget prefix only if **nobody ever creates it twice and no create of it can
 arrive after its delete**. The catalog cannot check this. If a key under a forget prefix is created again,
 it restarts at generation 1, and anything that treats a generation as identity can be fooled: a client's
-cached ETag (`gen-N`), a leased read session, a copy source, a retained manifest or a staged allocation
-that names the old incarnation. A late create from a fenced writer would also succeed instead of being
+cached ETag (`gen-N`) or a copy source that names the old incarnation. A late create from a fenced writer would also succeed instead of being
 refused. **Ordinary objects must not be listed.**
 
 ## What it does
@@ -31,9 +30,6 @@ refused. **Ordinary objects must not be listed.**
   only then, it sets `forget` (placement outcome field 20) in the outcome; voters never re-decide, so a
   follower configured differently cannot change a committed decision. If that follower later becomes
   leader, its own list governs later deletes. Apply drops the tombstone and the placement record.
-* The leader does not forget a key that its own state still names (a retained manifest, which includes every
-  read session and lease, or a staged allocation): that delete is the ordinary tombstone, and is not an
-  error. It cannot see a gateway's or a client's cache; the contract covers those.
 
 ## What it does not do
 

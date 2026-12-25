@@ -8,7 +8,7 @@
 //! list of full chunks of [`CHUNK`] extents behind `Arc`s, each with its encoded size, plus a
 //! short tail. Appending to a list shares every full chunk with the list it came from and copies
 //! only the tail, so an append costs O(extents / CHUNK + CHUNK) whatever the object holds. The
-//! chunk size is the spacing of the hash-chain checkpoints (`manifest_chain`), so the two line up.
+//! chunk size is 64 extents.
 //!
 //! [`StoredManifest::encode`] produces exactly the bytes `ObjectManifest::encode_to_vec` does,
 //! and [`StoredManifest::encoded_len`] exactly its `encoded_len`; the tests below pin both.
@@ -17,7 +17,7 @@ use prost::Message;
 use std::sync::Arc;
 
 /// Extents per full chunk: the spacing of the hash-chain checkpoints.
-pub(crate) const CHUNK: usize = crate::manifest_chain::CHECKPOINT_EVERY;
+pub(crate) const CHUNK: usize = 64;
 
 /// Protobuf field 6 of `ObjectManifest` (the extents), wire type 2.
 const EXTENT_FIELD_KEY: u8 = (6 << 3) | 2;
@@ -55,10 +55,6 @@ impl ExtentList {
         self.sealed.len() * CHUNK + self.tail.len()
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.sealed.is_empty() && self.tail.is_empty()
-    }
-
     pub(crate) fn iter(&self) -> impl Iterator<Item = &ObjectExtent> {
         self.sealed
             .iter()
@@ -81,26 +77,6 @@ impl ExtentList {
         )
     }
 
-    #[cfg(test)]
-    pub(crate) fn get(&self, index: usize) -> Option<&ObjectExtent> {
-        let (chunk, offset) = (index / CHUNK, index % CHUNK);
-        match self.sealed.get(chunk) {
-            Some(chunk) => chunk.extents.get(offset),
-            None if chunk == self.sealed.len() => self.tail.get(offset),
-            None => None,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn last(&self) -> Option<&ObjectExtent> {
-        self.tail.last().or_else(|| self.sealed.last().and_then(|chunk| chunk.extents.last()))
-    }
-
-    /// The extents from `from` on, copied (a suffix of an append is short).
-    pub(crate) fn tail_from(&self, from: usize) -> Vec<ObjectExtent> {
-        self.iter_from(from).cloned().collect()
-    }
-
     pub(crate) fn to_vec(&self) -> Vec<ObjectExtent> {
         self.iter().cloned().collect()
     }
@@ -118,13 +94,6 @@ impl ExtentList {
         for extent in extents {
             self.push(extent);
         }
-    }
-
-    /// This list followed by `suffix`: the full chunks are shared, the tail is copied.
-    pub(crate) fn with_suffix(&self, suffix: &[ObjectExtent]) -> Self {
-        let mut next = self.clone();
-        next.extend(suffix.iter().cloned());
-        next
     }
 
     /// The bytes the extents take inside the manifest message.
@@ -213,10 +182,6 @@ impl StoredManifest {
         }
     }
 
-    pub(crate) fn object_id(&self) -> crate::ObjectId {
-        crate::ObjectId::new(self.bucket.clone(), self.key.clone())
-    }
-
     /// The encoded size without constructing a temporary manifest header.
     pub(crate) fn encoded_len(&self) -> usize {
         fn scalar(value: u64) -> usize {
@@ -261,19 +226,6 @@ impl StoredManifest {
         let mut buf = Vec::with_capacity(self.encoded_len());
         self.encode_into(&mut buf);
         buf
-    }
-
-    /// This manifest with `suffix` appended, at `generation` and `length`; the chunks are shared.
-    pub(crate) fn extended(&self, suffix: &[ObjectExtent], generation: u64, length: u64) -> Self {
-        Self {
-            format_version: self.format_version,
-            bucket: self.bucket.clone(),
-            key: self.key.clone(),
-            generation,
-            length,
-            extents: self.extents.with_suffix(suffix),
-            deleted: self.deleted,
-        }
     }
 
     /// Whether this holds exactly the manifest `other` is.
@@ -364,49 +316,6 @@ mod tests {
         let stored = StoredManifest::from_ref(&tombstone);
         assert_eq!(stored.encode(), tombstone.encode_to_vec());
         assert!(stored.encode().ends_with(&DELETED_TRUE));
-    }
-
-    #[test]
-    fn appending_shares_every_full_chunk_and_copies_only_the_tail() {
-        let mut state = 7u64;
-        let base = StoredManifest::from_ref(&manifest(200, false, &mut state));
-        assert_eq!(base.extents.len(), 200);
-        let suffix = vec![extent(200, &mut state), extent(201, &mut state)];
-        let longer = base.extended(&suffix, base.generation + 1, base.length + 2);
-        assert_eq!(longer.extents.len(), 202);
-        // 200 = 3 full chunks + 8 in the tail: the three chunks are the same allocations.
-        assert_eq!(longer.extents.shared_chunks(&base.extents), 3);
-        // The same list built from scratch is equal, and encodes identically.
-        let mut flat = base.to_manifest();
-        flat.generation += 1;
-        flat.length += 2;
-        flat.extents.extend(suffix.iter().cloned());
-        let rebuilt = StoredManifest::from_ref(&flat);
-        assert_eq!(longer, rebuilt);
-        assert_eq!(longer.encode(), flat.encode_to_vec());
-        assert_eq!(longer.encoded_len(), flat.encoded_len());
-        // The list it grew from is untouched.
-        assert_eq!(base.extents.len(), 200);
-    }
-
-    #[test]
-    fn filling_the_tail_seals_a_chunk_and_keeps_the_size_exact() {
-        let mut state = 11u64;
-        let mut list = ExtentList::default();
-        let mut flat = Vec::new();
-        for index in 0..(CHUNK * 3 + 5) {
-            let next_extent = extent(index, &mut state);
-            list.push(next_extent.clone());
-            flat.push(next_extent);
-            let message = ObjectManifest { extents: flat.clone(), ..Default::default() };
-            assert_eq!(list.len(), flat.len());
-            assert_eq!(list.encoded_len(), message.encoded_len(), "after {} extents", flat.len());
-            assert_eq!(list.get(index), flat.get(index));
-            assert_eq!(list.last(), flat.last());
-        }
-        assert_eq!(list.get(flat.len()), None);
-        assert_eq!(list.tail_from(CHUNK * 3).len(), 5);
-        assert_eq!(list.to_vec(), flat);
     }
 
     #[test]

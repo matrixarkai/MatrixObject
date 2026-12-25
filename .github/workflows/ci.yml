@@ -694,12 +694,12 @@ jobs:
         run: |
           set -o pipefail
           cargo test --locked --all-features --lib object_manifest::catalog_snapshot_tests:: -- --test-threads=1 | tee /tmp/catalog-snapshots.log
-          grep -q '^test result: ok. 5 passed; 0 failed' /tmp/catalog-snapshots.log
+          grep -q '^test result: ok. 4 passed; 0 failed' /tmp/catalog-snapshots.log
       - name: streamed catalog frames and sink failures
         run: |
           set -o pipefail
           cargo test --locked --all-features --lib object_manifest::catalog_streaming_tests:: -- --test-threads=1 | tee /tmp/catalog-streaming.log
-          grep -q '^test result: ok. 5 passed; 0 failed' /tmp/catalog-streaming.log
+          grep -q '^test result: ok. 6 passed; 0 failed' /tmp/catalog-streaming.log
 
       - name: captured placement roots and worker materialization
         run: |
@@ -2457,12 +2457,6 @@ jobs:
           cargo test --locked --all-features --lib net::chunk_plane::tests::a_chunk_manifest_is_shown_with_one_identity_per_extent_and_two_writes_never_share_one -- --exact --test-threads=1 2>&1 | tee /tmp/chunk-plane.log
           grep -q '^running 1 test$' /tmp/chunk-plane.log
           grep -q '^test result: ok. 1 passed' /tmp/chunk-plane.log
-      - name: the refusal over an older data directory names it and says there is no migration
-        run: |
-          set -euo pipefail
-          cargo test --locked --all-features --lib cluster::reclaim_loop::tests::the_refusal_over_an_older_data_directory_names_it_and_says_there_is_no_migration -- --exact --test-threads=1 2>&1 | tee /tmp/older-data.log
-          grep -q '^running 1 test$' /tmp/older-data.log
-          grep -q '^test result: ok. 1 passed' /tmp/older-data.log
       - name: every guard the workflow pins by name exists
         run: |
           set -euo pipefail

@@ -1147,10 +1147,7 @@ fn apply_with_admission(
         decided.check_legacy_namespace(&guard.service)?;
         if guard.storage.is_some() {
             // Preflight the local snapshot bound before persisting an outcome.
-            let renewal_grows = decided.retention_deadline.as_ref().is_some_and(|change|
-                prost::encoding::encoded_len_varint(change.after) > prost::encoding::encoded_len_varint(change.before));
-            if decided.manifest.is_some() || decided.retention.is_some() || decided.staging.is_some()
-                || decided.publication_fence.is_some() || decided.read_session_open.is_some() || renewal_grows {
+            if decided.manifest.is_some() {
                 let growth = snapshot_growth_bound(&decided);
                 if guard.snapshot_bound.admits_without_measuring(growth) {
                     guard.snapshot_bound.admitted(growth);
@@ -1280,9 +1277,6 @@ pub(super) fn decide_allocation(
     page_count: u32,
     limit: usize,
 ) -> Result<(crate::placement_outcome::PlacementOutcome, MetaReply), ObjectError> {
-    if service.object_manifests.publication_fence() != 0 {
-        return Err(ObjectError::PreconditionFailed("publication fence requires owned allocations".into()));
-    }
     let allocation_id = service
         .placement_commit_index
         .checked_add(1)
@@ -1304,15 +1298,6 @@ pub(super) fn decide_allocation(
         nodes: vec![],
         placements: vec![],
         manifest: None,
-        retention: None,
-        staging: None,
-        publication_fence: None,
-        copy_source: None,
-        retention_deadline: None,
-        read_session_open: None,
-        read_session_removal: None,
-            manifest_append: None,
-            reserved: None,
             features: None,
             log_chunk: None,
             lease_batch: None,
@@ -1482,12 +1467,6 @@ pub(super) fn apply_to_meta(
             crate::cluster::message::check_reply_size(reply.payload_len(), max_payload_bytes)?;
             Ok(reply)
         }
-        MetaRequest::ListManifests(request) => {
-            let reply = MetaReply::Manifests(guard.object_manifests.list_page(&request)?);
-            crate::cluster::message::check_reply_size(reply.payload_len(), max_payload_bytes)?;
-            Ok(reply)
-        }
-
         MetaRequest::ReadChunkGroup { .. } | MetaRequest::ReadChunkRoute { .. }
         | MetaRequest::ListChunkRoutes { .. }
         | MetaRequest::ReadChunkRoutes { .. } | MetaRequest::ReadChunkRoutesWide { .. } => {
