@@ -99,7 +99,6 @@ mod log_chunk_cost_probes {
         let phase: String = env("BENCH_PHASE", "server_read".to_string());
         let entries: usize = env("BENCH_PREFILL", 64);
         let reps: usize = env("BENCH_APPENDS", 20);
-        crate::manifest_chain::set_soundness_checks(false);
         let (mut service, groups) = fixture(1, 0);
         let manifest = if model == "page" { page_manifest(entries) } else { chunk_manifest(entries) };
         publish(&mut service, &manifest);

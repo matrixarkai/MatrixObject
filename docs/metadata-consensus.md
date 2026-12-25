@@ -445,21 +445,7 @@ Callers constructing either option struct without a default update must now
 provide `deadline: None` or an explicit deadline.
 
 
-### Batched linearizable object reads
-
-`RemoteMetaClient::read_objects` accepts one through 32 object names and byte
-limits. It reads their manifests and data-group routes with one Raft quorum
-confirmation, then validates every page against its manifest before returning.
-The sum of the caller-provided byte limits may not exceed 64 MiB. Any missing,
-oversized, damaged or unavailable object fails the call without returning a
-partial result.
-
-Metadata request code 86 carries the ordered names as canonical binary protobuf.
-The reply preserves that order, carries at most four routes per manifest, and
-remains inside the normal 8 MiB frame limit. When routes make the reply too large,
-the metaserver omits them and the client obtains bounded route batches separately.
-An older metaserver that refuses code 86 is handled by issuing the existing
-single-manifest calls. Individual `read_object` behavior is unchanged.
+### Wide route reads
 
 Metadata request code 87 resolves up to eight distinct chunk-group routes after
 one quorum confirmation. Code 82 remains capped at four routes so old clients keep
@@ -468,20 +454,6 @@ through eight routes; a typed unknown-request response selects remembered
 four-route batches for that connection. Transport, integrity, and application
 errors do not trigger this downgrade. An eight-group object therefore reduces
 route confirmation from two metadata reads to one on upgraded servers.
-
-Metadata request code 88 returns the current manifest, an eight-group placement
-plan and the eight committed group routes after one quorum confirmation. Code 85
-retains its four-group reply bound for rolling upgrades. A typed unknown-request
-response selects and remembers the separate manifest, placement and route reads;
-other failures are returned without replay. For eight-group writes this reduces
-three metadata confirmations to one before data-group verification and allocation.
-
-Metadata request code 89 returns one manifest and its first eight committed group
-routes after one quorum confirmation. Code 83 keeps its four-route reply bound.
-Upgraded clients use code 89 for individual object reads and remember a typed
-unknown-request response before using code 83; any other failure is returned
-without replay. An eight-group object read therefore reduces manifest and route
-confirmation from two metadata reads to one.
 
 ### Concurrent immutable data-group writes
 

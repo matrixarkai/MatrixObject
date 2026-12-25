@@ -46,15 +46,9 @@ mod log_chunk_sealed_tests;
 pub mod log_tail;
 #[cfg(test)]
 mod log_tail_tests;
-pub mod manifest_append;
-pub(crate) mod manifest_chain;
-pub mod manifest_copy;
-pub mod manifest_retention;
 pub mod object_manifest;
 pub mod outcome;
 pub mod placement_outcome;
-pub mod read_session_outcome;
-pub mod staged_allocation;
 
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;

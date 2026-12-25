@@ -973,7 +973,6 @@ fn read_only(request: &MetaRequest) -> bool {
         | MetaRequest::ReadChunkRoutes { .. }
         | MetaRequest::ReadChunkRoutesWide { .. }
         | MetaRequest::ListChunkRoutes { .. }
-        | MetaRequest::ListManifests(_)
         | MetaRequest::ReadChunkManifest { .. }
         | MetaRequest::ListChunkManifests(_)
         | MetaRequest::PlanObjectPlacement { .. }
@@ -1985,7 +1984,6 @@ struct PlacementDraft<'a> {
         Option<std::sync::Arc<crate::object_manifest::ManifestEntry>>,
     )>,
     index: u64,
-    publication_fence: u64,
     /// The cluster feature set as it stood: a declaration or a raise prepared against the draft
     /// changes it, and the live service must not keep that before the entry commits.
     features: crate::cluster_features::ClusterFeatures,
@@ -2018,7 +2016,6 @@ impl<'a> PlacementDraft<'a> {
             })
             .collect();
         let index = service.placement_commit_index;
-        let publication_fence = service.object_manifests.publication_fence();
         let features = service.cluster_features.clone();
         let chunk_revision = service.chunk_catalog.revision();
         Self {
@@ -2030,7 +2027,6 @@ impl<'a> PlacementDraft<'a> {
             nodes,
             objects,
             index,
-            publication_fence,
             features,
             leases: Vec::new(),
         }
@@ -2039,9 +2035,6 @@ impl<'a> PlacementDraft<'a> {
 impl Drop for PlacementDraft<'_> {
     fn drop(&mut self) {
         self.service.cluster_features = std::mem::take(&mut self.features);
-        self.service
-            .object_manifests
-            .restore_publication_fence(self.publication_fence);
         for node in self.nodes.drain(..) {
             self.service.nodes.insert(node.node_id.clone(), node);
         }

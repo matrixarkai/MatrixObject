@@ -84,7 +84,6 @@ pub enum MetaRequestCode {
     ReadChunkRoutesWide = 87,
     /// List a bounded page of quorum-confirmed chunk routes.
     ListChunkRoutes = 90,
-    ListManifests = 91,
     /// Declare, raise or read the cluster feature set.
     Features = 96,
     /// Lease an object for log writing, switch it to its next chunk, renew leases in a batch.
@@ -122,7 +121,6 @@ impl MetaRequestCode {
             82 => Some(MetaRequestCode::ReadChunkRoutes),
             87 => Some(MetaRequestCode::ReadChunkRoutesWide),
             90 => Some(MetaRequestCode::ListChunkRoutes),
-            91 => Some(MetaRequestCode::ListManifests),
             96 => Some(MetaRequestCode::Features),
             97 => Some(MetaRequestCode::LogChunk),
             98 => Some(MetaRequestCode::PublishChunkManifest),
@@ -152,7 +150,6 @@ impl MetaRequestCode {
             MetaRequestCode::ReadChunkRoutes,
             MetaRequestCode::ReadChunkRoutesWide,
             MetaRequestCode::ListChunkRoutes,
-            MetaRequestCode::ListManifests,
             MetaRequestCode::Features,
             MetaRequestCode::LogChunk,
             MetaRequestCode::NativeObject,

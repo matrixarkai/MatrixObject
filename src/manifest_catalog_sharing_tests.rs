@@ -31,11 +31,8 @@ fn shared_catalog_entries_isolate_generations_and_keep_canonical_images() {
         ..Default::default()
     };
     let image = CatalogImage {
-        format_version: 1,
+        format_version: CATALOG_FORMAT_VERSION,
         objects: vec![before.clone(), untouched.clone()],
-        retained: vec![],
-        staged: vec![],
-        publication_fence: 0,
     };
     let original_bytes = frame(b"MOMC", &image, MAX_SNAPSHOT).unwrap();
     let mut catalog = ManifestCatalog::from_bytes(&original_bytes).unwrap();

@@ -157,11 +157,8 @@ Known limits:
 * **A restart delays freeing, never advances it.** What a sweeper has seen is in memory, so a restarted door
   starts every grace clock again.
 * **Data directories from earlier builds are not supported.** This build stores and reads chunk objects
-  only, and there is no migration. A door that finds a page-granular object that is not deleted when it
-  starts refuses to start, with `older data directory not supported` and the number of such objects. The
-  sweep also checks before every round (the counter `reclaim_refused_page_objects` counts the rounds it
-  refused) because it takes a page that no chunk manifest names for garbage and would otherwise free the
-  pages of such an object.
+  only, and there is no migration. The metadata plane refuses to load a catalog image or an outcome written in
+  an earlier format, by name, so the sweep's live set (the chunk catalog) is the whole set of named pages.
 * **The digest check is integrity, not access control.** A manifest that names a page keeps it alive;
   publishing assumes trusted cluster clients.
 

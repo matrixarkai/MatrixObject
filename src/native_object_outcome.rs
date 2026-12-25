@@ -636,7 +636,6 @@ impl NativeObjectChange {
                         if catalog.get(&target).is_some()
                             || draft.state.is_staged(&target)
                             || service.object_manifests.get(&target).is_some()
-                            || service.object_manifests.names_key(&target)
                             || service.placements.contains_key(&target)
                         {
                             return Err(refused("native destination name is already owned"));
@@ -677,7 +676,6 @@ impl NativeObjectChange {
                     return Err(invalid("native begin outcome must name its canonical object"));
                 }
                 if service.object_manifests.get(&id).is_some()
-                    || service.object_manifests.names_key(&id)
                     || service.placements.contains_key(&id)
                 {
                     return Err(refused(
@@ -733,7 +731,6 @@ impl NativeObjectChange {
                     .ok_or_else(|| refused("native publication stage is missing"))?;
                 let id = start.header()?.object_id();
                 if service.object_manifests.get(&id).is_some()
-                    || service.object_manifests.names_key(&id)
                     || service.placements.contains_key(&id)
                 {
                     return Err(refused("native publication namespace changed"));

@@ -3,7 +3,6 @@
 //! Binary object extents and conditional publication state. Node wiring is separate.
 use crate::{ChunkId, ObjectError, ObjectId};
 use prost::Message;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 const MAX_MANIFEST: usize = 1024 * 1024;
 
@@ -32,6 +31,8 @@ impl std::hash::Hasher for PageHasher {
 }
 type PageSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<PageHasher>>;
 const MAX_SNAPSHOT: usize = 64 * 1024 * 1024;
+/// The catalog image holds the stored manifests and nothing else.
+const CATALOG_FORMAT_VERSION: u32 = 5;
 /// The most objects a catalog image may hold. This is the CEILING: restore refuses a bigger image and
 /// `apply` refuses to grow past it, on every voter alike, so it can never differ between replicas.
 pub const MAX_OBJECTS: usize = 100_000;
@@ -524,11 +525,6 @@ pub struct ManifestCatalog {
     // Captures share the ordered tree; mutations copy only the changed path.
     objects: imbl::OrdMap<ObjectId, Arc<ManifestEntry>>,
     body_bytes: usize,
-    retained: BTreeMap<u64, Arc<crate::manifest_retention::RetainedManifest>>,
-    retention_bytes: usize,
-    staged: BTreeMap<u64, crate::staged_allocation::StagedAllocation>,
-    staged_bytes: usize,
-    publication_fence: u64,
     // Tombstones retain every generation advance. Rebuild this sum on restore;
     // 100,000 retained u64 generations fit without overflow in u128.
     revision: u128,
@@ -538,24 +534,6 @@ pub struct ManifestCatalog {
 pub(crate) struct ManifestEntry {
     manifest: crate::extent_list::StoredManifest,
     encoded_bytes: usize,
-    /// The hash chain over the manifest's extents and the manifest digest built from it,
-    /// computed on first use or carried forward from the previous entry by an append. The
-    /// entry is immutable and every change to an object builds a new entry, so the digest
-    /// cannot outlive the value it describes. Not part of an entry's identity.
-    digest: std::sync::OnceLock<StoredDigest>,
-}
-/// The chain over a stored manifest's extents and the digest of the manifest.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct StoredDigest {
-    pub(crate) chain: crate::manifest_chain::ChainState,
-    pub(crate) digest: Vec<u8>,
-}
-impl StoredDigest {
-    pub(crate) fn of_stored(manifest: &crate::extent_list::StoredManifest) -> Self {
-        let chain = crate::manifest_chain::ChainState::of_stored(&manifest.extents);
-        let digest = chain.digest_stored(manifest);
-        Self { chain, digest }
-    }
 }
 impl PartialEq for ManifestEntry {
     fn eq(&self, other: &Self) -> bool {
@@ -567,7 +545,7 @@ impl ManifestEntry {
     fn new(manifest: ObjectManifest) -> Self {
         let manifest = crate::extent_list::StoredManifest::from_manifest(manifest);
         let encoded_bytes = framed_size(manifest.encoded_len());
-        Self { manifest, encoded_bytes, digest: std::sync::OnceLock::new() }
+        Self { manifest, encoded_bytes }
     }
 }
 impl std::ops::Deref for ManifestEntry {
@@ -575,82 +553,6 @@ impl std::ops::Deref for ManifestEntry {
     fn deref(&self) -> &crate::extent_list::StoredManifest { &self.manifest }
 }
 impl crate::extent_list::StoredManifest {
-    /// `ObjectManifest::validate_extension` for a stored manifest: `self` is `prefix` plus new
-    /// extents, and only the header and the new extents are checked (against each other and
-    /// against the stored ones).
-    pub(crate) fn validate_extension_of(&self, prefix: &crate::extent_list::StoredManifest) -> Result<(), ObjectError> {
-        crate::validate_bucket(&self.bucket)?;
-        crate::validate_key(&self.key)?;
-        let kept = prefix.extents.len();
-        if !(1..=2).contains(&self.format_version)
-            || self.format_version != prefix.format_version
-            || self.generation == 0
-            || self.extents.len() > 4096
-            || self.extents.len() < kept
-            || self.encoded_len() > MAX_MANIFEST
-        {
-            return Err(invalid(
-                "invalid object manifest version, generation or size",
-            ));
-        }
-        if self.deleted && (self.length != 0 || !self.extents.is_empty()) {
-            return Err(invalid("deleted object manifest contains data"));
-        }
-        let suffix: Vec<&ObjectExtent> = self.extents.iter_from(kept).collect();
-        let mut offset = prefix.length;
-        for extent in &suffix {
-            ChunkId::new(extent.volume_id, extent.chunk_id)?;
-            if extent.group.is_empty()
-                || extent.group.len() > 128
-                || !extent
-                    .group
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-                || (extent.length == 0 && !empty_tail_extent(extent))
-                || extent.write_sequence == 0
-                || !extent_shape_ok(self.format_version, extent)
-                || extent.object_offset != offset
-            {
-                return Err(invalid(
-                    "invalid object extent ordering, identity or bounds",
-                ));
-            }
-            offset = offset
-                .checked_add(extent.length)
-                .ok_or_else(|| invalid("object length overflow"))?;
-        }
-        if offset != self.length {
-            return Err(invalid("object extents do not cover its length"));
-        }
-        // A page may be named once: among the new extents, and against the stored ones.
-        let same_page = |a: &ObjectExtent, b: &ObjectExtent| {
-            a.chunk_id == b.chunk_id
-                && a.page_index == b.page_index
-                && a.volume_id == b.volume_id
-                && a.group == b.group
-        };
-        if suffix.len() <= 16 {
-            for (index, extent) in suffix.iter().enumerate() {
-                if suffix[..index].iter().any(|other| same_page(extent, other))
-                    || prefix.extents.iter().any(|other| same_page(extent, other))
-                {
-                    return Err(invalid(
-                        "invalid object extent ordering, identity or bounds",
-                    ));
-                }
-            }
-        } else {
-            let mut pages = PageSet::with_capacity_and_hasher(self.extents.len(), Default::default());
-            for extent in self.extents.iter() {
-                if !pages.insert((&extent.group, extent.volume_id, extent.chunk_id, extent.page_index)) {
-                    return Err(invalid(
-                        "invalid object extent ordering, identity or bounds",
-                    ));
-                }
-            }
-        }
-        Ok(())
-    }
 }
 fn entry_size(value: &impl Message) -> usize {
     framed_size(value.encoded_len())
@@ -767,257 +669,9 @@ struct CatalogImage {
     format_version: u32,
     #[prost(message, repeated, tag = "2")]
     objects: Vec<ObjectManifest>,
-    #[prost(message, repeated, tag = "3")]
-    retained: Vec<crate::manifest_retention::RetainedManifest>,
-    #[prost(message, repeated, tag = "4")]
-    staged: Vec<crate::staged_allocation::StagedAllocation>,
-    #[prost(uint64, tag = "5")]
-    publication_fence: u64,
 }
 impl ManifestCatalog {
-    pub fn publication_fence(&self) -> u64 { self.publication_fence }
-    fn header_size(&self) -> usize {
-        if self.publication_fence == 0 { 2 } else {
-            3 + prost::encoding::encoded_len_varint(self.publication_fence)
-        }
-    }
-    pub(crate) fn check_publication_fence(&self, before: u64, after: u64) -> Result<(), ObjectError> {
-        if before != 0 || self.publication_fence != before || after == 0 {
-            return Err(invalid("publication fence must advance once from disabled"));
-        }
-        let header = 3 + prost::encoding::encoded_len_varint(after);
-        if self.body_bytes + self.retention_bytes + self.staged_bytes + header > MAX_SNAPSHOT {
-            return Err(ObjectError::PreconditionFailed("publication fence exceeds checkpoint bound".into()));
-        }
-        Ok(())
-    }
-    pub(crate) fn restore_publication_fence(&mut self, id: u64) { self.publication_fence = id; }
-    pub fn staged_allocation(&self, id: u64) -> Option<&crate::staged_allocation::StagedAllocation> {
-        self.staged.get(&id)
-    }
-    pub(crate) fn max_staged_id(&self) -> u64 { self.staged.last_key_value().map_or(0, |(id, _)| *id) }
-    pub(crate) fn check_staging(&self, change: &crate::staged_allocation::StagedAllocationChange) -> Result<(), ObjectError> {
-        let record = match (&change.before, &change.after) {
-            (None, Some(after)) => after,
-            (Some(before), None) => before,
-            (Some(before), Some(after)) if after.renews(before) => {
-                before.validate()?;
-                after
-            }
-            _ => return Err(invalid("staging must create, renew or remove one allocation")),
-        };
-        record.validate()?;
-        if self.staged.get(&record.allocation_id) != change.before.as_ref() {
-            return Err(ObjectError::PreconditionFailed("staging prior state mismatch".into()));
-        }
-        if change.after.is_some() {
-            if record.version >= 2 && self.publication_fence == 0 {
-                return Err(ObjectError::PreconditionFailed("leased staging requires publication fencing".into()));
-            }
-            let released = change.before.as_ref().map_or(0, entry_size);
-            if (change.before.is_none() && self.staged.len() >= crate::staged_allocation::MAX_STAGED_ALLOCATIONS)
-                || self.body_bytes + self.retention_bytes + self.staged_bytes - released + entry_size(record) > MAX_SNAPSHOT - self.header_size() {
-                return Err(ObjectError::PreconditionFailed("staged allocation capacity exceeded".into()));
-            }
-            let current = self.get(&ObjectId::new(record.bucket.clone(), record.key.clone()));
-            if current.map_or(0, |manifest| manifest.generation) != record.expected_generation
-                || (record.append && current.is_none_or(|manifest| manifest.deleted || manifest.format_version != 2)) {
-                return Err(ObjectError::PreconditionFailed("object changed before staging".into()));
-            }
-        }
-        Ok(())
-    }
-    /// Check a reservation made by the same commit that publishes `after` and removes
-    /// `consumed`: the reserved allocation is for the next append to the object just published.
-    /// `body_bytes` is the catalog's size once `after` is stored.
-    pub(crate) fn check_reservation(
-        &self,
-        reserved: &crate::staged_allocation::StagedAllocation,
-        after: &ObjectManifest,
-        body_bytes: usize,
-        consumed: &crate::staged_allocation::StagedAllocation,
-    ) -> Result<(), ObjectError> {
-        self.check_reservation_for(
-            reserved, &after.bucket, &after.key, after.generation, after.deleted, after.format_version,
-            body_bytes, consumed,
-        )
-    }
-    /// `check_reservation` against the header of the published manifest.
-    pub(crate) fn check_reservation_for(
-        &self,
-        reserved: &crate::staged_allocation::StagedAllocation,
-        bucket: &str,
-        key: &str,
-        generation: u64,
-        deleted: bool,
-        format_version: u32,
-        body_bytes: usize,
-        consumed: &crate::staged_allocation::StagedAllocation,
-    ) -> Result<(), ObjectError> {
-        reserved.validate()?;
-        if reserved.version != 2 || !reserved.append || reserved.bucket != bucket
-            || reserved.key != key || reserved.expected_generation != generation
-            || deleted || format_version != 2 {
-            return Err(invalid("invalid reservation for the published manifest"));
-        }
-        if self.publication_fence == 0 {
-            return Err(ObjectError::PreconditionFailed("leased staging requires publication fencing".into()));
-        }
-        if self.staged.get(&consumed.allocation_id) != Some(consumed) || self.staged.contains_key(&reserved.allocation_id) {
-            return Err(ObjectError::PreconditionFailed("reservation prior state mismatch".into()));
-        }
-        // One allocation is removed and one created, so the count is unchanged; the byte
-        // budget is checked with the new manifest stored and the consumed record released.
-        if body_bytes + self.retention_bytes + self.staged_bytes - entry_size(consumed) + entry_size(reserved)
-            > MAX_SNAPSHOT - self.header_size() {
-            return Err(ObjectError::PreconditionFailed("staged allocation capacity exceeded".into()));
-        }
-        Ok(())
-    }
-    pub(crate) fn apply_staging(&mut self, change: &crate::staged_allocation::StagedAllocationChange) -> Result<(), ObjectError> {
-        self.check_staging(change)?;
-        let id = change.before.as_ref().or(change.after.as_ref()).unwrap().allocation_id;
-        self.restore_staging(id, change.after.clone());
-        Ok(())
-    }
-    pub(crate) fn restore_staging(&mut self, id: u64, value: Option<crate::staged_allocation::StagedAllocation>) {
-        if let Some(before) = self.staged.remove(&id) { self.staged_bytes -= entry_size(&before); }
-        if let Some(value) = value {
-            self.staged_bytes += entry_size(&value);
-            self.staged.insert(id, value);
-        }
-    }
-    pub fn retained_manifest(&self, id: u64) -> Option<&crate::manifest_retention::RetainedManifest> {
-        self.retained.get(&id).map(Arc::as_ref)
-    }
-    pub(crate) fn max_retention_id(&self) -> u64 {
-        self.retained.last_key_value().map_or(0, |(id, _)| *id)
-    }
-    pub(crate) fn check_retention(&self, change: &crate::manifest_retention::ManifestRetentionChange) -> Result<(), ObjectError> {
-        let record = match (&change.before, &change.after) {
-            (None, Some(after)) => after,
-            (Some(before), None) => before,
-            _ => return Err(invalid("retention must create or remove one handle")),
-        };
-        record.validate()?;
-        if self.retained_manifest(record.retention_id) != change.before.as_ref() {
-            return Err(ObjectError::PreconditionFailed("retention prior state mismatch".into()));
-        }
-        if change.after.is_some() {
-            if self.retained.len() >= crate::manifest_retention::MAX_RETAINED_MANIFESTS
-                || self.body_bytes + self.retention_bytes + self.staged_bytes + entry_size(record) > MAX_SNAPSHOT - self.header_size() {
-                return Err(ObjectError::PreconditionFailed("retention catalog capacity exceeded".into()));
-            }
-            let manifest = record.manifest.as_ref().unwrap();
-            if !self.matches_expected(&manifest.object_id(), Some(manifest)) {
-                return Err(ObjectError::PreconditionFailed("manifest changed before retention".into()));
-            }
-        }
-        Ok(())
-    }
-    pub(crate) fn apply_retention(&mut self, change: &crate::manifest_retention::ManifestRetentionChange) -> Result<(), ObjectError> {
-        self.check_retention(change)?;
-        let id = change.before.as_ref().or(change.after.as_ref()).unwrap().retention_id;
-        self.restore_retention(id, change.after.clone());
-        Ok(())
-    }
-    pub(crate) fn restore_retention(&mut self, id: u64, value: Option<crate::manifest_retention::RetainedManifest>) {
-        self.restore_retention_arc(id, value.map(Arc::new));
-    }
-    pub(crate) fn restore_retention_arc(&mut self, id: u64, value: Option<Arc<crate::manifest_retention::RetainedManifest>>) {
-        if let Some(previous) = self.retained.remove(&id) {
-            self.retention_bytes -= entry_size(previous.as_ref());
-        }
-        if let Some(value) = value {
-            self.retention_bytes += entry_size(value.as_ref());
-            self.retained.insert(id, value);
-        }
-    }
-    pub(crate) fn check_retention_deadline(&self, change: &crate::manifest_retention::RetentionDeadlineChange)
-        -> Result<usize, ObjectError> {
-        change.validate()?;
-        let record = self.retained.get(&change.retention_id)
-            .filter(|record| record.expires_at_ms == change.before)
-            .ok_or_else(|| ObjectError::PreconditionFailed("read session deadline changed".into()))?;
-        let old_len = record.encoded_len();
-        let new_len = old_len - prost::encoding::encoded_len_varint(change.before)
-            + prost::encoding::encoded_len_varint(change.after);
-        let new_entry = 1 + prost::encoding::encoded_len_varint(new_len as u64) + new_len;
-        let bytes = self.retention_bytes - entry_size(record.as_ref()) + new_entry;
-        if self.body_bytes + bytes + self.staged_bytes > MAX_SNAPSHOT - self.header_size() {
-            return Err(ObjectError::PreconditionFailed("retention catalog capacity exceeded".into()));
-        }
-        Ok(bytes)
-    }
-    pub(crate) fn apply_retention_deadline(&mut self, change: &crate::manifest_retention::RetentionDeadlineChange)
-        -> Result<(), ObjectError> {
-        let bytes = self.check_retention_deadline(change)?;
-        Arc::make_mut(self.retained.get_mut(&change.retention_id).unwrap()).expires_at_ms = change.after;
-        self.retention_bytes = bytes;
-        Ok(())
-    }
-    pub(crate) fn check_read_session_open(&self, open: &crate::read_session_outcome::ReadSessionOpen)
-        -> Result<(ObjectManifest, usize), ObjectError> {
-        open.validate()?;
-        // The stored manifest was validated when it was stored, and its digest is the one
-        // computed once for the stored value: neither is derived again from every extent here.
-        let (stored, cached) = self.get_with_digest(&ObjectId::new(open.bucket.clone(), open.key.clone()))?
-            .filter(|(manifest, _)| !manifest.deleted && manifest.generation == open.generation)
-            .ok_or_else(|| ObjectError::PreconditionFailed("read session generation changed".into()))?;
-        if cached.digest != open.manifest_sha256 {
-            return Err(ObjectError::PreconditionFailed("read session manifest digest changed".into()));
-        }
-        let manifest_len = stored.encoded_len();
-        let manifest = stored.to_manifest();
-        let record_len = 1 + prost::encoding::encoded_len_varint(open.retention_id)
-            + 1 + prost::encoding::encoded_len_varint(manifest_len as u64) + manifest_len
-            + 1 + prost::encoding::encoded_len_varint(open.expires_at_ms);
-        let entry = 1 + prost::encoding::encoded_len_varint(record_len as u64) + record_len;
-        let bytes = self.retention_bytes + entry;
-        if self.retained.contains_key(&open.retention_id) || self.staged.contains_key(&open.retention_id)
-            || self.retained.len() >= crate::manifest_retention::MAX_RETAINED_MANIFESTS
-            || self.body_bytes + bytes + self.staged_bytes > MAX_SNAPSHOT - self.header_size() {
-            return Err(ObjectError::PreconditionFailed("read session catalog capacity or identity conflict".into()));
-        }
-        Ok((manifest, bytes))
-    }
-    pub(crate) fn commit_checked_read_session(&mut self, record: crate::manifest_retention::RetainedManifest, bytes: usize) {
-        self.retained.insert(record.retention_id, Arc::new(record));
-        self.retention_bytes = bytes;
-    }
-    pub(crate) fn check_read_session_removal(&self, removal: &crate::read_session_outcome::ReadSessionRemoval)
-        -> Result<usize, ObjectError> {
-        removal.validate()?;
-        let record = self.retained.get(&removal.retention_id)
-            .filter(|record| record.expires_at_ms == removal.expected_expiry_ms)
-            .ok_or_else(|| ObjectError::PreconditionFailed("read session removal deadline changed".into()))?;
-        Ok(self.retention_bytes - entry_size(record.as_ref()))
-    }
-    pub(crate) fn commit_checked_read_session_removal(&mut self, id: u64, bytes: usize) {
-        let removed = self.retained.remove(&id);
-        debug_assert!(removed.is_some());
-        self.retention_bytes = bytes;
-    }
-    pub(crate) fn list_page(&self, request: &ManifestListRequest) -> Result<ManifestListPage, ObjectError> {
-        request.validate()?;
-        if request.version >= 2 && !request.expected_revision.is_empty()
-            && request.expected_revision != self.revision.to_be_bytes()
-        {
-            return Err(ObjectError::PreconditionFailed("manifest catalog changed during listing".into()));
-        }
-        let start = ObjectId::new(if request.version == 3 { request.after_bucket.clone() }
-            else { request.bucket.clone() }, request.after.clone());
-        let mut values = self.objects.range((std::ops::Bound::Excluded(start), std::ops::Bound::Unbounded))
-            .take_while(|(id, _)| request.version == 3 || id.bucket.as_str() == request.bucket);
-        let entries = values.by_ref().take(request.limit as usize).map(|(_, manifest)| ManifestSummary {
-            key: manifest.key.clone(), generation: manifest.generation,
-            length: manifest.length, deleted: manifest.deleted,
-            bucket: if request.version == 3 { manifest.bucket.clone() } else { String::new() },
-        }).collect();
-        Ok(ManifestListPage { version: request.version, bucket: request.bucket.clone(), entries,
-            has_more: values.next().is_some(),
-            revision: if request.version >= 2 { self.revision.to_be_bytes().to_vec() } else { Vec::new() } })
-    }
+    fn header_size(&self) -> usize { 2 }
     #[cfg(feature = "metadata-consensus")]
     pub(crate) fn restore_entry_arc(&mut self, id: ObjectId, previous: Option<Arc<ManifestEntry>>) {
         let previous_bytes = previous.as_ref().map_or(0, |entry| entry.encoded_bytes);
@@ -1033,29 +687,14 @@ impl ManifestCatalog {
         self.body_bytes += previous_bytes;
     }
     pub(crate) fn encoded_size(&self) -> usize {
-        self.body_bytes + self.retention_bytes + self.staged_bytes + self.header_size() + 12
+        self.body_bytes + self.header_size() + 12
     }
 
     pub fn is_empty(&self) -> bool {
-        self.objects.is_empty() && self.staged.is_empty() && self.publication_fence == 0
+        self.objects.is_empty()
     }
     pub fn len(&self) -> usize {
         self.objects.len()
-    }
-
-    /// Whether a retained manifest (which includes every read session and lease) or a staged allocation names
-    /// `id`. The leader will not forget a key while anything in state still names it. It cannot see a client's
-    /// or a gateway's cache: for those the never-reused contract is what protects the key.
-    pub(crate) fn names_key(&self, id: &ObjectId) -> bool {
-        self.retained.values().any(|record| {
-            record
-                .manifest
-                .as_ref()
-                .is_some_and(|manifest| manifest.bucket == id.bucket.as_str() && manifest.key == id.key.as_str())
-        }) || self
-            .staged
-            .values()
-            .any(|staged| staged.bucket == id.bucket.as_str() && staged.key == id.key.as_str())
     }
 
     /// Drop the entry of `id` the way `restore_entry_arc` does when it removes one: `revision` is the sum of
@@ -1084,14 +723,6 @@ impl ManifestCatalog {
     pub fn get_manifest(&self, id: &ObjectId) -> Option<ObjectManifest> {
         self.objects.get(id).map(|entry| entry.manifest.to_manifest())
     }
-    /// The stored manifest, which was validated when it was stored, and its chain and digest,
-    /// computed once per stored value (an append carries them forward from the entry it
-    /// replaces).
-    pub(crate) fn get_with_digest(&self, id: &ObjectId) -> Result<Option<(&crate::extent_list::StoredManifest, &StoredDigest)>, ObjectError> {
-        let Some(entry) = self.objects.get(id) else { return Ok(None) };
-        let digest = entry.digest.get_or_init(|| StoredDigest::of_stored(&entry.manifest));
-        Ok(Some((&entry.manifest, digest)))
-    }
     #[cfg(feature = "metadata-consensus")]
     pub(crate) fn entry_arc(&self, id: &ObjectId) -> Option<Arc<ManifestEntry>> {
         self.objects.get(id).cloned()
@@ -1101,17 +732,17 @@ impl ManifestCatalog {
         &self,
         outcome: &ManifestOutcome,
     ) -> Result<Option<usize>, ObjectError> {
-        self.check_outcome_with_admission(outcome, None, None)
+        self.check_outcome_with_admission(outcome)
     }
     pub(crate) fn check_outcome_with_admission(
-        &self, outcome: &ManifestOutcome, allocation_id: Option<u64>, source: Option<&crate::manifest_copy::LiveCopySource>,
+        &self, outcome: &ManifestOutcome,
     ) -> Result<Option<usize>, ObjectError> {
         outcome.validate()?;
-        self.check_validated_outcome_with_admission(outcome, allocation_id, source)
+        self.check_validated_outcome_with_admission(outcome)
     }
     /// `check_outcome_with_admission` for an outcome the caller has validated in full.
     pub(crate) fn check_validated_outcome_with_admission(
-        &self, outcome: &ManifestOutcome, allocation_id: Option<u64>, source: Option<&crate::manifest_copy::LiveCopySource>,
+        &self, outcome: &ManifestOutcome,
     ) -> Result<Option<usize>, ObjectError> {
         let after = outcome.after.as_ref().unwrap();
         let id = after.object_id();
@@ -1124,36 +755,11 @@ impl ManifestCatalog {
                 "object manifest changed before publication".into(),
             ));
         }
-        if let Some(source) = source {
-            source.validate()?;
-            let value = self.get(&ObjectId::new(source.bucket.clone(), source.key.clone()))
-                .ok_or_else(|| ObjectError::PreconditionFailed("copy source is missing".into()))?;
-            if value.deleted || value.generation != source.generation
-                || after.format_version != value.format_version || after.extents.len() != value.extents.len()
-                || !after.extents.iter().eq(value.extents.iter()) || after.length != value.length {
-                return Err(ObjectError::PreconditionFailed("copy source changed before publication".into()));
-            }
-        }
-        if self.publication_fence != 0 && allocation_id.is_none() && source.is_none()
-            && !after.extents.is_empty()
-            && outcome.before.as_ref().is_none_or(|before| before.extents != after.extents) {
-            return Err(ObjectError::PreconditionFailed("fresh extents require owned publication".into()));
-        }
         if current.is_none() && self.objects.len() >= MAX_OBJECTS {
             return Err(invalid("manifest catalog exceeds object bound"));
         }
         let body_bytes = self.body_bytes - self.objects.get(&id).map_or(0, |entry| entry.encoded_bytes) + entry_size(after);
-        if !self.staged.is_empty() {
-            for extent in after.extents.iter() {
-                let id = extent.volume_id.checked_shl(32).filter(|_| extent.volume_id <= u32::MAX as u64)
-                    .and_then(|volume| if extent.chunk_id <= u32::MAX as u64 { Some(volume | extent.chunk_id) } else { None });
-                if id.is_some_and(|id| self.staged.contains_key(&id) && Some(id) != allocation_id) {
-                    return Err(ObjectError::PreconditionFailed("owned pages require staged publication".into()));
-                }
-            }
-        }
-        let released = allocation_id.and_then(|id| self.staged.get(&id)).map_or(0, entry_size);
-        if body_bytes + self.retention_bytes + self.staged_bytes - released > MAX_SNAPSHOT - self.header_size() {
+        if body_bytes > MAX_SNAPSHOT - self.header_size() {
             return Err(catalog_image_too_large());
         }
         Ok(Some(body_bytes))
@@ -1165,96 +771,15 @@ impl ManifestCatalog {
         self.commit_checked_manifest(outcome, body_bytes);
         Ok(true)
     }
-    /// The checks of `check_validated_outcome_with_admission` for the publication of a compact
-    /// append: `after` is `before`, the stored manifest, plus new extents (see
-    /// `ManifestAppend::expand_shared`), so only the header of the stored manifest is compared
-    /// and only the new extents are checked against the staged pages. Returns the catalog size
-    /// once `after` is stored.
-    pub(crate) fn check_append_publication(
-        &self,
-        before: &crate::extent_list::StoredManifest,
-        after: &crate::extent_list::StoredManifest,
-        allocation_id: Option<u64>,
-    ) -> Result<usize, ObjectError> {
-        let id = after.object_id();
-        let unchanged = self.get(&id).is_some_and(|stored| {
-            stored.bucket == before.bucket
-                && stored.key == before.key
-                && stored.generation == before.generation
-                && stored.length == before.length
-                && stored.deleted == before.deleted
-                && stored.format_version == before.format_version
-                && stored.extents.len() == before.extents.len()
-        });
-        if !unchanged {
-            return Err(ObjectError::PreconditionFailed(
-                "object manifest changed before publication".into(),
-            ));
-        }
-        let body_bytes = self.body_bytes - self.objects.get(&id).map_or(0, |entry| entry.encoded_bytes)
-            + framed_size(after.encoded_len());
-        if !self.staged.is_empty() {
-            for extent in after.extents.iter_from(before.extents.len()) {
-                let id = extent.volume_id.checked_shl(32).filter(|_| extent.volume_id <= u32::MAX as u64)
-                    .and_then(|volume| if extent.chunk_id <= u32::MAX as u64 { Some(volume | extent.chunk_id) } else { None });
-                if id.is_some_and(|id| self.staged.contains_key(&id) && Some(id) != allocation_id) {
-                    return Err(ObjectError::PreconditionFailed("owned pages require staged publication".into()));
-                }
-            }
-        }
-        let released = allocation_id.and_then(|id| self.staged.get(&id)).map_or(0, entry_size);
-        if body_bytes + self.retention_bytes + self.staged_bytes - released > MAX_SNAPSHOT - self.header_size() {
-            return Err(catalog_image_too_large());
-        }
-        Ok(body_bytes)
-    }
     pub(crate) fn commit_checked_manifest(&mut self, outcome: &ManifestOutcome, body_bytes: usize) {
         let after = outcome.after.as_ref().unwrap();
         let id = after.object_id();
         let old_bytes = self.objects.get(&id).map_or(0, |entry| entry.encoded_bytes);
         let encoded_bytes = body_bytes - (self.body_bytes - old_bytes);
-        // An append keeps every extent of the entry it replaces: its chain and digest are
-        // the old chain extended by the new extents, not a pass over all of them.
-        let digest = std::sync::OnceLock::new();
-        if let Some(previous) = self.objects.get(&id) {
-            let kept = previous.manifest.extents.len();
-            if let Some(stored) = previous.digest.get() {
-                if after.extents.len() >= kept && previous.manifest.extents.iter().eq(after.extents[..kept].iter()) {
-                    let chain = stored.chain.extended(&after.extents[kept..]);
-                    let seeded = StoredDigest { digest: chain.digest(after), chain };
-                    let _ = digest.set(seeded);
-                }
-            }
-        }
         self.objects.insert(id, Arc::new(ManifestEntry {
             manifest: crate::extent_list::StoredManifest::from_ref(after),
             encoded_bytes,
-            digest,
         }));
-        self.revision += 1;
-        self.body_bytes = body_bytes;
-    }
-    /// Store `after`, which extends the stored manifest (`check_append_publication` approved it).
-    /// The stored chunks are shared with the entry it replaces, and its digest is that entry's
-    /// chain extended by the new extents.
-    pub(crate) fn commit_append(&mut self, after: crate::extent_list::StoredManifest, body_bytes: usize) {
-        let id = after.object_id();
-        let old_bytes = self.objects.get(&id).map_or(0, |entry| entry.encoded_bytes);
-        let encoded_bytes = body_bytes - (self.body_bytes - old_bytes);
-        let digest = std::sync::OnceLock::new();
-        if let Some(previous) = self.objects.get(&id) {
-            if let Some(stored) = previous.digest.get() {
-                let kept = previous.manifest.extents.len();
-                let chain = stored.chain.extended_by(after.extents.iter_from(kept));
-                let seeded = StoredDigest { digest: chain.digest_stored(&after), chain };
-                #[cfg(test)]
-                crate::manifest_chain::uncounted(|| {
-                    assert_eq!(seeded, StoredDigest::of_stored(&after), "a carried-forward digest differs from a fresh one")
-                });
-                let _ = digest.set(seeded);
-            }
-        }
-        self.objects.insert(id, Arc::new(ManifestEntry { manifest: after, encoded_bytes, digest }));
         self.revision += 1;
         self.body_bytes = body_bytes;
     }
@@ -1272,36 +797,13 @@ impl ManifestCatalog {
             emit(bytes)
         };
         body(b"MOMC")?;
-        let version = if self.publication_fence != 0 { 4 } else if !self.staged.is_empty() {
-            3
-        } else if self.retained.is_empty() { 1 } else { 2 };
-        body(&[8, version])?;
+        body(&[8, CATALOG_FORMAT_VERSION as u8])?;
         let mut scratch = Vec::new();
         for entry in self.objects.values() {
             scratch.clear();
             scratch.push(18);
             prost::encoding::encode_varint(entry.manifest.encoded_len() as u64, &mut scratch);
             entry.manifest.encode_into(&mut scratch);
-            body(&scratch)?;
-        }
-        for record in self.retained.values() {
-            scratch.clear();
-            scratch.push(26);
-            prost::encoding::encode_varint(record.encoded_len() as u64, &mut scratch);
-            record.encode_raw(&mut scratch);
-            body(&scratch)?;
-        }
-        for record in self.staged.values() {
-            scratch.clear();
-            scratch.push(34);
-            prost::encoding::encode_varint(record.encoded_len() as u64, &mut scratch);
-            record.encode_raw(&mut scratch);
-            body(&scratch)?;
-        }
-        if self.publication_fence != 0 {
-            scratch.clear();
-            scratch.push(40);
-            prost::encoding::encode_varint(self.publication_fence, &mut scratch);
             body(&scratch)?;
         }
         drop(body);
@@ -1323,18 +825,10 @@ impl ManifestCatalog {
     }
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ObjectError> {
         let image: CatalogImage = unframe(b"MOMC", bytes, MAX_SNAPSHOT)?;
-        if !(1..=4).contains(&image.format_version) || image.objects.len() > MAX_OBJECTS
-            || (image.format_version < 4 && image.publication_fence != 0)
-            || (image.format_version == 4 && image.publication_fence == 0)
-            || (image.format_version == 1 && (!image.retained.is_empty() || !image.staged.is_empty()))
-            || (image.format_version == 2 && (image.retained.is_empty() || !image.staged.is_empty()))
-            || (image.format_version == 3 && image.staged.is_empty())
-            || image.retained.len() > crate::manifest_retention::MAX_RETAINED_MANIFESTS
-            || image.staged.len() > crate::staged_allocation::MAX_STAGED_ALLOCATIONS {
+        if image.format_version != CATALOG_FORMAT_VERSION || image.objects.len() > MAX_OBJECTS {
             return Err(invalid("manifest catalog version or count mismatch"));
         }
         let mut result = Self::default();
-        result.publication_fence = image.publication_fence;
         let mut previous = None;
         for value in image.objects {
             value.validate()?;
@@ -1347,37 +841,6 @@ impl ManifestCatalog {
             result.body_bytes += entry.encoded_bytes;
             result.revision += u128::from(entry.generation);
             result.objects.insert(id, Arc::new(entry));
-        }
-        let mut previous = 0;
-        for retained in image.retained {
-            retained.validate()?;
-            if retained.retention_id <= previous { return Err(invalid("retention handles are not ordered")); }
-            let manifest = retained.manifest.as_ref().unwrap();
-            let current = result.get(&manifest.object_id())
-                .ok_or_else(|| invalid("retained object is missing from catalog"))?;
-            if manifest.generation > current.generation
-                || (manifest.generation == current.generation && !current.matches(manifest)) {
-                return Err(invalid("retained generation exceeds or conflicts with current state"));
-            }
-            previous = retained.retention_id;
-            result.restore_retention(retained.retention_id, Some(retained));
-        }
-        let mut previous = 0;
-        for record in image.staged {
-            record.validate()?;
-            if record.version >= 2 && result.publication_fence == 0 {
-                return Err(invalid("leased staging lacks publication fencing"));
-            }
-            if record.allocation_id <= previous { return Err(invalid("staged allocations are not ordered")); }
-            if result.retained.contains_key(&record.allocation_id) {
-                return Err(invalid("protection identities overlap"));
-            }
-            if record.expected_generation > 0 && result.get(&ObjectId::new(record.bucket.clone(), record.key.clone()))
-                .is_none_or(|manifest| manifest.generation < record.expected_generation) {
-                return Err(invalid("staged target generation exceeds current history"));
-            }
-            previous = record.allocation_id;
-            result.restore_staging(record.allocation_id, Some(record));
         }
         Ok(result)
     }
@@ -1524,49 +987,6 @@ mod tests {
         after.generation == generation
     }
     #[test]
-    fn replaying_appends_reproduces_the_chain_the_running_catalog_carried_forward() {
-        let id = sized_manifest(1).object_id();
-        let mut live = ManifestCatalog::default();
-        let mut replayed = ManifestCatalog::default();
-        let mut outcomes = Vec::new();
-        let mut current = sized_manifest(1);
-        outcomes.push(ManifestOutcome::decide(None, current.clone()).unwrap());
-        for step in 0..150usize {
-            let mut next = current.clone();
-            next.generation += 1;
-            next.extents.push(ObjectExtent {
-                group: "group".into(),
-                chunk_id: 1_000 + step as u64,
-                object_offset: next.length,
-                length: 1,
-                write_sequence: 1,
-                data_sha256: vec![(step % 251) as u8; 32],
-                ..Default::default()
-            });
-            next.length += 1;
-            outcomes.push(ManifestOutcome::decide(Some(current), next.clone()).unwrap());
-            current = next;
-        }
-        for outcome in &outcomes {
-            live.apply(outcome).unwrap();
-            // materialise the digest after every step so the next append carries it forward
-            let (stored, digest) = live.get_with_digest(&id).unwrap().unwrap();
-            assert_eq!(digest.chain.count(), stored.extents.len());
-        }
-        // a replica replaying the same outcomes without reading digests in between
-        for outcome in &outcomes {
-            replayed.apply(outcome).unwrap();
-        }
-        let (final_live, carried) = live.get_with_digest(&id).unwrap().unwrap();
-        let (final_replayed, recomputed) = replayed.get_with_digest(&id).unwrap().unwrap();
-        assert_eq!(final_live, final_replayed);
-        assert_eq!(carried, recomputed);
-        assert_eq!(*carried, StoredDigest::of_stored(final_live));
-        // and a catalog restored from a snapshot computes the same
-        let restored = ManifestCatalog::from_bytes(&live.to_bytes().unwrap()).unwrap();
-        assert_eq!(restored.get_with_digest(&id).unwrap().unwrap().1, carried);
-    }
-    #[test]
     fn outcome_validation_agrees_with_validating_both_manifests_in_full() {
         let mut checked = 0;
         for count in [0usize, 1, 2, 40] {
@@ -1631,95 +1051,6 @@ mod tests {
             assert!(repeated.validate().is_err(), "repeat at {position}");
         }
     }
-    /// A read session opens against the digest the catalog holds for the stored manifest, which
-    /// is the digest of the stored manifest's encoding: the same one a client derives from
-    /// the manifest it read, so the two agree at every size, after appends too.
-    #[test]
-    fn a_read_session_opens_against_the_digest_the_catalog_holds() {
-        for count in [0usize, 1, 63, 64, 65, 300] {
-            let stored = sized_manifest(count);
-            let mut catalog = ManifestCatalog::default();
-            catalog.apply(&ManifestOutcome::decide(None, stored.clone()).unwrap()).unwrap();
-            let mut latest = stored;
-            // one more generation by append, so the digest is the carried-forward one
-            let mut next = sized_manifest(count + 1);
-            next.generation = 2;
-            next.extents[count].chunk_id += 10_000;
-            catalog.apply(&ManifestOutcome::decide(Some(latest.clone()), next.clone()).unwrap()).unwrap();
-            latest = next;
-            let digest = crate::read_session_outcome::manifest_sha256(&latest).unwrap();
-            let (_, cached) = catalog.get_with_digest(&latest.object_id()).unwrap().unwrap();
-            assert_eq!(cached.digest, digest, "{count}");
-            let open = crate::read_session_outcome::ReadSessionOpen {
-                retention_id: 7,
-                bucket: latest.bucket.clone(),
-                key: latest.key.clone(),
-                generation: latest.generation,
-                expires_at_ms: 1000,
-                manifest_sha256: digest,
-            };
-            let (manifest, bytes) = catalog.check_read_session_open(&open).unwrap();
-            assert_eq!(manifest, latest, "{count}");
-            assert!(bytes > latest.encoded_len(), "{count}");
-            let mut wrong = open.clone();
-            wrong.manifest_sha256[0] ^= 1;
-            assert!(catalog.check_read_session_open(&wrong).is_err(), "{count}");
-            let mut stale = open;
-            stale.generation = 1;
-            assert!(catalog.check_read_session_open(&stale).is_err(), "{count}");
-        }
-    }
-    #[test]
-    fn manifest_listing_is_bounded_ordered_and_bucket_scoped() {
-        let mut catalog = ManifestCatalog::default();
-        for (bucket, key, deleted) in [("a", "z", false), ("b", "a", false),
-            ("b", "b", true), ("b", "c", false), ("c", "a", false)] {
-            let value = ObjectManifest { format_version: 2, bucket: bucket.into(), key: key.into(),
-                generation: 1, length: 0, extents: Vec::new(), deleted };
-            catalog.apply(&ManifestOutcome::decide(None, value).unwrap()).unwrap();
-        }
-        let request = ManifestListRequest { version: 1, bucket: "b".into(), after: String::new(), limit: 2, expected_revision: Vec::new(), after_bucket: String::new() };
-        let first = catalog.list_page(&request).unwrap();
-        assert_eq!(first.entries.iter().map(|entry| entry.key.as_str()).collect::<Vec<_>>(), ["a", "b"]);
-        assert!(first.entries[1].deleted);
-        assert!(first.has_more);
-        assert_eq!(ManifestListPage::from_payload(&first.encode_to_vec()).unwrap(), first);
-        let second = catalog.list_page(&ManifestListRequest { after: "b".into(), ..request.clone() }).unwrap();
-        assert_eq!(second.entries[0].key, "c");
-        assert!(!second.has_more);
-        for limit in [0, 33] {
-            assert!(ManifestListRequest::from_payload(&ManifestListRequest { limit, ..request.clone() }.encode_to_vec()).is_err());
-        }
-        let mut invalid = first.clone();
-        invalid.entries.reverse();
-        assert!(ManifestListPage::from_payload(&invalid.encode_to_vec()).is_err());
-        let long = ManifestListPage { version: 1, bucket: "b".into(), has_more: false,
-            revision: Vec::new(),
-            entries: (0..32).map(|index| ManifestSummary { key: format!("{index:02}{}", "x".repeat(4094)),
-                generation: 1, length: 0, deleted: false, bucket: String::new() }).collect() };
-        assert!(ManifestListPage::from_payload(&long.encode_to_vec()).is_ok());
-        let global_request = ManifestListRequest { version: 3, bucket: String::new(), ..request.clone() };
-        let global = catalog.list_page(&global_request).unwrap();
-        assert_eq!(global.entries.iter().map(|entry| (entry.bucket.as_str(), entry.key.as_str()))
-            .collect::<Vec<_>>(), [("a", "z"), ("b", "a")]);
-        assert_eq!(ManifestListPage::from_payload(&global.encode_to_vec()).unwrap(), global);
-        let next_request = ManifestListRequest { after_bucket: "b".into(), after: "a".into(),
-            expected_revision: global.revision.clone(), ..global_request.clone() };
-        let next = catalog.list_page(&next_request).unwrap();
-        assert!(next.entries[0].deleted);
-        assert_eq!(next.entries[1].key, "c");
-        let last = catalog.list_page(&ManifestListRequest { after: "c".into(), ..next_request }).unwrap();
-        assert_eq!(last.entries[0].bucket, "c");
-        assert!(!last.has_more);
-        assert!(ManifestListRequest { after_bucket: "b".into(), ..global_request.clone() }.validate().is_err());
-        assert!(ManifestListRequest { after: "a".into(), ..global_request }.validate().is_err());
-        let mut long_global = long;
-        long_global.version = 3;
-        long_global.bucket.clear();
-        long_global.revision = vec![0; 16];
-        for entry in &mut long_global.entries { entry.bucket = "b".repeat(255); }
-        assert!(ManifestListPage::from_payload(&long_global.encode_to_vec()).is_ok());
-    }
     fn manifest(generation: u64) -> ObjectManifest {
         ObjectManifest {
             format_version: 1,
@@ -1741,38 +1072,6 @@ mod tests {
                 data_sha256: Vec::new(), ..Default::default()
             }],
         }
-    }
-    #[test]
-    fn manifest_listing_revision_tracks_publications_and_survives_restore() {
-        let mut catalog = ManifestCatalog::default();
-        let request = ManifestListRequest { version: 2, bucket: "bucket".into(),
-            after: String::new(), limit: 2, expected_revision: Vec::new(), after_bucket: String::new() };
-        let empty = catalog.list_page(&request).unwrap();
-        assert_eq!(empty.revision.len(), 16);
-        let created = manifest(1);
-        let outcome = ManifestOutcome::decide(None, created.clone()).unwrap();
-        catalog.apply(&outcome).unwrap();
-        assert!(catalog.list_page(&ManifestListRequest {
-            expected_revision: empty.revision, ..request.clone()
-        }).is_err());
-        let first = catalog.list_page(&request).unwrap();
-        assert_eq!(ManifestListPage::from_payload(&first.encode_to_vec()).unwrap(), first);
-        assert!(!catalog.apply(&outcome).unwrap());
-        assert_eq!(catalog.list_page(&request).unwrap().revision, first.revision);
-        let restored = ManifestCatalog::from_bytes(&catalog.to_bytes().unwrap()).unwrap();
-        assert_eq!(restored.list_page(&request).unwrap(), first);
-        let mut after = created.clone();
-        after.generation = 2;
-        catalog.apply(&ManifestOutcome::decide(Some(created.clone()), after).unwrap()).unwrap();
-        assert!(catalog.list_page(&ManifestListRequest {
-            expected_revision: first.revision.clone(), ..request.clone()
-        }).is_err());
-        #[cfg(feature = "metadata-consensus")]
-        {
-            catalog.restore_entry_arc(created.object_id(), Some(Arc::new(ManifestEntry::new(created))));
-            assert_eq!(catalog.list_page(&request).unwrap().revision, first.revision);
-        }
-        assert!(ManifestListRequest { expected_revision: vec![1], ..request }.validate().is_err());
     }
     #[test]
     fn binary_manifest_roundtrip_checks_layout_and_corruption() {
@@ -1880,11 +1179,9 @@ mod tests {
         assert!(reopened.apply(&malformed).is_err());
         assert_eq!(reopened, before);
         let duplicate = CatalogImage {
-            format_version: 1,
+            format_version: CATALOG_FORMAT_VERSION,
             objects: vec![manifest(1), manifest(1)],
-            retained: Vec::new(),
-            staged: Vec::new(),
-            publication_fence: 0,
+
         };
         assert!(
             ManifestCatalog::from_bytes(&frame(b"MOMC", &duplicate, MAX_SNAPSHOT).unwrap())

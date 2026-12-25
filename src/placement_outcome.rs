@@ -187,25 +187,6 @@ pub struct PlacementOutcome {
     pub placements: Vec<PlacementChange>,
     #[prost(message, optional, tag = "6")]
     pub manifest: Option<ManifestOutcome>,
-    #[prost(message, optional, tag = "7")]
-    pub retention: Option<crate::manifest_retention::ManifestRetentionChange>,
-    #[prost(message, optional, tag = "8")]
-    pub staging: Option<crate::staged_allocation::StagedAllocationChange>,
-    #[prost(message, optional, tag = "9")]
-    pub publication_fence: Option<crate::staged_allocation::PublicationFenceChange>,
-    #[prost(message, optional, tag = "10")]
-    pub copy_source: Option<crate::manifest_copy::LiveCopySource>,
-    #[prost(message, optional, tag = "11")]
-    pub retention_deadline: Option<crate::manifest_retention::RetentionDeadlineChange>,
-    #[prost(message, optional, tag = "12")]
-    pub read_session_open: Option<crate::read_session_outcome::ReadSessionOpen>,
-    #[prost(message, optional, tag = "13")]
-    pub read_session_removal: Option<crate::read_session_outcome::ReadSessionRemoval>,
-    #[prost(message, optional, tag = "14")]
-    pub manifest_append: Option<crate::manifest_append::ManifestAppend>,
-    /// The next append's allocation, created by the commit that publishes this one.
-    #[prost(message, optional, tag = "15")]
-    pub reserved: Option<crate::staged_allocation::StagedAllocation>,
     /// Version 14 only: a change of the cluster feature set and nothing else.
     #[prost(message, optional, tag = "16")]
     pub features: Option<FeaturesChange>,
@@ -238,14 +219,13 @@ fn stale_expected() -> ObjectError {
 }
 
 /// The leader's decision, taken while it prepares a delete: forget the tombstone only when ALL hold. The cluster has
-/// raised `FEATURE_FORGET_PREFIX` (every voter reads the field); the delete is the plain one of a LIVE object (no
-/// staging, no copy); its key lies under a configured never-reused prefix; and nothing in state (a retained
-/// manifest, a read session, a staged allocation) names the key. Otherwise the delete is the ordinary tombstone:
+/// raised `FEATURE_FORGET_PREFIX` (every voter reads the field); the delete is the plain one of a LIVE object;
+/// and its key lies under a configured never-reused prefix. Otherwise the delete is the ordinary tombstone:
 /// a refusal to forget is never an error. Decided here and carried in the outcome; apply never re-decides.
 fn forget_decided(service: &MatrixMetaService, outcome: &PlacementOutcome) -> bool {
     let Some(manifest) = &outcome.manifest else { return false };
     let (Some(before), Some(after)) = (manifest.before.as_ref(), manifest.after.as_ref()) else { return false };
-    if !after.deleted || before.deleted || outcome.staging.is_some() || outcome.copy_source.is_some() {
+    if !after.deleted || before.deleted {
         return false;
     }
     if !service.cluster_features.has(crate::cluster_features::FEATURE_FORGET_PREFIX) {
@@ -254,7 +234,7 @@ fn forget_decided(service: &MatrixMetaService, outcome: &PlacementOutcome) -> bo
     if !crate::object_manifest::forget_prefix_matches(&after.bucket, &after.key) {
         return false;
     }
-    !service.object_manifests.names_key(&after.object_id())
+    true
 }
 
 /// The manifest side of an outcome being applied.
@@ -263,19 +243,6 @@ enum Published<'a> {
     None,
     /// It carries the manifests (before and after) of a full publication.
     Outcome(&'a ManifestOutcome),
-    /// It is a compact append whose resulting manifest has been built from the stored one and
-    /// checked; `bytes` is the catalog size once it is stored.
-    Append { after: crate::extent_list::StoredManifest, bytes: usize },
-}
-
-/// Whether `placement` describes exactly the stored manifest.
-fn matches_stored(placement: &PlacementValue, manifest: &crate::extent_list::StoredManifest) -> bool {
-    placement.id() == manifest.object_id()
-        && placement.version == manifest.generation
-        && placement.length == manifest.length
-        && placement.node_ids == groups_of(manifest.extents.iter())
-        && (placement.group_bytes.is_empty()
-            || placement.group_bytes == group_bytes_of(manifest.extents.iter(), &placement.node_ids))
 }
 
 #[cfg(test)]
@@ -394,17 +361,6 @@ impl PlacementOutcome {
                 names.insert(value.object_id());
             }
         }
-        if let Some(append) = &self.manifest_append {
-            names.insert(ObjectId::new(&append.bucket, &append.key));
-        }
-        if let Some(staging) = &self.staging {
-            for value in staging.before.iter().chain(staging.after.iter()) {
-                names.insert(ObjectId::new(&value.bucket, &value.key));
-            }
-        }
-        if let Some(reserved) = &self.reserved {
-            names.insert(ObjectId::new(&reserved.bucket, &reserved.key));
-        }
         if let Some(change) = &self.log_chunk {
             names.insert(ObjectId::new(&change.bucket, &change.key));
         }
@@ -435,11 +391,9 @@ impl PlacementOutcome {
             })
                 .ok_or_else(|| invalid("native outcome version and change version must agree"))?;
             change.validate(self.before_index, self.after_index)?;
-            if self.manifest.is_some() || self.retention.is_some() || self.staging.is_some()
-                || self.publication_fence.is_some() || self.copy_source.is_some() || self.retention_deadline.is_some()
-                || self.read_session_open.is_some() || self.read_session_removal.is_some() || self.manifest_append.is_some()
-                || self.reserved.is_some() || self.features.is_some() || self.log_chunk.is_some() || self.lease_batch.is_some()
-                || self.chunk_writer.is_some() || self.forget || !self.nodes.is_empty() || !self.placements.is_empty() {
+            if self.manifest.is_some() || self.features.is_some() || self.log_chunk.is_some()
+                || self.lease_batch.is_some() || self.chunk_writer.is_some() || self.forget
+                || !self.nodes.is_empty() || !self.placements.is_empty() {
                 return Err(invalid("native metadata outcome changes unrelated state"));
             }
             return Ok(());
@@ -454,15 +408,6 @@ impl PlacementOutcome {
                 })?;
             change.validate(self.before_index, self.after_index)?;
             if self.manifest.is_some()
-                || self.retention.is_some()
-                || self.staging.is_some()
-                || self.publication_fence.is_some()
-                || self.copy_source.is_some()
-                || self.retention_deadline.is_some()
-                || self.read_session_open.is_some()
-                || self.read_session_removal.is_some()
-                || self.manifest_append.is_some()
-                || self.reserved.is_some()
                 || self.features.is_some()
                 || self.log_chunk.is_some()
                 || self.lease_batch.is_some()
@@ -478,8 +423,6 @@ impl PlacementOutcome {
         }
         if self.forget {
             let sound = self.version == 2
-                && self.staging.is_none()
-                && self.copy_source.is_none()
                 && self.placements.len() == 1
                 && self.manifest.as_ref().is_some_and(|manifest| {
                     manifest.after.as_ref().is_some_and(|after| after.deleted)
@@ -494,11 +437,7 @@ impl PlacementOutcome {
                 .ok_or_else(|| invalid("a feature outcome is version 14 and carries its change"))?;
             change.validate()?;
             if self.before_index.checked_add(1) != Some(self.after_index)
-                || self.manifest.is_some() || self.retention.is_some() || self.staging.is_some()
-                || self.retention_deadline.is_some() || self.copy_source.is_some()
-                || self.publication_fence.is_some() || self.manifest_append.is_some() || self.reserved.is_some()
-                || self.read_session_open.is_some() || self.read_session_removal.is_some()
-                || !self.nodes.is_empty() || !self.placements.is_empty() {
+                || self.manifest.is_some() || !self.nodes.is_empty() || !self.placements.is_empty() {
                 return Err(invalid("a feature outcome changes unrelated state"));
             }
             return Ok(());
@@ -507,11 +446,7 @@ impl PlacementOutcome {
             let batch = self.lease_batch.as_ref().filter(|_| self.version == 16)
                 .ok_or_else(|| invalid("a lease batch outcome is version 16 and carries its batch"))?;
             batch.validate(self.before_index, self.after_index)?;
-            if self.manifest.is_some() || self.retention.is_some() || self.staging.is_some()
-                || self.retention_deadline.is_some() || self.copy_source.is_some()
-                || self.publication_fence.is_some() || self.manifest_append.is_some() || self.reserved.is_some()
-                || self.read_session_open.is_some() || self.read_session_removal.is_some()
-                || self.features.is_some() || self.log_chunk.is_some()
+            if self.manifest.is_some() || self.features.is_some() || self.log_chunk.is_some()
                 || !self.nodes.is_empty() || !self.placements.is_empty() {
                 return Err(invalid("a lease batch outcome changes unrelated state"));
             }
@@ -521,10 +456,7 @@ impl PlacementOutcome {
             let change = self.log_chunk.as_ref().filter(|_| self.version == 15)
                 .ok_or_else(|| invalid("a log chunk outcome is version 15 and carries its change"))?;
             change.validate(self.before_index, self.after_index)?;
-            if self.retention.is_some() || self.staging.is_some() || self.retention_deadline.is_some()
-                || self.copy_source.is_some() || self.publication_fence.is_some() || self.manifest_append.is_some()
-                || self.reserved.is_some() || self.read_session_open.is_some() || self.read_session_removal.is_some()
-                || self.features.is_some() {
+            if self.features.is_some() {
                 return Err(invalid("a log chunk outcome changes unrelated state"));
             }
             match &self.manifest {
@@ -549,144 +481,11 @@ impl PlacementOutcome {
             }
             return Ok(());
         }
-        if self.reserved.is_some() && !(self.version == 13 || (self.version == 4 && self.manifest.is_some())) {
-            return Err(invalid("a reservation belongs to a publication"));
-        }
-        if let Some(append) = &self.manifest_append {
-            append.validate()?;
-            let record = self.staging.as_ref().and_then(|change|
-                if change.after.is_none() { change.before.as_ref() } else { None })
-                .ok_or_else(|| invalid("compact append must consume staged ownership"))?;
-            record.validate()?;
-            if !matches!(self.version, 12 | 13) || (self.version == 13) != self.reserved.is_some()
-                || self.before_index.checked_add(1) != Some(self.after_index)
-                || self.manifest.is_some() || self.retention.is_some() || self.retention_deadline.is_some()
-                || self.publication_fence.is_some() || self.copy_source.is_some()
-                || self.read_session_open.is_some() || self.read_session_removal.is_some()
-                || !record.append || record.bucket != append.bucket || record.key != append.key
-                || record.expected_generation != append.before_generation
-                || record.allocation_id > self.before_index || self.placements.len() != 1 {
-                return Err(invalid("invalid compact append outcome binding"));
-            }
-            if let Some(reserved) = &self.reserved {
-                reserved.validate()?;
-                if reserved.version != 2 || !reserved.append || reserved.allocation_id != self.after_index
-                    || reserved.bucket != append.bucket || reserved.key != append.key
-                    || reserved.expected_generation != append.before_generation.wrapping_add(1) {
-                    return Err(invalid("invalid compact append reservation binding"));
-                }
-            }
-            let placement = &self.placements[0];
-            let before = placement.before.as_ref().ok_or_else(|| invalid("compact append lacks prior placement"))?;
-            let after = placement.after.as_ref().ok_or_else(|| invalid("compact append lacks resulting placement"))?;
-            if before.bucket != append.bucket || before.key != append.key
-                || before.version != append.before_generation || before.length != append.before_length
-                || after.bucket != append.bucket || after.key != append.key
-                || after.version != append.before_generation + 1 || after.length != append.after_length
-                || append.suffix.len() > record.page_count as usize {
-                return Err(invalid("compact append placement differs from suffix decision"));
-            }
-            let allocation = record.allocation()?;
-            for (index, extent) in append.suffix.iter().enumerate() {
-                let page = allocation.page(index as u32)?;
-                if extent.volume_id != page.chunk_id.volume_id() || extent.chunk_id != page.chunk_id.id()
-                    || extent.page_index != page.page_index {
-                    return Err(invalid("compact append uses an unowned page"));
-                }
-            }
-            return Ok(());
-        } else if matches!(self.version, 12 | 13) { return Err(invalid("compact append outcome lacks suffix")); }
-        if self.read_session_open.is_some() || self.read_session_removal.is_some() {
-            if self.before_index.checked_add(1) != Some(self.after_index)
-                || self.manifest.is_some() || self.retention.is_some() || self.staging.is_some()
-                || self.retention_deadline.is_some() || self.copy_source.is_some()
-                || self.publication_fence.is_some() || !self.nodes.is_empty() || !self.placements.is_empty() {
-                return Err(invalid("compact read session changes unrelated state"));
-            }
-            match (self.version, &self.read_session_open, &self.read_session_removal) {
-                (9, Some(open), None) if open.retention_id == self.after_index => open.validate()?,
-                (10, None, Some(removal)) if removal.retention_id <= self.before_index => removal.validate()?,
-                _ => return Err(invalid("invalid compact read session outcome binding")),
-            }
-            return Ok(());
-        } else if matches!(self.version, 9 | 10) { return Err(invalid("compact read session outcome lacks a decision")); }
-        if let Some(change) = &self.retention_deadline {
-            change.validate()?;
-            if self.version != 8 || change.retention_id > self.before_index
-                || self.before_index.checked_add(1) != Some(self.after_index)
-                || self.manifest.is_some() || self.retention.is_some() || self.staging.is_some()
-                || self.copy_source.is_some() || self.publication_fence.is_some()
-                || !self.nodes.is_empty() || !self.placements.is_empty() {
-                return Err(invalid("invalid read session renewal outcome"));
-            }
-            return Ok(());
-        } else if self.version == 8 { return Err(invalid("read session renewal lacks deadline")); }
-        if let Some(fence) = &self.publication_fence {
-            if self.version != 5 || fence.before != 0 || fence.after != self.after_index || fence.after == 0
-                || self.before_index.checked_add(1) != Some(self.after_index)
-                || self.manifest.is_some() || self.staging.is_some() || self.retention.is_some()
-                || self.copy_source.is_some() || !self.nodes.is_empty() || !self.placements.is_empty() {
-                return Err(invalid("invalid publication fence outcome"));
-            }
-            return Ok(());
-        } else if self.version == 5 { return Err(invalid("publication fence outcome lacks transition")); }
-        if let Some(source) = &self.copy_source {
-            source.validate()?;
-            let after = self.manifest.as_ref().and_then(|outcome| outcome.after.as_ref())
-                .ok_or_else(|| invalid("copy outcome lacks publication"))?;
-            if self.version != 6 || after.deleted || self.staging.is_some() || self.retention.is_some() {
-                return Err(invalid("invalid live copy source binding"));
-            }
-        } else if self.version == 6 { return Err(invalid("copy outcome lacks live source")); }
-        if let Some(change) = &self.staging {
-            let renewal = change.before.is_some() && change.after.is_some();
-            if self.version != if renewal { 7 } else { 4 } || self.retention.is_some()
-                || self.before_index.checked_add(1) != Some(self.after_index) {
-                return Err(invalid("invalid staged outcome binding"));
-            }
-            match (&change.before, &change.after, &self.manifest) {
-                (None, Some(record), None) if record.allocation_id == self.after_index => record.validate()?,
-                (Some(record), None, None) if record.allocation_id <= self.before_index => record.validate()?,
-                (Some(before), Some(after), None) if before.allocation_id <= self.before_index && after.renews(before) => {
-                    before.validate()?;
-                    after.validate()?;
-                }
-                (Some(record), None, Some(manifest)) if record.allocation_id <= self.before_index => {
-                    record.check_publication(manifest)?
-                }
-                _ => return Err(invalid("invalid staged outcome transition")),
-            }
-            if self.manifest.is_none() {
-                if !self.nodes.is_empty() || !self.placements.is_empty() { return Err(invalid("staging changed unrelated records")); }
-                return Ok(());
-            }
-        } else if matches!(self.version, 4 | 7) { return Err(invalid("staged outcome lacks ownership change")); }
-        if let Some(change) = &self.retention {
-            if self.version != 3 || self.staging.is_some() || self.manifest.is_some() || !self.nodes.is_empty() || !self.placements.is_empty()
-                || self.before_index.checked_add(1) != Some(self.after_index) {
-                return Err(invalid("invalid retention outcome binding"));
-            }
-            match (&change.before, &change.after) {
-                (None, Some(after)) if after.retention_id == self.after_index => after.validate(),
-                (Some(before), None) if before.retention_id <= self.before_index => before.validate(),
-                _ => Err(invalid("invalid retention outcome transition")),
-            }?;
-            return Ok(());
-        }
         match (self.version, &self.manifest) {
             (1, None) => Ok(()),
-            (2 | 4 | 6, Some(manifest)) => {
+            (2, Some(manifest)) => {
                 if !manifest_validated {
                     manifest.validate()?;
-                }
-                if let Some(reserved) = &self.reserved {
-                    let after = manifest.after.as_ref().unwrap();
-                    reserved.validate()?;
-                    if reserved.version != 2 || !reserved.append || reserved.allocation_id != self.after_index
-                        || after.deleted || after.format_version != 2 || reserved.bucket != after.bucket
-                        || reserved.key != after.key || reserved.expected_generation != after.generation {
-                        return Err(invalid("invalid reservation binding"));
-                    }
                 }
                 if self.placements.len() != 1 {
                     return Err(invalid("manifest publication needs one placement change"));
@@ -708,7 +507,7 @@ impl PlacementOutcome {
         manifest: ManifestOutcome,
         update_time_ms: u64,
     ) -> Result<Self, ObjectError> {
-        Self::publish_manifest_with_staging(service, manifest, update_time_ms, None, None)
+        Self::publish_manifest_decided(service, manifest, update_time_ms)
     }
     /// The capacity changes the move from `before` to `placement` makes on the groups it names.
     fn capacity_changes(
@@ -748,12 +547,10 @@ impl PlacementOutcome {
         }
         Ok(nodes)
     }
-    fn publish_manifest_with_staging(
+    fn publish_manifest_decided(
         service: &MatrixMetaService,
         manifest: ManifestOutcome,
         update_time_ms: u64,
-        staging: Option<crate::staged_allocation::StagedAllocationChange>,
-        copy_source: Option<crate::manifest_copy::LiveCopySource>,
     ) -> Result<Self, ObjectError> {
         manifest.validate()?;
         let after = manifest.after.as_ref().unwrap();
@@ -780,7 +577,7 @@ impl PlacementOutcome {
         };
         let nodes = Self::capacity_changes(service, &before, &placement)?;
         let mut outcome = Self {
-            version: if copy_source.is_some() { 6 } else if staging.is_some() { 4 } else { 2 },
+            version: 2,
             before_index: service.placement_commit_index,
             after_index: service
                 .placement_commit_index
@@ -792,15 +589,6 @@ impl PlacementOutcome {
                 after: Some(placement),
             }],
             manifest: Some(manifest),
-            retention: None,
-            staging,
-            publication_fence: None,
-            copy_source,
-            retention_deadline: None,
-            read_session_open: None,
-            read_session_removal: None,
-            manifest_append: None,
-            reserved: None,
             features: None,
             log_chunk: None,
             lease_batch: None,
@@ -813,44 +601,6 @@ impl PlacementOutcome {
         outcome.validate_publication(service, true)?;
         outcome.to_payload()?;
         Ok(outcome)
-    }
-
-    /// The checks `validate_publication` makes for a compact append, against `before`, the
-    /// stored manifest, and `after`, which extends it by the decision's suffix. Returns the
-    /// catalog size once `after` is stored.
-    fn validate_append_publication(
-        &self,
-        service: &MatrixMetaService,
-        admit: bool,
-        before: &crate::extent_list::StoredManifest,
-        after: &crate::extent_list::StoredManifest,
-    ) -> Result<usize, ObjectError> {
-        self.check_legacy_namespace(service)?;
-        let allocation_id = self.staging.as_ref().and_then(|change| change.before.as_ref()).map(|record| record.allocation_id);
-        let body_bytes = service.object_manifests.check_append_publication(before, after, allocation_id)?;
-        let change = &self.placements[0];
-        let (Some(before_placement), Some(after_placement)) = (&change.before, &change.after) else {
-            return Err(invalid("manifest publication placement binding mismatch"));
-        };
-        let suffix = after.extents.tail_from(before.extents.len());
-        let bound = match extended_placement(before_placement, &suffix) {
-            Some((groups, bytes)) => {
-                before_placement.id() == before.object_id()
-                    && before_placement.version == before.generation
-                    && before_placement.length == before.length
-                    && after_placement.id() == after.object_id()
-                    && after_placement.version == after.generation
-                    && after_placement.length == after.length
-                    && after_placement.node_ids == groups
-                    && (after_placement.group_bytes.is_empty() || after_placement.group_bytes == bytes)
-            }
-            None => matches_stored(after_placement, after) && matches_stored(before_placement, before),
-        };
-        if !bound {
-            return Err(invalid("manifest publication placement binding mismatch"));
-        }
-        self.check_placement_and_capacity(service, &after.object_id(), admit)?;
-        Ok(body_bytes)
     }
 
     fn validate_publication(
@@ -872,8 +622,7 @@ impl PlacementOutcome {
                 return Err(crate::object_manifest::catalog_full(limit));
             }
         }
-        let allocation_id = self.staging.as_ref().and_then(|change| change.before.as_ref()).map(|record| record.allocation_id);
-        let body_bytes = service.object_manifests.check_outcome_with_admission(manifest, allocation_id, self.copy_source.as_ref())?;
+        let body_bytes = service.object_manifests.check_outcome_with_admission(manifest)?;
         self.check_placement_and_capacity(service, &after.object_id(), admit)?;
         Ok(body_bytes)
     }
@@ -929,7 +678,7 @@ impl PlacementOutcome {
             if admit
                 && placement.node_ids.contains(&id)
                 && newly_charged
-                && ((if self.copy_source.is_some() { node.draining } else { !MatrixMetaService::node_accepts_new_placement(node) })
+                && (!MatrixMetaService::node_accepts_new_placement(node)
                     // Verified staged pages already consume reported free space.
                     || after.committed_bytes > node.capacity_bytes)
             {
@@ -991,15 +740,6 @@ impl PlacementOutcome {
             nodes: changes,
             placements,
             manifest: None,
-            retention: None,
-            staging: None,
-            publication_fence: None,
-            copy_source: None,
-            retention_deadline: None,
-            read_session_open: None,
-            read_session_removal: None,
-            manifest_append: None,
-            reserved: None,
             features: None,
             log_chunk: None,
             lease_batch: None,
@@ -1147,8 +887,7 @@ impl PlacementOutcome {
     pub fn apply(&self, service: &mut MatrixMetaService) -> Result<(), ObjectError> {
         self.apply_with(service, false)
     }
-    /// `manifest_validated`: the publication's manifests come from the expansion of a compact
-    /// append against the stored manifest, which validated them.
+    /// `manifest_validated` says the publication's manifests were validated by the caller.
     fn apply_with(&self, service: &mut MatrixMetaService, manifest_validated: bool) -> Result<(), ObjectError> {
         self.validate_manifest_binding_with(manifest_validated)?;
         if let Some(change) = &self.native {
@@ -1205,16 +944,6 @@ impl PlacementOutcome {
             service.invalidate_snapshot_export_cache();
             return Ok(());
         }
-        if let Some(append) = &self.manifest_append {
-            let (before, stored) = service.object_manifests.get_with_digest(&ObjectId::new(append.bucket.clone(), append.key.clone()))?
-                .ok_or_else(|| invalid("compact append prior manifest missing"))?;
-            let after = append.expand_shared(before, stored)?;
-            let record = self.staging.as_ref().and_then(|change| change.before.as_ref())
-                .ok_or_else(|| invalid("compact append must consume staged ownership"))?;
-            record.check_append_publication(before, &after)?;
-            let bytes = self.validate_append_publication(service, false, before, &after)?;
-            return self.apply_checked(service, Published::Append { after, bytes });
-        }
         let published = match &self.manifest {
             Some(manifest) => Published::Outcome(manifest),
             None => Published::None,
@@ -1232,13 +961,7 @@ impl PlacementOutcome {
                 || (self.after_index == self.before_index
                     && self.nodes.is_empty()
                     && self.placements.is_empty()
-                    && self.manifest.is_none()
-                    && self.retention.is_none()
-                    && self.staging.is_none()
-                    && self.publication_fence.is_none()
-                    && self.copy_source.is_none()
-                    && self.retention_deadline.is_none()
-                    && self.read_session_open.is_none() && self.read_session_removal.is_none()))
+                    && self.manifest.is_none()))
         {
             return Err(invalid("placement outcome index mismatch"));
         }
@@ -1284,68 +1007,16 @@ impl PlacementOutcome {
                 return Err(invalid("placement outcome object state mismatch"));
             }
         }
-        if let Some(staging) = &self.staging {
-            service.object_manifests.check_staging(staging)?;
-        }
-        if let Some(fence) = &self.publication_fence {
-            service.object_manifests.check_publication_fence(fence.before, fence.after)?;
-        }
-        if let Some(change) = &self.retention_deadline {
-            service.object_manifests.check_retention_deadline(change)?;
-        }
-        let read_session = if let Some(open) = &self.read_session_open {
-            let (manifest, bytes) = service.object_manifests.check_read_session_open(open)?;
-            Some((crate::manifest_retention::RetainedManifest { retention_id: open.retention_id,
-                manifest: Some(manifest), expires_at_ms: open.expires_at_ms }, bytes))
-        } else { None };
-        let read_session_removal = if let Some(removal) = &self.read_session_removal {
-            Some((removal.retention_id, service.object_manifests.check_read_session_removal(removal)?))
-        } else { None };
         let publication_bytes = match &published {
             Published::Outcome(_) => self.validate_publication(service, false)?,
-            Published::Append { bytes, .. } => Some(*bytes),
             Published::None => None,
         };
-        if let (Some(reserved), Some(bytes)) = (&self.reserved, publication_bytes) {
-            let consumed = self.staging.as_ref().and_then(|change| change.before.as_ref())
-                .ok_or_else(|| invalid("reservation without the consumed allocation"))?;
-            match &published {
-                Published::Outcome(manifest) => {
-                    service.object_manifests.check_reservation(reserved, manifest.after.as_ref().unwrap(), bytes, consumed)?;
-                }
-                Published::Append { after, .. } => {
-                    service.object_manifests.check_reservation_for(
-                        reserved, &after.bucket, &after.key, after.generation, after.deleted, after.format_version,
-                        bytes, consumed,
-                    )?;
-                }
-                Published::None => return Err(invalid("reservation without a publication")),
-            }
-        }
-        if let Some(staging) = &self.staging {
-            service.object_manifests.apply_staging(staging)?;
-        }
-        if let Some(retention) = &self.retention {
-            service.object_manifests.apply_retention(retention)?;
-        }
-        if let Some(change) = &self.retention_deadline {
-            service.object_manifests.apply_retention_deadline(change)?;
-        }
-        if let Some((record, bytes)) = read_session { service.object_manifests.commit_checked_read_session(record, bytes); }
-        if let Some((id, bytes)) = read_session_removal { service.object_manifests.commit_checked_read_session_removal(id, bytes); }
-        if let Some(fence) = &self.publication_fence {
-            service.object_manifests.restore_publication_fence(fence.after);
-        }
         // Catalog capacity and expected-state checks happen before any other writes.
         match published {
             Published::Outcome(manifest) => {
                 if let Some(bytes) = publication_bytes { service.object_manifests.commit_checked_manifest(manifest, bytes); }
             }
-            Published::Append { after, bytes } => service.object_manifests.commit_append(after, bytes),
             Published::None => {}
-        }
-        if let (Some(reserved), Some(_)) = (&self.reserved, publication_bytes) {
-            service.object_manifests.restore_staging(reserved.allocation_id, Some(reserved.clone()));
         }
         // All checks precede mutation; replay never invokes placement planning or heartbeat expiry.
         for change in &self.nodes {
@@ -1381,7 +1052,6 @@ mod forget_prefix_tests {
     use super::*;
     use crate::cluster_features::FEATURE_FORGET_PREFIX;
     use crate::object_manifest::{with_forget_prefixes, ManifestCatalog};
-    use std::sync::Arc;
 
     fn manifest(bucket: &str, key: &str, generation: u64, deleted: bool) -> ObjectManifest {
         ObjectManifest { format_version: 2, bucket: bucket.into(), key: key.into(), generation, deleted, ..Default::default() }
@@ -1471,44 +1141,6 @@ mod forget_prefix_tests {
             delete(&mut kept, &seg);
             let stale = ManifestOutcome::decide(None, manifest("wal", "seg_1", 1, false)).unwrap();
             assert!(PlacementOutcome::publish_manifest(&kept, stale, 0).is_err(), "the tombstone refuses a create that names no generation");
-        });
-    }
-
-    /// The leader never forgets a key that something in state still names (a retained manifest, which is also
-    /// what a read session is, or a staged allocation): the delete degrades to the ordinary tombstone, never an
-    /// error. A gateway's or a client's cache is not visible to the leader; the never-reused contract covers it.
-    #[test]
-    fn a_key_that_state_still_names_is_not_forgotten_and_the_delete_still_succeeds() {
-        with_forget_prefixes(&["wal/seg_"], || {
-            let mut held = service(true);
-            let (seg, _) = create(&mut held, "wal", "seg_1");
-            held.object_manifests.restore_retention_arc(
-                1,
-                Some(Arc::new(crate::manifest_retention::RetainedManifest {
-                    retention_id: 1,
-                    manifest: Some(seg.clone()),
-                    expires_at_ms: 0,
-                })),
-            );
-            let outcome = delete(&mut held, &seg);
-            assert!(!outcome.forget, "a read session names the key");
-            assert!(held.object_manifests.get(&ObjectId::new("wal", "seg_1")).unwrap().deleted);
-
-            let mut staged = service(true);
-            let (seg, _) = create(&mut staged, "wal", "seg_2");
-            staged.object_manifests.restore_staging(
-                7,
-                Some(crate::staged_allocation::StagedAllocation {
-                    version: 2,
-                    allocation_id: 7,
-                    page_count: 1,
-                    bucket: "wal".into(),
-                    key: "seg_2".into(),
-                    expected_generation: 1,
-                    ..Default::default()
-                }),
-            );
-            assert!(!delete(&mut staged, &seg).forget, "a staged allocation names the key");
         });
     }
 

@@ -313,20 +313,6 @@ fn run_cluster_gateway(
             std::process::exit(2);
         }
     };
-    // OBJECTS ARE CHUNK MANIFESTS AND NOTHING ELSE. A data directory written by an earlier build holds page-granular
-    // objects this build cannot read or reclaim, and there is no migration: refuse to start over one.
-    match connect(&startup_options) {
-        Ok(mut client) => {
-            if let Err(message) = matrixobjectstore_rs::cluster::reclaim_loop::refuse_older_data_directory(&mut client) {
-                eprintln!("{message}");
-                std::process::exit(1);
-            }
-        }
-        Err(err) => {
-            eprintln!("no metadata endpoint in {meta} answered: {err}");
-            std::process::exit(1);
-        }
-    }
     // Bucket creation is idempotent and must finish before the listener binds.
     // Keep its metadata and replica calls inside the same startup budget.
     let startup_connect = connect.clone();
@@ -439,8 +425,6 @@ fn run_cluster_gateway(
     );
     // Flushed: a supervisor reading this line from a pipe must not wait for a full buffer.
     let _ = std::io::Write::flush(&mut std::io::stdout());
-    // The sweep's status follows the listening line: a supervisor reads the FIRST line for the address.
-    println!("object_server reclaim_refused_page_objects=0 (a sweep refused because page objects exist is reported as a warning)");
     println!("object_server reclaim grace_ms={} interval_ms={}", reclaim.grace_ms, reclaim.interval_ms);
     let _ = std::io::Write::flush(&mut std::io::stdout());
     if !bound.ip().is_loopback() {
