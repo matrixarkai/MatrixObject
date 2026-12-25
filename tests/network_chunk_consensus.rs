@@ -1153,6 +1153,8 @@ mod coupled_groups {
                 ("MATRIXOBJECT_METASERVER_RAFT_TIMEOUT_MS", if self.multiple_groups { "10000" } else { "700" }),
                 ("MATRIXOBJECT_METASERVER_CHUNK_GROUPS_FILE", catalog.to_str().unwrap()),
                 ("MATRIXOBJECT_METASERVER_HEARTBEAT_TTL_MS", if self.multiple_groups { "15000" } else { "1500" }),
+                // These tests read exact replicated usage, which leader liveness does not replicate within 1%.
+                ("MATRIXOBJECT_METASERVER_LEADER_LIVENESS", "0"),
             ];
             let tls_paths = self.peer_tls.as_ref().map(|root| [
                 root.join("ca.pem"),

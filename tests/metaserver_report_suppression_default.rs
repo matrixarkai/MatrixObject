@@ -28,7 +28,9 @@ impl Voter {
         let _ = std::fs::remove_dir_all(&state);
         std::fs::create_dir_all(&state).unwrap();
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        Self { state, raft: format!("1@127.0.0.1:{port}"), child: None, endpoint: String::new(), extra: Vec::new() }
+        Self { state, raft: format!("1@127.0.0.1:{port}"), child: None, endpoint: String::new(), // Leader liveness (also the default) decides expiry without the TTL/3 keepalive; this file
+            // is about the report-suppression path, so it keeps the replicated stamp.
+            extra: vec![("MATRIXOBJECT_METASERVER_LEADER_LIVENESS", "0")] }
     }
     /// `ttl` is `None` for the built-in default.
     fn start(&mut self, ttl: Option<&str>) {

@@ -18,8 +18,9 @@ thread_local! {
     static ZERO_FILL: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     // MATRIXOBJECT_METASERVER_MAX_OBJECTS for the voters of the next Group built on this thread.
     static OBJECT_CAP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-    /// Whether the next `Group` created on this thread lets its leader decide expiry from what it has heard.
-    static LEADER_LIVENESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the voters of the next `Group` built on this thread decide expiry from the replicated stamp
+    /// (`MATRIXOBJECT_METASERVER_LEADER_LIVENESS=0`), for tests of what the replicated stamp means.
+    static REPLICATED_STAMPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     // MATRIXOBJECT_METASERVER_FORGET_PREFIXES for the voters of the next Group built on this thread.
     static FORGET_PREFIXES: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }
@@ -214,8 +215,8 @@ impl Group {
         if let Some(ttl) = &self.heartbeat_ttl {
             environment.push(("MATRIXOBJECT_METASERVER_HEARTBEAT_TTL_MS", ttl));
         }
-        if LEADER_LIVENESS.with(|flag| flag.get()) {
-            environment.push(("MATRIXOBJECT_METASERVER_LEADER_LIVENESS", "1"));
+        if REPLICATED_STAMPS.with(|flag| flag.get()) {
+            environment.push(("MATRIXOBJECT_METASERVER_LEADER_LIVENESS", "0"));
         }
         drop(self.reservations[i].take());
         let node = processes::start(env!("CARGO_BIN_EXE_metaserver"), &environment);
@@ -1264,11 +1265,13 @@ fn a_reclaim_sweep_frees_the_pages_of_deleted_and_overwritten_objects_and_only_t
 #[cfg(feature = "replica-server")]
 #[test]
 fn chunk_processes_report_usage_follow_leaders_and_expire_without_manual_heartbeats() {
+    REPLICATED_STAMPS.with(|flag| flag.set(true));
     run_chunk_health(false);
 }
 #[cfg(feature = "replica-server")]
 #[test]
 fn verified_chunk_heartbeats_follow_metadata_failover_and_chunk_restart() {
+    REPLICATED_STAMPS.with(|flag| flag.set(true));
     run_chunk_health(true);
 }
 #[cfg(feature = "replica-server")]
@@ -1786,6 +1789,7 @@ fn chunk_heartbeat_identity_files_refuse_invalid_data_and_foreign_metadata() {
 
 #[test]
 fn received_chunk_health_keeps_decided_time_through_failover_restart_and_expiry() {
+    REPLICATED_STAMPS.with(|flag| flag.set(true));
     let mut group = Group::with_roster(Some("chunk-1@127.0.0.1:9100@rack".into()));
     let first = group.leader();
     let mut endpoints: Vec<_> = (0..3)
@@ -2326,6 +2330,8 @@ fn applied_index(client: &mut RemoteMetaClient) -> u64 {
 
 /// Three real voters; unchanged chunk reports are answered without a log entry by default.
 fn suppression_group(ttl_ms: &str) -> Group {
+    // Report suppression with the replicated stamp doing the expiry (liveness off), so the keepalive shows.
+    REPLICATED_STAMPS.with(|flag| flag.set(true));
     Group::with_membership_options(
         Some("chunk-1@127.0.0.1:9100@rack".into()),
         Some(ttl_ms.into()),
@@ -2441,12 +2447,9 @@ fn a_node_that_stops_reporting_is_still_expired_when_reports_are_suppressed() {
     }
 }
 
-/// Three real voters whose leader decides who is silent from what it has heard.
+/// Three real voters whose leader decides who is silent from what it has heard (the default).
 fn liveness_group(roster: Option<String>, catalog: Option<Vec<u8>>, ttl_ms: &str, membership: bool) -> Group {
-    LEADER_LIVENESS.with(|flag| flag.set(true));
-    let group = Group::with_membership_options(roster, Some(ttl_ms.into()), catalog, 0, membership);
-    LEADER_LIVENESS.with(|flag| flag.set(false));
-    group
+    Group::with_membership_options(roster, Some(ttl_ms.into()), catalog, 0, membership)
 }
 
 /// A client that follows the leader, starting with a follower so the first call must route.
