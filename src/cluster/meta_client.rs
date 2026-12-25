@@ -1130,7 +1130,6 @@ impl RemoteMetaClient {
             MetaRequest::Ping
                 | MetaRequest::ListRootNodes
                 | MetaRequest::PlanObjectPlacement { .. }
-                | MetaRequest::ReadManifest { .. }
                 | MetaRequest::ReadObjectRootPlacement { .. }
                 | MetaRequest::ReadChunkGroup { .. }
                 | MetaRequest::ReadChunkRoute { .. }

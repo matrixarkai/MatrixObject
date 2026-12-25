@@ -79,8 +79,6 @@ pub enum MetaRequestCode {
     CommitObjectPlacementIfCurrent = 73,
     /// Read immutable Raft voter configuration without a read barrier.
     GroupIdentity = 74,
-    ReadManifest = 75,
-    PublishManifest = 76,
     AllocateObjectPages = 77,
     /// Report chunk health using the receiving metadata leader's clock.
     ReportChunkNode = 78,
@@ -125,8 +123,6 @@ impl MetaRequestCode {
             72 => Some(MetaRequestCode::ReadChunkGroup),
             73 => Some(MetaRequestCode::CommitObjectPlacementIfCurrent),
             74 => Some(MetaRequestCode::GroupIdentity),
-            75 => Some(MetaRequestCode::ReadManifest),
-            76 => Some(MetaRequestCode::PublishManifest),
             77 => Some(MetaRequestCode::AllocateObjectPages),
             78 => Some(MetaRequestCode::ReportChunkNode),
             79 => Some(MetaRequestCode::Membership),
@@ -160,8 +156,6 @@ impl MetaRequestCode {
             MetaRequestCode::ReadChunkGroup,
             MetaRequestCode::CommitObjectPlacementIfCurrent,
             MetaRequestCode::GroupIdentity,
-            MetaRequestCode::ReadManifest,
-            MetaRequestCode::PublishManifest,
             MetaRequestCode::AllocateObjectPages,
             MetaRequestCode::ReportChunkNode,
             MetaRequestCode::Membership,
