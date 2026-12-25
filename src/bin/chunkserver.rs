@@ -56,9 +56,11 @@
 //!
 //! On Unix, a standalone journal compacts itself after 64 MiB of new outcome bytes;
 //! `MATRIXOBJECT_REPLICA_CHECKPOINT_BYTES` sets another interval of 1024..536870912 bytes.
-//! `MATRIXOBJECT_REPLICA_SEGMENTED_OUTCOMES=true` selects an opt-in immutable
-//! outcome journal with background metadata-only checkpoints. Use a fresh journal
-//! path. Optional bounded payload residency uses the durable catalog for cold
+//! A standalone journal uses the immutable segmented outcome journal with background
+//! metadata-only checkpoints. `MATRIXOBJECT_REPLICA_SEGMENTED_OUTCOMES=false` selects the
+//! single-file journal instead (Raft state and zero-filled frames always do). A journal
+//! cannot be converted between the two layouts: use a fresh journal path. Optional bounded
+//! payload residency uses the durable catalog for cold
 //! pages. See `docs/replica-segmented-journal.md` for configuration and validation.
 //!
 //! Set `MATRIXOBJECT_REPLICA_JOURNAL` to a file in an existing directory to retain
@@ -170,9 +172,15 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // A standalone journal is segmented unless the setting says otherwise. Raft state and
+    // zero-filled frames cannot use it, so they keep the single-file journal.
+    let segmented_by_default = std::env::var_os("MATRIXOBJECT_REPLICA_JOURNAL").is_some()
+        && std::env::var_os("MATRIXOBJECT_CHUNK_RAFT_PEERS").is_none()
+        && wal_zero_fill.is_none();
     let segmented = match std::env::var("MATRIXOBJECT_REPLICA_SEGMENTED_OUTCOMES").as_deref() {
         Ok("1" | "true") => true,
-        Ok("0" | "false") | Err(std::env::VarError::NotPresent) => false,
+        Ok("0" | "false") => false,
+        Err(std::env::VarError::NotPresent) => segmented_by_default,
         _ => {
             eprintln!("MATRIXOBJECT_REPLICA_SEGMENTED_OUTCOMES must be true or false");
             std::process::exit(2);

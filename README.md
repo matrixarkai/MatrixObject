@@ -521,8 +521,9 @@ by name instead of taking its length field from the wrong offset.
 Set `MATRIXOBJECT_REPLICA_JOURNAL` to retain a replica's writes and discards across restarts.
 The server locks and replays the file before listening, then syncs each successful mutation
 before acknowledging it. Failed persistence blocks all further requests until restart.
-Unset keeps the existing in-memory behavior; startup reports `storage=journal` or
-`storage=memory`. Each node needs its own journal on persistent storage.
+Unset keeps the existing in-memory behavior; startup reports `storage=segmented-outcomes`
+(the default for a journal), `storage=journal` (`MATRIXOBJECT_REPLICA_SEGMENTED_OUTCOMES=false`)
+or `storage=memory`. Each node needs its own journal on persistent storage.
 
 Records contain a version marker, bounded length, header checksum, payload checksum, and
 encoded mutation. Recovery truncates only an incomplete final record and refuses complete
