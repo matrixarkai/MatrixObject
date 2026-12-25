@@ -887,6 +887,26 @@ fn measure_concurrent_native_publication() {
                 }
             }
             if trace_durability {
+                let p95_index = (samples.len() * 95).div_ceil(100) - 1;
+                let first = p95_index.saturating_sub(2);
+                let last = (p95_index + 2).min(samples.len() - 1);
+                for (offset, (total, phases)) in samples[first..=last].iter().enumerate() {
+                    let (publication, allocation, writing, acks, publishing, chunk) =
+                        phases.as_ref().expect("publication tracing records phases");
+                    let (volume, chunk) = chunk.expect("durability tracing records the published chunk");
+                    durability_tails.insert((u128::from(volume), u128::from(chunk)));
+
+                    let [begin, allocate, write, publish] = publication.map(|time| time.as_nanos());
+                    let [allocate_route, _, _, extend] = allocation.map(|time| time.as_nanos());
+                    let [_, _, _, send_wait] = writing.map(|time| time.as_nanos());
+                    let [publish_route, _, publish_commit] = publishing.map(|time| time.as_nanos());
+                    let [ack0, ack1, ack2] = acks.map(|time| time.as_nanos());
+                    let rank = first + offset + 1;
+                    eprintln!(
+                        "NATIVE_CONCURRENT_P95_COHORT corpus={starting_objects} rank={rank} total_ns={} begin_ns={begin} allocate_ns={allocate} write_ns={write} publish_ns={publish} allocate_route_ns={allocate_route} extend_ns={extend} send_wait_ns={send_wait} publish_route_ns={publish_route} publish_commit_ns={publish_commit} volume={volume} chunk={chunk} ack0_ns={ack0} ack1_ns={ack1} ack2_ns={ack2}",
+                        total.as_nanos(),
+                    );
+                }
                 cluster.report_replica_durability_trace(starting_objects, &durability_tails, Some(&ownership_offsets));
             }
         }
