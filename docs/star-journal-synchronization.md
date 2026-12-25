@@ -12,9 +12,10 @@ Group commit is always on for a standalone durable journal. In-memory nodes and
 Raft groups retain their existing execution paths. The startup line reports
 the effective `group_commit=true` or `group_commit=false` for the node's storage.
 
-The `chunkserver` binary defaults to deferred completion for segmented outcome
-journals. Set `MATRIXOBJECT_REPLICA_DEFERRED_COMPLETION=false` to opt out, or
-set it to `true` to enable deferred completion on other standalone journals.
+The `chunkserver` binary defaults to deferred completion for every standalone
+journal, segmented or single-file; startup reports `deferred_completion=true`.
+Set `MATRIXOBJECT_REPLICA_DEFERRED_COMPLETION=false` to opt out. In-memory and
+Raft nodes have no journal group and report `deferred_completion=false`.
 Programmatic callers can set `ReplicaNodeOptions::journal_deferred_completion`,
 which defaults to `false`. The journal queue holds at most 64
 requests; every queued request retains its originating connection's input-byte

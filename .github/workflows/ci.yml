@@ -762,6 +762,8 @@ jobs:
           grep -q '^test result: ok. 2 passed; 0 failed; 1 ignored' /tmp/replica-journal-checkpoint-default.log
           cargo test --locked --all-features --test replica_segmented_default -- --test-threads=1 | tee /tmp/replica-segmented-default.log
           grep -q '^test result: ok. 2 passed; 0 failed; 1 ignored' /tmp/replica-segmented-default.log
+          cargo test --locked --all-features --test replica_deferred_default -- --test-threads=1 | tee /tmp/replica-deferred-default.log
+          grep -q '^test result: ok. 2 passed; 0 failed; 1 ignored' /tmp/replica-deferred-default.log
           cargo test --locked --all-features --test replica_recovery_policy -- --test-threads=1 | tee /tmp/replica-recovery-policy.log
           grep -q '^test result: ok. 1 passed; 0 failed;' /tmp/replica-recovery-policy.log
 
