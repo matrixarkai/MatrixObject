@@ -1314,18 +1314,6 @@ jobs:
           cargo test --locked --all-features --test meta_restart_recovery object_page_allocations_survive_local_journal_restart -- --exact --nocapture | tee /tmp/object-allocation.log
           grep -q 'test result: ok. 1 passed' /tmp/object-allocation.log
 
-      - name: manifest requests and replies require canonical bounded protobuf
-        run: |
-          set -o pipefail
-          cargo test --locked --all-features --lib cluster::conditional_requests::manifest_tests::manifest_requests_and_replies_require_canonical_bounded_protobuf -- --exact --nocapture | tee /tmp/manifest-network.log
-          grep -q 'test result: ok. 1 passed' /tmp/manifest-network.log
-
-      - name: manifest batch preparation restores catalog and commits in order
-        run: |
-          set -o pipefail
-          cargo test --locked --all-features --lib cluster::meta_consensus::tests::manifest_batch_preparation_restores_catalog_and_commits_in_order -- --exact --nocapture | tee /tmp/manifest-network.log
-          grep -q 'test result: ok. 1 passed' /tmp/manifest-network.log
-
       - name: manifest journal recovers atomic publication and torn suffixes
         run: |
           set -o pipefail

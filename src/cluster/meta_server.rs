@@ -1141,18 +1141,6 @@ fn apply_with_admission(
                 max_payload_bytes,
             )?)
         }
-        MetaRequest::PublishManifest {
-            outcome,
-            update_time_ms,
-        } => {
-            guard.groups.check_request(&request)?;
-            Some(decide_manifest(
-                &guard.service,
-                outcome.clone(),
-                *update_time_ms,
-                max_payload_bytes,
-            )?)
-        }
         _ => None,
     };
     if let Some((decided, reply)) = decision {
@@ -1348,22 +1336,6 @@ pub(super) fn decide_allocation(
     Ok((outcome, reply))
 }
 
-pub(super) fn decide_manifest(
-    service: &MatrixMetaService,
-    outcome: crate::object_manifest::ManifestOutcome,
-    update_time_ms: u64,
-    limit: usize,
-) -> Result<(crate::placement_outcome::PlacementOutcome, MetaReply), ObjectError> {
-    let decided = crate::placement_outcome::PlacementOutcome::publish_manifest(
-        service,
-        outcome,
-        update_time_ms,
-    )?;
-    let reply = MetaReply::Manifest(decided.manifest.as_ref().unwrap().after.clone().unwrap());
-    crate::cluster::message::check_reply_size(reply.payload_len(), limit)?;
-    Ok((decided, reply))
-}
-
 pub(super) fn apply_with_groups(
     service: &mut MatrixMetaService,
     request: MetaRequest,
@@ -1418,15 +1390,6 @@ pub(super) fn apply_with_groups(
     }
     if let MetaRequest::AllocateObjectPages { page_count } = &request {
         let (decided, reply) = decide_allocation(service, *page_count, limit)?;
-        decided.apply(service)?;
-        return Ok(reply);
-    }
-    if let MetaRequest::PublishManifest {
-        outcome,
-        update_time_ms,
-    } = &request
-    {
-        let (decided, reply) = decide_manifest(service, outcome.clone(), *update_time_ms, limit)?;
         decided.apply(service)?;
         return Ok(reply);
     }
@@ -1508,9 +1471,6 @@ pub(super) fn apply_to_meta(
         MetaRequest::AllocateObjectPages { .. } => Err(ObjectError::InvalidArgument(
             "allocation requires durable dispatch".into(),
         )),
-        MetaRequest::PublishManifest { .. } => Err(ObjectError::InvalidArgument(
-            "publication requires a chunk catalog".into(),
-        )),
         MetaRequest::ReadChunkManifest { bucket, key } => {
             crate::validate_bucket(&bucket)?;
             crate::validate_key(&key)?;
@@ -1536,17 +1496,6 @@ pub(super) fn apply_to_meta(
         }
         MetaRequest::ListManifests(request) => {
             let reply = MetaReply::Manifests(guard.object_manifests.list_page(&request)?);
-            crate::cluster::message::check_reply_size(reply.payload_len(), max_payload_bytes)?;
-            Ok(reply)
-        }
-        MetaRequest::ReadManifest { bucket, key } => {
-            crate::validate_bucket(&bucket)?;
-            crate::validate_key(&key)?;
-            let value = guard
-                .object_manifests
-                .get_manifest(&super::meta_message::object_id(&bucket, &key))
-                .ok_or_else(|| ObjectError::NotFound("object manifest missing".into()))?;
-            let reply = MetaReply::Manifest(value);
             crate::cluster::message::check_reply_size(reply.payload_len(), max_payload_bytes)?;
             Ok(reply)
         }

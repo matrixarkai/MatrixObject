@@ -103,7 +103,6 @@ mod log_chunk_cost_probes {
         let (mut service, groups) = fixture(1, 0);
         let manifest = if model == "page" { page_manifest(entries) } else { chunk_manifest(entries) };
         publish(&mut service, &manifest);
-        let id = crate::ObjectId::new("bucket", "append");
         match phase.as_str() {
             "switch" => {
                 assert_eq!(model, "chunk");
@@ -128,13 +127,6 @@ mod log_chunk_cost_probes {
                 one(&mut service, 0);
                 for n in 1..=reps as u64 {
                     one(&mut service, n);
-                }
-            }
-            "server_read" => {
-                for _ in 0..=reps {
-                    let value = service.object_manifests.get_manifest(&id).unwrap();
-                    let reply = crate::cluster::meta_message::encode_meta_reply(&MetaReply::Manifest(value));
-                    std::hint::black_box(reply.len());
                 }
             }
             "client_decode" => {

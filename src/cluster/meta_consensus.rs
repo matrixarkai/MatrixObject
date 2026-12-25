@@ -967,8 +967,7 @@ fn read_only(request: &MetaRequest) -> bool {
         MetaRequest::Features(command) => command.is_read(),
         MetaRequest::LogChunk(command) => command.is_read(),
         MetaRequest::NativeObject(command) => command.is_read(),
-        MetaRequest::ReadManifest { .. }
-        | MetaRequest::ListRootNodes
+        MetaRequest::ListRootNodes
         | MetaRequest::ReadChunkGroup { .. }
         | MetaRequest::ReadChunkRoute { .. }
         | MetaRequest::ReadChunkRoutes { .. }
@@ -983,7 +982,6 @@ fn read_only(request: &MetaRequest) -> bool {
         | MetaRequest::Ping => true,
         MetaRequest::ChunkCatalog(_)
         | MetaRequest::AllocateObjectPages { .. }
-        | MetaRequest::PublishManifest { .. }
         | MetaRequest::PublishChunkManifest(_)
         | MetaRequest::HeartbeatRootNode { .. }
         | MetaRequest::ReportChunkNode { .. }
@@ -1669,12 +1667,6 @@ fn prepare_batch_reusing_replies(
                     chunk_keys.insert(crate::ObjectId::new(&command.bucket, &command.key));
                 }
             }
-            MetaRequest::PublishManifest { outcome, .. } => {
-                for manifest in outcome.before.iter().chain(outcome.after.iter()) {
-                    nodes.extend(manifest.extents.iter().map(|e| e.group.clone()));
-                    objects.insert(manifest.object_id());
-                }
-            }
 
             MetaRequest::HeartbeatRootNode { node_id, .. }
             | MetaRequest::ReportChunkNode { node_id, .. }
@@ -1908,15 +1900,6 @@ fn prepare_with_inner(
     }
     if let MetaRequest::AllocateObjectPages { page_count } = request {
         let (decided, reply) = super::meta_server::decide_allocation(service, *page_count, limit)?;
-        return Ok((decided.to_payload()?, Some(reply)));
-    }
-    if let MetaRequest::PublishManifest {
-        outcome,
-        update_time_ms,
-    } = request
-    {
-        let (decided, reply) =
-            super::meta_server::decide_manifest(service, outcome.clone(), *update_time_ms, limit)?;
         return Ok((decided.to_payload()?, Some(reply)));
     }
 
@@ -2573,61 +2556,6 @@ mod tests {
         assert!(payload.is_empty());
         assert_eq!(reply, Some(MetaReply::Expired { offline_count: 0 }));
         assert_eq!(state(&service), saved);
-    }
-    /// Two writers publish the next generation of ONE object in one batch (or in two consecutive ones): the first
-    /// wins, and the second, which still expects the generation the first replaced, is a PRECONDITION failure
-    /// that the SDK reads as "not published, re-read and retry". It was reported as a Corruption, "manifest
-    /// publication placement binding mismatch", because the placement record already followed the first
-    /// writer's manifest and the binding was checked before the expected state: a lost race looked like a
-    /// publication that might have landed (an unconfirmed 503), the failure seen with concurrent writers to one key.
-    #[test]
-    fn a_writer_that_lost_the_race_for_its_object_gets_a_precondition_failure_not_a_binding_mismatch() {
-        use crate::object_manifest::{ManifestOutcome, ObjectManifest};
-        let (mut service, groups) = fixture(1, 0);
-        let (_files, peer) = batch_peer();
-        let manifest = |generation| ObjectManifest {
-            format_version: 2,
-            bucket: "bucket".into(),
-            key: "contended".into(),
-            generation,
-            ..Default::default()
-        };
-        let first = manifest(1);
-        PlacementOutcome::publish_manifest(&service, ManifestOutcome::decide(None, first.clone()).unwrap(), 0)
-            .unwrap()
-            .apply(&mut service)
-            .unwrap();
-        let writer = || MetaRequest::PublishManifest {
-            outcome: ManifestOutcome::decide(Some(first.clone()), manifest(2)).unwrap(),
-            update_time_ms: 0,
-        };
-        // the same batch
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let mut queue = VecDeque::new();
-        let (a, _reply_a) = queued(writer(), deadline);
-        let (b, _reply_b) = queued(writer(), deadline);
-        queue.push_back(a);
-        queue.push_back(b);
-        let (payloads, prepared) = prepare_batch(&mut service, &groups, 65536, &mut queue, None, &peer.membership()).unwrap();
-        assert_eq!((payloads.len(), prepared.len()), (2, 2));
-        assert!(matches!(prepared[0].1, Some(Ok(_))), "the first writer is admitted");
-        match &prepared[1].1 {
-            Some(Err(ObjectError::PreconditionFailed(message))) => {
-                assert!(message.contains("object manifest changed before publication"), "{message}")
-            }
-            other => panic!("the writer that lost the race must get a precondition failure: {other:?}"),
-        }
-        // consecutive batches: the first writer's outcome is committed, then the second writer arrives
-        let committed = PlacementOutcome::from_payload(&Entry::decode(payloads[0].as_slice()).unwrap().outcome).unwrap();
-        committed.apply(&mut service).unwrap();
-        let (late, _reply) = queued(writer(), deadline);
-        let mut queue = VecDeque::from([late]);
-        let (_, prepared) = prepare_batch(&mut service, &groups, 65536, &mut queue, None, &peer.membership()).unwrap();
-        assert!(
-            matches!(&prepared[0].1, Some(Err(ObjectError::PreconditionFailed(message))) if message.contains("object manifest changed before publication")),
-            "{:?}",
-            prepared[0].1
-        );
     }
     #[test]
     fn preparation_restores_rejections_errors_and_unwinding() {
@@ -3872,70 +3800,6 @@ mod tests {
         assert_eq!(recovered.borrow().export_snapshot(), expected);
         drop(peer);
     }
-    #[test]
-    fn manifest_batch_preparation_restores_catalog_and_commits_in_order() {
-        use crate::object_manifest::ManifestOutcome;
-        let (_files, mut peer) = batch_peer();
-        let (mut service, groups) = fixture(1, 0);
-        let (_, create, _) = crate::test_fixtures::manifest_publication_fixture();
-        let mut first = create.manifest.unwrap().after.unwrap();
-        first.extents[0].group = "group-0".into();
-        let mut second = first.clone();
-        second.generation = 2;
-        second.extents[0].page_index = 1;
-        let create = MetaRequest::PublishManifest {
-            outcome: ManifestOutcome::decide(None, first.clone()).unwrap(),
-            update_time_ms: 10,
-        };
-        let replace = MetaRequest::PublishManifest {
-            outcome: ManifestOutcome::decide(Some(first), second.clone()).unwrap(),
-            update_time_ms: 20,
-        };
-        let saved = state(&service);
-        assert!(prepare(&mut service, &create, 1, &groups).is_err());
-        assert_eq!(state(&service), saved);
-        let (_, reply) = prepare(&mut service, &create, 65536, &groups).unwrap();
-        assert!(matches!(reply, Some(MetaReply::Manifest(_))));
-        assert_eq!(state(&service), saved);
-        assert!(prepare(&mut service, &create, 65536, &Default::default()).is_err());
-        let mut pending = VecDeque::new();
-        let mut requests = VecDeque::new();
-        let mut receivers = Vec::new();
-        for request in [create.clone(), replace, create] {
-            let (request, rx) = queued(request, Instant::now() + Duration::from_secs(10));
-            requests.push_back(request);
-            receivers.push(rx);
-        }
-        propose_batch(
-            &mut peer,
-            &mut service,
-            &groups,
-            65536,
-            &mut requests,
-            &mut pending,
-        )
-        .unwrap();
-        assert_eq!(state(&service), saved);
-        assert!(receivers
-            .iter()
-            .all(|rx| matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty))));
-        peer.process_ready(|id, bytes| {
-            apply_committed(&mut service, &groups, 65536, &mut pending, id, bytes)
-        })
-        .unwrap();
-        assert!(receivers[0].try_recv().unwrap().is_ok());
-        assert_eq!(
-            receivers[1].try_recv().unwrap().unwrap(),
-            MetaReply::Manifest(second.clone())
-        );
-        assert!(receivers[2].try_recv().unwrap().is_err());
-        assert_eq!(
-            service.object_manifests.get_manifest(&second.object_id()),
-            Some(second.clone())
-        );
-        assert_eq!(service.nodes["group-0"].committed_bytes, 4);
-    }
-
     mod metadata_feature_batch_tests {
         include!("metadata_feature_batch_tests.rs");
     }

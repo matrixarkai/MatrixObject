@@ -226,14 +226,6 @@ pub enum MetaRequest {
     AllocateObjectPages {
         page_count: u32,
     },
-    ReadManifest {
-        bucket: String,
-        key: String,
-    },
-    PublishManifest {
-        outcome: crate::object_manifest::ManifestOutcome,
-        update_time_ms: u64,
-    },
     GroupIdentity,
     CommitObjectPlacementIfCurrent {
         placement: CommittedPlacement,
@@ -292,8 +284,6 @@ impl MetaRequest {
     pub fn code(&self) -> MetaRequestCode {
         match self {
             MetaRequest::AllocateObjectPages { .. } => MetaRequestCode::AllocateObjectPages,
-            MetaRequest::ReadManifest { .. } => MetaRequestCode::ReadManifest,
-            MetaRequest::PublishManifest { .. } => MetaRequestCode::PublishManifest,
             MetaRequest::Membership(_) => MetaRequestCode::Membership,
             MetaRequest::ChunkCatalog(_) => MetaRequestCode::ChunkCatalog,
             MetaRequest::ReadChunkRoute { .. } => MetaRequestCode::ReadChunkRoute,
@@ -336,23 +326,11 @@ impl MetaRequest {
                 }
                 .encode_to_vec();
             }
-            MetaRequest::ReadManifest { bucket, key }
-            | MetaRequest::ReadChunkManifest { bucket, key } => {
+            MetaRequest::ReadChunkManifest { bucket, key } => {
                 return super::conditional_requests::ManifestRead {
                     version: 1,
                     bucket: bucket.clone(),
                     key: key.clone(),
-                }
-                .encode_to_vec();
-            }
-            MetaRequest::PublishManifest {
-                outcome,
-                update_time_ms,
-            } => {
-                return super::conditional_requests::ManifestPublish {
-                    version: 1,
-                    outcome: Some(outcome.clone()),
-                    update_time_ms: *update_time_ms,
                 }
                 .encode_to_vec();
             }
@@ -543,23 +521,6 @@ impl MetaRequest {
                 page_count: value.page_count,
             });
         }
-        if code == MetaRequestCode::ReadManifest {
-            if payload.len() > 8192 {
-                return Err(ObjectError::Corruption(
-                    "manifest read exceeds bound".into(),
-                ));
-            }
-            let value: super::conditional_requests::ManifestRead =
-                super::conditional_requests::decode(payload)?;
-            if value.version != 1 {
-                return Err(ObjectError::Corruption(
-                    "manifest read version mismatch".into(),
-                ));
-            }
-            crate::validate_bucket(&value.bucket)?;
-            crate::validate_key(&value.key)?;
-            return Ok(Self::ReadManifest { bucket: value.bucket, key: value.key });
-        }
         if code == MetaRequestCode::PublishChunkManifest {
             if payload.len() > 2 * 1024 * 1024 + 256 {
                 return Err(ObjectError::Corruption(
@@ -567,28 +528,6 @@ impl MetaRequest {
                 ));
             }
             return Ok(Self::PublishChunkManifest(crate::chunk_catalog::ChunkOutcome::from_bytes(payload)?));
-        }
-        if code == MetaRequestCode::PublishManifest {
-            if payload.len() > 2 * 1024 * 1024 + 256 {
-                return Err(ObjectError::Corruption(
-                    "manifest publication exceeds bound".into(),
-                ));
-            }
-            let value: super::conditional_requests::ManifestPublish =
-                super::conditional_requests::decode(payload)?;
-            if value.version != 1 {
-                return Err(ObjectError::Corruption(
-                    "manifest publication version mismatch".into(),
-                ));
-            }
-            let outcome = value
-                .outcome
-                .ok_or_else(|| ObjectError::Corruption("manifest outcome missing".into()))?;
-            outcome.validate()?;
-            return Ok(Self::PublishManifest {
-                outcome,
-                update_time_ms: value.update_time_ms,
-            });
         }
 
         if code == MetaRequestCode::CommitObjectPlacementIfCurrent {
@@ -624,8 +563,6 @@ impl MetaRequest {
             | MetaRequestCode::NativeObject
             | MetaRequestCode::ReportChunkNode
             | MetaRequestCode::AllocateObjectPages
-            | MetaRequestCode::ReadManifest
-            | MetaRequestCode::PublishManifest
             | MetaRequestCode::PublishChunkManifest
             | MetaRequestCode::ReadChunkManifest
             | MetaRequestCode::ListChunkManifests
@@ -694,7 +631,6 @@ pub enum MetaReply {
     Manifests(crate::object_manifest::ManifestListPage),
     Membership(super::MembershipStatus),
     ObjectPages(crate::object_manifest::ObjectPageAllocation),
-    Manifest(crate::object_manifest::ObjectManifest),
     GroupIdentity(super::MetaGroupIdentity),
     ChunkGroup(super::ChunkGroupConfig),
     ChunkRoute(super::ChunkGroupRoute),
@@ -753,7 +689,6 @@ impl MetaReply {
                 ))
             }),
             Self::ObjectPages(value) => value.encoded_len(),
-            Self::Manifest(value) => value.encoded_len(),
             Self::Expired { .. } => 8,
             Self::Plan(plan) => 52usize
                 .saturating_add(plan.bucket.len())
@@ -769,7 +704,6 @@ impl MetaReply {
         let mut out = Vec::new();
         match self {
             MetaReply::ObjectPages(value) => return value.encode_to_vec(),
-            MetaReply::Manifest(value) => return value.encode_to_vec(),
             MetaReply::Membership(value) => return value.encode_to_vec(),
             MetaReply::NotLeader => {}
             MetaReply::GroupIdentity(identity) => return identity.encode_to_vec(),
@@ -852,20 +786,6 @@ impl MetaReply {
             value.validate()?;
             return Ok(Self::ObjectPages(value));
         }
-        if matches!(
-            code,
-            MetaRequestCode::ReadManifest | MetaRequestCode::PublishManifest
-        ) {
-            if payload.len() > 1024 * 1024 {
-                return Err(ObjectError::Corruption(
-                    "manifest reply exceeds bound".into(),
-                ));
-            }
-            let value: crate::object_manifest::ObjectManifest =
-                super::conditional_requests::decode(payload)?;
-            value.validate()?;
-            return Ok(Self::Manifest(value));
-        }
         if code == MetaRequestCode::GroupIdentity {
             if payload.len() > 16384 {
                 return Err(ObjectError::Corruption(
@@ -924,8 +844,6 @@ impl MetaReply {
         let reply = match code {
             MetaRequestCode::Membership
             | MetaRequestCode::AllocateObjectPages
-            | MetaRequestCode::ReadManifest
-            | MetaRequestCode::PublishManifest
             | MetaRequestCode::ReadChunkGroup
             | MetaRequestCode::ReadChunkRoute
             | MetaRequestCode::ReadChunkRoutes
