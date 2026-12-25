@@ -106,8 +106,8 @@ pub struct ReplicaNodeOptions {
     /// callers. Configured replicated Star deployments can use peer repair instead;
     /// changing this does not change journal sync, checksums or client write quorum.
     pub local_recovery_sidecar: bool,
-    /// Opt-in bounded deferred completion for standalone journal group commits.
-    /// Frees request executors while durability is pending; defaults to false.
+    /// Bounded deferred completion for standalone journal group commits.
+    /// Frees request executors while durability is pending; defaults to true.
     pub journal_deferred_completion: bool,
     /// Explicit opt-in for publication wire v4 integration. Does not authorize metadata
     /// allocation or membership. Production activation requires the cluster protocol.
@@ -146,7 +146,7 @@ impl Default for ReplicaNodeOptions {
             tls: None,
             maintenance: false,
             local_recovery_sidecar: true,
-            journal_deferred_completion: false,
+            journal_deferred_completion: true,
             publication_writes: false,
             max_payload_bytes: MAX_PAYLOAD_BYTES,
             capacity_bytes: 256 * 1024 * 1024,

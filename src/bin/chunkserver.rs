@@ -195,7 +195,7 @@ fn main() {
     };
     let journal_deferred_completion =
         match std::env::var("MATRIXOBJECT_REPLICA_DEFERRED_COMPLETION") {
-            Err(std::env::VarError::NotPresent) => true,
+            Err(std::env::VarError::NotPresent) => ReplicaNodeOptions::default().journal_deferred_completion,
             Ok(raw) => raw.trim().parse::<bool>().unwrap_or_else(|_| {
                 eprintln!("MATRIXOBJECT_REPLICA_DEFERRED_COMPLETION must be true or false");
                 std::process::exit(2);

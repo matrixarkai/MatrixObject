@@ -434,13 +434,12 @@ fn main() {
                     ) as u64),
                 })
             })();
-            // On unless `=0`: the leader decides who is silent from what it has heard.
-            if env_usize("MATRIXOBJECT_METASERVER_LEADER_LIVENESS", 1) != 0 {
-                server.leader_liveness(true);
+            // Both are on in the library; `=0` is the only thing this binary says about them.
+            if env_usize("MATRIXOBJECT_METASERVER_LEADER_LIVENESS", 1) == 0 {
+                server.leader_liveness(false);
             }
-            // On unless `=0`: a report that changes nothing replicated costs no log entry.
-            if env_usize("MATRIXOBJECT_METASERVER_SUPPRESS_UNCHANGED_REPORTS", 1) != 0 {
-                server.suppress_unchanged_reports(true);
+            if env_usize("MATRIXOBJECT_METASERVER_SUPPRESS_UNCHANGED_REPORTS", 1) == 0 {
+                server.suppress_unchanged_reports(false);
             }
             let options = match configured {
                 Ok(options) => options,

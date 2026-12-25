@@ -134,9 +134,10 @@ fn measure_append_latency_by_corpus_size() {
         }
         micros.sort_unstable();
         println!(
-            "corpus={corpus} appends=2000 p50_us={} p99_us={} max_us={}",
+            "corpus={corpus} appends=2000 p50_us={} p99_us={} p999_us={} max_us={}",
             micros[micros.len() / 2],
             micros[micros.len() * 99 / 100],
+            micros[micros.len() * 999 / 1000],
             micros[micros.len() - 1]
         );
         drop(api);
