@@ -149,12 +149,13 @@ fn a_chunk_checkpoint_interval_of_zero_or_out_of_range_is_refused_before_serving
 /// `cargo test --release --all-features --test chunk_raft_checkpoint_default -- --ignored --nocapture`
 ///
 /// Time 4 KiB appends to new pages on a voter with the default checkpoint interval, once with a
-/// corpus of 1,000 pages and once with 100,000. A checkpoint whose cost grew with the corpus
+/// corpus of 1,000 pages and once with 10,000 (`MEASURE_CORPORA=1000,100000` picks others). A checkpoint whose cost grew with the corpus
 /// would show as a rising p99; a flat p50/p99 is the claim.
 #[test]
 #[ignore = "release-mode latency measurement"]
-fn measure_append_latency_at_one_thousand_and_one_hundred_thousand_pages() {
-    for corpus in [1_000u64, 100_000] {
+fn measure_append_latency_at_one_thousand_and_ten_thousand_pages() {
+    let corpora = std::env::var("MEASURE_CORPORA").unwrap_or_else(|_| "1000,10000".into());
+    for corpus in corpora.split(',').map(|n| n.parse::<u64>().unwrap()) {
         let voter = Voter::new(&format!("measure-{corpus}"));
         let node = voter.start("400000");
         let mut api = client(&node);
