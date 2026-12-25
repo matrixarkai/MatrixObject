@@ -16,8 +16,6 @@ use std::{
 thread_local! {
     /// The zero-fill chunk the next `Group` created on this thread gives its voters.
     static ZERO_FILL: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
-    /// Whether the next `Group` created on this thread answers unchanged chunk reports without a log entry.
-    static SUPPRESS_REPORTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     // MATRIXOBJECT_METASERVER_MAX_OBJECTS for the voters of the next Group built on this thread.
     static OBJECT_CAP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// Whether the next `Group` created on this thread lets its leader decide expiry from what it has heard.
@@ -215,9 +213,6 @@ impl Group {
         }
         if let Some(ttl) = &self.heartbeat_ttl {
             environment.push(("MATRIXOBJECT_METASERVER_HEARTBEAT_TTL_MS", ttl));
-        }
-        if SUPPRESS_REPORTS.with(|flag| flag.get()) {
-            environment.push(("MATRIXOBJECT_METASERVER_SUPPRESS_UNCHANGED_REPORTS", "1"));
         }
         if LEADER_LIVENESS.with(|flag| flag.get()) {
             environment.push(("MATRIXOBJECT_METASERVER_LEADER_LIVENESS", "1"));
@@ -1481,6 +1476,10 @@ fn metadata_quorum_reads_leave_the_wal_unchanged_and_refuse_a_minority() {
     let leader = group.leader();
     let mut client = group.client(leader);
     mark(&mut client, 0);
+    // Placement needs two live nodes; the seeded ones carry a stamp that expiry soon retires.
+    client
+        .heartbeat_placement_node("data-1", 1, 1 << 30, false, true, wall_ms())
+        .unwrap();
     let path = group
         .root
         .join(leader.to_string())
@@ -1830,7 +1829,7 @@ fn received_chunk_health_keeps_decided_time_through_failover_restart_and_expiry(
     assert_ne!(first, second);
     assert_eq!(client.list_placement_nodes().unwrap(), vec![first_report]);
     let second_report = client
-        .report_chunk_node("chunk-1", "127.0.0.1:9100", 19, 1 << 28, true)
+        .report_chunk_node("chunk-1", "127.0.0.1:9100", 5_000_000, 1 << 28, true)
         .unwrap();
     drop(client);
     for i in 0..3 {
@@ -1856,7 +1855,7 @@ fn received_chunk_health_keeps_decided_time_through_failover_restart_and_expiry(
     let expired = client.list_placement_nodes().unwrap().remove(0);
     assert!(!expired.online);
     assert_eq!(expired.last_heartbeat_ms, second_report.last_heartbeat_ms);
-    assert_eq!(expired.used_bytes, 19);
+    assert_eq!(expired.used_bytes, 5_000_000);
     let revived = client
         .report_chunk_node("chunk-1", "127.0.0.1:9100", 20, 1 << 28, true)
         .unwrap();
@@ -1921,7 +1920,8 @@ fn maintenance_repair_stays_excluded_through_metadata_failover_and_total_restart
                 if nodes.len() == 3
                     && nodes.iter().all(|n| {
                         n.online == (!maintenance || n.node_id != "maintenance-0")
-                            && n.used_bytes == used
+                            // Usage within 1% of capacity is not replicated by design.
+                            && n.used_bytes.abs_diff(used) <= 8192 / 100
                             && n.capacity_bytes == 8192
                     })
                 {
@@ -2324,18 +2324,15 @@ fn applied_index(client: &mut RemoteMetaClient) -> u64 {
     client.metadata_membership(read).unwrap().applied_index
 }
 
-/// Three real voters that answer unchanged chunk reports without a log entry.
+/// Three real voters; unchanged chunk reports are answered without a log entry by default.
 fn suppression_group(ttl_ms: &str) -> Group {
-    SUPPRESS_REPORTS.with(|flag| flag.set(true));
-    let group = Group::with_membership_options(
+    Group::with_membership_options(
         Some("chunk-1@127.0.0.1:9100@rack".into()),
         Some(ttl_ms.into()),
         None,
         0,
         true,
-    );
-    SUPPRESS_REPORTS.with(|flag| flag.set(false));
-    group
+    )
 }
 
 #[test]
