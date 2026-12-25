@@ -1829,7 +1829,7 @@ fn received_chunk_health_keeps_decided_time_through_failover_restart_and_expiry(
     assert_ne!(first, second);
     assert_eq!(client.list_placement_nodes().unwrap(), vec![first_report]);
     let second_report = client
-        .report_chunk_node("chunk-1", "127.0.0.1:9100", 19, 1 << 28, true)
+        .report_chunk_node("chunk-1", "127.0.0.1:9100", 5_000_000, 1 << 28, true)
         .unwrap();
     drop(client);
     for i in 0..3 {
@@ -1855,7 +1855,7 @@ fn received_chunk_health_keeps_decided_time_through_failover_restart_and_expiry(
     let expired = client.list_placement_nodes().unwrap().remove(0);
     assert!(!expired.online);
     assert_eq!(expired.last_heartbeat_ms, second_report.last_heartbeat_ms);
-    assert_eq!(expired.used_bytes, 19);
+    assert_eq!(expired.used_bytes, 5_000_000);
     let revived = client
         .report_chunk_node("chunk-1", "127.0.0.1:9100", 20, 1 << 28, true)
         .unwrap();
