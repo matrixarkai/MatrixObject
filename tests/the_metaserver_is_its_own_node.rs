@@ -104,8 +104,6 @@ fn never_written_page_id() -> PageId {
 
 const PLACED_BUCKET: &str = "metaserver-bucket";
 const PLACED_KEY: &str = "placed/object";
-/// An object no placement is ever committed for, for the control-plane negative control.
-const UNPLACED_KEY: &str = "never/placed";
 
 // ---------------------------------------------------------------------------------------
 // Portable: the two services cannot be confused for each other
@@ -252,13 +250,11 @@ fn metaserver_default_worker_pool_tracks_bounded_host_parallelism() {
 /// 2. **the roster is not uniform** -- three nodes, three failure domains, three allocator
 ///    shard indices, asserted before anything about a plan;
 /// 3. **placement crosses the socket** -- a plan from the metaserver process, its nodes drawn
-///    from distinct failure domains, committed under its own checksum, and read back;
-/// 4. **the fence crosses too** -- a commit offering the wrong checksum is refused;
+///    from distinct failure domains;
 /// 5. **the data plane is loaded** -- 24 pages acknowledged by all three replicas;
 /// 6. **the metaserver is killed by PID**, after `/proc/<pid>/environ` confirms it is ours;
-/// 7. **placement stops** -- a plan is refused, naming the control plane; a placement READ is
-///    refused too, and NOT as absent, because an unreachable metaserver cannot tell a caller
-///    that something does not exist;
+/// 7. **placement stops** -- a plan is refused, naming the control plane, and the roster read
+///    is refused too;
 /// 8. **reads do not stop** -- 24/24 pages back from the replicas, exact, with a negative
 ///    control, at the same moment.
 #[cfg(target_os = "linux")]
@@ -426,7 +422,7 @@ fn the_metaserver_node_stops_placement_and_not_reads() {
     assert_eq!(plan.node_ids.len(), 2, "a width of two chooses two nodes");
     assert!(
         !plan.plan_checksum.is_empty(),
-        "a plan must carry the checksum a commit has to prove"
+        "a plan must carry a checksum"
     );
     // THE POLICY SPREAD, which is only observable because the roster is not uniform.
     let chosen_domains: std::collections::BTreeSet<&str> = roster
@@ -443,69 +439,6 @@ fn the_metaserver_node_stops_placement_and_not_reads() {
     assert_eq!(
         plan.skipped_offline, 0,
         "no seeded node is offline, so none should be skipped for it"
-    );
-
-    let committed = control
-        .commit_object_placement(
-            store::cluster::CommittedPlacement {
-                bucket: PLACED_BUCKET.to_string(),
-                key: PLACED_KEY.to_string(),
-                version: 1,
-                length: placed_length,
-                node_ids: plan.node_ids.clone(),
-                update_time_ms: 1,
-            },
-            &plan.plan_checksum,
-        )
-        .expect("the plan commits under its own checksum");
-    assert_eq!(committed.node_ids, plan.node_ids);
-
-    let read_back = control
-        .object_placement(PLACED_BUCKET, PLACED_KEY)
-        .expect("the committed placement reads back over the socket");
-    assert_eq!(read_back.node_ids, plan.node_ids);
-    assert_eq!(read_back.length, placed_length);
-
-    // THE CONTROL-PLANE NEGATIVE CONTROL, while the metaserver is up: an object nothing has
-    // placed must read as absent. Without this, the hit above is consistent with a read path
-    // that answers for every key it is given.
-    match control.object_placement(PLACED_BUCKET, UNPLACED_KEY) {
-        Err(ObjectError::NotFound(_)) => {}
-        other => panic!(
-            "an object with no placement must read absent while the metaserver is up, and it \
-             gave {other:?}"
-        ),
-    }
-
-    // The commit charged the chosen nodes, which is state only the metaserver holds.
-    let charged: u64 = control
-        .list_placement_nodes()
-        .expect("the roster still reads")
-        .iter()
-        .map(|node| node.committed_bytes)
-        .sum();
-    assert_eq!(
-        charged,
-        placed_length * 2,
-        "committing a two-node placement of {placed_length} bytes should charge both nodes"
-    );
-
-    // --------------------------------------------- 4. THE FENCE CROSSES TOO
-    let wrong = control.commit_object_placement(
-        store::cluster::CommittedPlacement {
-            bucket: PLACED_BUCKET.to_string(),
-            key: "another/object".to_string(),
-            version: 1,
-            length: placed_length,
-            node_ids: plan.node_ids.clone(),
-            update_time_ms: 2,
-        },
-        "fnv1a64:0000000000000000",
-    );
-    assert!(
-        wrong.is_err(),
-        "a commit offering a checksum the metaserver did not produce must be refused, and it \
-         returned {wrong:?}"
     );
 
     // ------------------------------------------- 5. THE DATA PLANE IS LOADED
@@ -573,27 +506,10 @@ fn the_metaserver_node_stops_placement_and_not_reads() {
         ),
     }
 
-    // THE SAME READ, THE OPPOSITE VERDICT. Section 3 required an unplaced object to read
-    // ABSENT while the metaserver was up. With the metaserver gone, "absent" is a sentence
-    // this store is not entitled to say: it cannot ask. Reporting absence here would be a
-    // confident wrong answer, and a caller cannot retry one of those.
-    match control.object_placement(PLACED_BUCKET, UNPLACED_KEY) {
-        Err(ObjectError::NotFound(_)) => panic!(
-            "with the metaserver dead, a placement read reported the object ABSENT. That \
-             answer happens to be true and was not established -- the roster and the \
-             placements are on the process that is gone."
-        ),
-        Err(_) => {}
-        Ok(placement) => panic!(
-            "a placement read answered {placement:?} with no control plane to ask"
-        ),
-    }
-    // And a placement that DOES exist is equally unreadable, for the same reason.
+    // A roster read that reaches no metaserver must say so rather than answer from memory.
     assert!(
-        control
-            .object_placement(PLACED_BUCKET, PLACED_KEY)
-            .is_err(),
-        "a committed placement cannot be read either; the metaserver held it"
+        control.list_placement_nodes().is_err(),
+        "the roster lives on the process that is gone, so it cannot be read"
     );
 
     // ------------------------------------------- 8. READS DO NOT STOP

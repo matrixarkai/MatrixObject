@@ -97,22 +97,7 @@ fn fully_refused_mutation_waits_for_a_new_metadata_leader() {
 }
 #[test]
 fn uncertain_mutations_are_never_sent_to_another_node() {
-    let placement = matrixobjectstore_rs::cluster::CommittedPlacement {
-        bucket: "bucket".into(),
-        key: "key".into(),
-        version: 1,
-        length: 4,
-        node_ids: vec!["node".into()],
-        update_time_ms: 1,
-    };
-    for request in [
-        mutation(),
-        MetaRequest::CommitObjectPlacementIfCurrent {
-            placement,
-            expected: None,
-            expected_plan_checksum: "checksum".into(),
-        },
-    ] {
+    for request in [mutation()] {
         for response in [
             None,
             Some(encode_failure(

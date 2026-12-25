@@ -1026,7 +1026,7 @@ fn metadata_catalog_routes_chunk_group_through_leader_loss() {
 mod coupled_groups {
     use super::*;
     use matrixobjectstore_rs::cluster::{
-        ChunkGroupCatalog, ChunkGroupConfig, ChunkGroupIdentity, CommittedPlacement,
+        ChunkGroupCatalog, ChunkGroupConfig, ChunkGroupIdentity,
         MetaClientOptions, RemoteMetaClient,
     };
 
@@ -1235,43 +1235,18 @@ mod coupled_groups {
             std::thread::sleep(Duration::from_millis(50));
         }
     }
-    fn store(
-        client: &mut RemoteMetaClient,
-        chunk: &mut RemoteReplicaClient,
-        n: u64,
-    ) -> CommittedPlacement {
+    fn store(chunk: &mut RemoteReplicaClient, n: u64) -> u64 {
         let data = vec![n as u8; 256];
         chunk.write_chunk(page(n), 0, &data).unwrap();
-        let plan = client
-            .plan_object_placement("bucket", &format!("object-{n}"), 256, 1)
-            .unwrap();
-        assert_eq!(plan.node_ids, vec!["group-a"]);
-        client
-            .commit_object_placement(
-                CommittedPlacement {
-                    bucket: plan.bucket,
-                    key: plan.key,
-                    length: 256,
-                    node_ids: plan.node_ids,
-                    version: 1,
-                    update_time_ms: n + 1,
-                },
-                &plan.plan_checksum,
-            )
-            .unwrap()
+        n
     }
-    fn verify(
-        client: &mut RemoteMetaClient,
-        chunk: &mut RemoteReplicaClient,
-        placements: &[CommittedPlacement],
-    ) {
-        for (n, p) in placements.iter().enumerate() {
-            assert_eq!(client.object_placement(&p.bucket, &p.key).unwrap(), *p);
+    fn verify(chunk: &mut RemoteReplicaClient, stored: &[u64]) {
+        for &n in stored {
             assert_eq!(
-                chunk.read_chunk(&page(n as u64), 0, 256).unwrap().data,
+                chunk.read_chunk(&page(n), 0, 256).unwrap().data,
                 vec![n as u8; 256]
             );
-            assert_eq!(chunk.head_chunk(&page(n as u64)).unwrap().write_sequence, 1);
+            assert_eq!(chunk.head_chunk(&page(n)).unwrap().write_sequence, 1);
         }
     }
     #[test]
@@ -1322,14 +1297,14 @@ mod coupled_groups {
         let mut chunk = client
             .connect_chunk_group("group-a", &ReplicaClientOptions::default())
             .unwrap();
-        let mut placements: Vec<_> = (0..32).map(|n| store(&mut client, &mut chunk, n)).collect();
-        health(&mut client, true, 8192, 8192);
+        let mut stored: Vec<_> = (0..32).map(|n| store(&mut chunk, n)).collect();
+        health(&mut client, true, 8192, 0);
         metadata.kill(meta_leader);
         chunks.kill(chunk_leader);
         metadata.ready();
         chunks.leader();
-        verify(&mut client, &mut chunk, &placements);
-        placements.push(store(&mut client, &mut chunk, 32));
+        verify(&mut chunk, &stored);
+        stored.push(store(&mut chunk, 32));
         for i in 0..3 {
             if chunks.nodes[i].is_some() {
                 chunks.kill(i);
@@ -1346,11 +1321,11 @@ mod coupled_groups {
         }
         client = metadata.ready();
         chunks.leader();
-        health(&mut client, true, 8448, 8448);
+        health(&mut client, true, 8448, 0);
         chunk = client
             .connect_chunk_group("group-a", &ReplicaClientOptions::default())
             .unwrap();
-        verify(&mut client, &mut chunk, &placements);
+        verify(&mut chunk, &stored);
         let leader = chunks.leader();
         for i in 0..3 {
             if i != leader {
@@ -1359,7 +1334,7 @@ mod coupled_groups {
         }
         assert!(chunk.write_chunk(page(33), 0, b"minority").is_err());
         assert!(chunk.read_chunk(&page(0), 0, 256).is_err());
-        health(&mut client, false, 8448, 8448);
+        health(&mut client, false, 8448, 0);
         assert!(client
             .plan_object_placement("bucket", "unavailable", 1, 1)
             .is_err());
@@ -1373,10 +1348,10 @@ mod coupled_groups {
                 metadata.kill(i);
             }
         }
-        assert!(client.object_placement("bucket", "object-0").is_err());
+        assert!(client.list_placement_nodes().is_err());
     }
     #[test]
-    fn conditional_data_and_metadata_updates_survive_conflicts_failover_and_restart() {
+    fn conditional_data_updates_survive_conflicts_failover_and_restart() {
         let mut chunks = Group::configured(65536);
         chunks.checkpoint_bytes = 1024;
         let mut metadata = MetadataGroup::new(&chunks);
@@ -1396,22 +1371,6 @@ mod coupled_groups {
             .write_chunk_if_sequence(page(700), 0, b"oops", 0)
             .is_err());
         assert_eq!(data.head_chunk(&page(700)).unwrap().write_sequence, 1);
-        let plan = meta
-            .plan_object_placement("conditional", "object", 4, 1)
-            .unwrap();
-        let first = CommittedPlacement {
-            bucket: plan.bucket,
-            key: plan.key,
-            length: 4,
-            node_ids: plan.node_ids,
-            version: 1,
-            update_time_ms: 1,
-        };
-        meta.commit_object_placement_if_current(first.clone(), None, &plan.plan_checksum)
-            .unwrap();
-        assert!(meta
-            .commit_object_placement_if_current(first.clone(), None, &plan.plan_checksum)
-            .is_err());
         let barrier = std::sync::Barrier::new(2);
         let leader = chunks.leader();
         let clients = vec![chunks.client(leader), chunks.client(leader)];
@@ -1442,43 +1401,6 @@ mod coupled_groups {
             vec![winner; 4]
         );
         assert_eq!(data.head_chunk(&page(700)).unwrap().write_sequence, 2);
-        let clients = vec![metadata.ready(), metadata.ready()];
-        let results = std::thread::scope(|scope| {
-            let handles: Vec<_> = clients
-                .into_iter()
-                .enumerate()
-                .map(|(id, mut client)| {
-                    let barrier = &barrier;
-                    let expected = first.clone();
-                    let checksum = plan.plan_checksum.clone();
-                    scope.spawn(move || {
-                        let mut next = expected.clone();
-                        next.version = 2;
-                        next.update_time_ms = id as u64 + 2;
-                        barrier.wait();
-                        client.commit_object_placement_if_current(next, Some(expected), &checksum)
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().unwrap())
-                .collect::<Vec<_>>()
-        });
-        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
-        let mut current = results.into_iter().find_map(Result::ok).unwrap();
-        assert_eq!(
-            meta.object_placement("conditional", "object").unwrap(),
-            current
-        );
-        // Compare the entire record, including fields other than its version.
-        let mut wrong = current.clone();
-        wrong.length += 1;
-        let mut next = current.clone();
-        next.version = 3;
-        assert!(meta
-            .commit_object_placement_if_current(next.clone(), Some(wrong), &plan.plan_checksum)
-            .is_err());
         let metadata_leader = metadata
             .api
             .iter()
@@ -1509,37 +1431,11 @@ mod coupled_groups {
         assert!(data
             .write_chunk_if_sequence(page(700), 0, b"late", 1)
             .is_err());
-        assert!(meta
-            .commit_object_placement_if_current(next.clone(), Some(first), &plan.plan_checksum)
-            .is_err());
         for version in 3..=20 {
             data.write_chunk_if_sequence(page(700), 0, &[version as u8; 4], version - 1)
                 .unwrap();
-            next = current.clone();
-            next.version = version;
-            next.update_time_ms = version + 10;
-            let deadline = Instant::now() + Duration::from_secs(15);
-            loop {
-                match meta.commit_object_placement_if_current(
-                    next.clone(),
-                    Some(current.clone()),
-                    &plan.plan_checksum,
-                ) {
-                    Ok(committed) => {
-                        current = committed;
-                        break;
-                    }
-                    Err(matrixobjectstore_rs::ObjectError::PreconditionFailed(reason))
-                        if reason.contains("root placement node is not writable")
-                            && Instant::now() < deadline =>
-                    {
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
-                    Err(error) => panic!("placement update failed after recovery: {error}"),
-                }
-            }
         }
-        health(&mut meta, true, 4, 4);
+        health(&mut meta, true, 4, 0);
         let meta_leader = metadata
             .api
             .iter()
@@ -1576,16 +1472,12 @@ mod coupled_groups {
         data = meta
             .connect_chunk_group("group-a", &chunk_options())
             .unwrap();
-        assert_eq!(
-            meta.object_placement("conditional", "object").unwrap(),
-            current
-        );
         assert_eq!(data.read_chunk(&page(700), 0, 4).unwrap().data, vec![20; 4]);
         assert_eq!(data.head_chunk(&page(700)).unwrap().write_sequence, 20);
         assert!(data
             .write_chunk_if_sequence(page(700), 0, b"late", 19)
             .is_err());
-        health(&mut meta, true, 4, 4);
+        health(&mut meta, true, 4, 0);
     }
 
     #[test]
@@ -1677,7 +1569,7 @@ mod coupled_groups {
             .unwrap()
             .group_id
             .to_string();
-        group_usage(&metadata.api, &groups, &[]);
+        group_usage(&metadata.api, &groups);
         let endpoints = metadata.api.join(",");
         let api_environment = api_tls_environment(metadata.api_tls.as_ref());
         let replica_options = ReplicaClientOptions { tls: api_tls_config(metadata.api_tls.as_ref()), ..Default::default() };
@@ -1889,7 +1781,7 @@ mod coupled_groups {
         for group in &groups {
             group.leader();
         }
-        group_usage(&metadata.api, &groups, &[]);
+        group_usage(&metadata.api, &groups);
         let options = ObjectWriteOptions { page_bytes: 4096, target_groups: 2, max_parallel_groups: 2, replica: chunk_options(), ..Default::default() };
         let gateway_options = GatewayOptions { write: options.clone(), replica: options.replica.clone(), ..Default::default() };
         let api = metadata.api.clone();
@@ -2052,7 +1944,7 @@ mod coupled_groups {
         for group in &groups {
             group.leader();
         }
-        group_usage(&metadata.api, &groups, &[]);
+        group_usage(&metadata.api, &groups);
         let options = ObjectWriteOptions {
             page_bytes: 4096,
             target_groups: 2,
@@ -2179,24 +2071,10 @@ mod coupled_groups {
             ..Default::default()
         }
     }
-    fn group_usage(api: &[String], groups: &[Group], saved: &[(u64, CommittedPlacement)]) {
+    fn group_usage(api: &[String], groups: &[Group]) {
         let mut options = load_options();
         options.tls = api_tls_config(groups[0].api_tls.as_ref());
         let mut meta = RemoteMetaClient::connect_catalog(api, &options).unwrap();
-        let expected: BTreeMap<_, _> = groups
-            .iter()
-            .map(|g| {
-                let id = g.placement_id();
-                let mut physical = 0;
-                let mut committed = 0;
-                for (_, placement) in saved.iter().filter(|(_, p)| p.node_ids.contains(&id)) {
-                    assert_eq!(placement.length % placement.node_ids.len() as u64, 0);
-                    physical += placement.length / placement.node_ids.len() as u64;
-                    committed += placement.length / placement.node_ids.len() as u64;
-                }
-                (id, (physical, committed))
-            })
-            .collect();
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let nodes = match meta.list_placement_nodes() {
@@ -2215,8 +2093,8 @@ mod coupled_groups {
                 let node = nodes.iter().find(|n| n.node_id == id).unwrap();
                 node.online
                     && node.data_eligible
-                    && node.used_bytes == expected[&id].0
-                    && node.committed_bytes == expected[&id].1
+                    && node.used_bytes == 0
+                    && node.committed_bytes == 0
                     && node.capacity_bytes == g.capacity
             }) {
                 return;

@@ -4,7 +4,7 @@
 
 mod node_regime;
 use matrixobjectstore_rs::cluster::{
-    CommittedPlacement, MetaClientOptions, MetaNodeOptions, MetaNodeServer, RemoteMetaClient,
+    MetaClientOptions, MetaNodeOptions, MetaNodeServer, RemoteMetaClient,
 };
 use node_regime::processes;
 use std::path::{Path, PathBuf};
@@ -43,25 +43,11 @@ fn client(node: &processes::NodeProcess) -> RemoteMetaClient {
 }
 
 #[test]
-fn placements_roster_and_commit_index_survive_process_kills() {
+fn roster_and_commit_index_survive_process_kills() {
     let dir = StateDir::new();
     let node = start(&dir.0, "3");
     let mut c = client(&node);
     let bootstrap = std::fs::read(dir.snapshot()).unwrap();
-    let plan = c
-        .plan_object_placement("bucket", "object", 1024, 2)
-        .unwrap();
-    let placement = CommittedPlacement {
-        bucket: plan.bucket,
-        key: plan.key,
-        length: plan.length,
-        node_ids: plan.node_ids,
-        version: 1,
-        update_time_ms: 10,
-    };
-    let committed = c
-        .commit_object_placement(placement.clone(), &plan.plan_checksum)
-        .unwrap();
     c.heartbeat_placement_node("data-0", 10, 1 << 30, true, true, 50)
         .unwrap();
     let roster = c.list_placement_nodes().unwrap();
@@ -69,8 +55,6 @@ fn placements_roster_and_commit_index_survive_process_kills() {
     let saved = std::fs::read(dir.snapshot()).unwrap();
     assert_eq!(saved, bootstrap);
     assert!(std::fs::read(dir.0.join("metadata.outcomes")).unwrap().starts_with(b"MOMJ"));
-    assert!(c.commit_object_placement(placement, "invalid").is_err());
-    assert_eq!(std::fs::read(dir.snapshot()).unwrap(), saved);
     drop(node);
     drop(c);
     // A changed bootstrap count must not reset the recovered roster or node health.
@@ -78,8 +62,6 @@ fn placements_roster_and_commit_index_survive_process_kills() {
     let mut c = client(&node);
     assert_eq!(c.list_placement_nodes().unwrap(), roster);
     assert_eq!(c.probe().into_result().unwrap(), status);
-    assert_eq!(c.object_placement("bucket", "object").unwrap(), committed);
-    assert!(c.object_placement("bucket", "missing").is_err());
     assert_eq!(c.expire_placement_node_heartbeats(10, 100).unwrap(), 3);
     drop(node);
     let node = start(&dir.0, "0");
@@ -90,7 +72,6 @@ fn placements_roster_and_commit_index_survive_process_kills() {
         .iter()
         .all(|node| !node.online));
     assert!(c.plan_object_placement("bucket", "new", 1, 1).is_err());
-    assert_eq!(c.object_placement("bucket", "object").unwrap(), committed);
 }
 
 #[test]
@@ -197,36 +178,6 @@ fn missing_outcome_journal_is_not_treated_as_empty_history() {
 }
 
 #[test]
-fn placement_journal_append_size_does_not_grow_with_catalog() {
-    let dir=StateDir::new();
-    let node=start(&dir.0,"3");
-    let bootstrap=std::fs::read(dir.snapshot()).unwrap();
-    let mut c=client(&node);
-    let journal=dir.0.join("metadata.outcomes");
-    let mut largest=0;
-    for index in 0..256 {
-        let key=format!("item-{index:04}");
-        let plan=c.plan_object_placement("bucket",&key,64,2).unwrap();
-        let before=std::fs::metadata(&journal).unwrap().len();
-        c.commit_object_placement(CommittedPlacement {
-            bucket:plan.bucket,key:plan.key,length:plan.length,node_ids:plan.node_ids,version:1,update_time_ms:10,
-        },&plan.plan_checksum).unwrap();
-        let appended=std::fs::metadata(&journal).unwrap().len()-before;
-        largest=largest.max(appended);
-        assert!(appended<1024,"append {index} wrote {appended} bytes");
-    }
-    assert!(largest>0);
-    assert_eq!(std::fs::read(dir.snapshot()).unwrap(),bootstrap);
-    let committed=c.object_placement("bucket","item-0255").unwrap();
-    let status=c.probe().into_result().unwrap();
-    drop(c); drop(node);
-    let node=start(&dir.0,"0");
-    let mut c=client(&node);
-    assert_eq!(c.object_placement("bucket","item-0255").unwrap(),committed);
-    assert_eq!(c.probe().into_result().unwrap(),status);
-}
-
-#[test]
 fn explicit_roster_and_binary_heartbeats_survive_changed_bootstrap() {
     let dir = StateDir::new();
     let start = |roster: &str| {
@@ -316,61 +267,6 @@ fn expiry_journal_only_carries_changed_nodes_and_skips_empty_passes() {
             .unwrap()
             .used_bytes,
         1
-    );
-}
-
-#[test]
-fn conditional_placement_commits_persist_and_refuse_stale_records() {
-    let dir = StateDir::new();
-    let node = start(&dir.0, "3");
-    let mut c = client(&node);
-    let plan = c
-        .plan_object_placement("conditional", "key", 10, 1)
-        .unwrap();
-    let first = CommittedPlacement {
-        bucket: plan.bucket,
-        key: plan.key,
-        length: 10,
-        node_ids: plan.node_ids,
-        version: 1,
-        update_time_ms: 1,
-    };
-    c.commit_object_placement_if_current(first.clone(), None, &plan.plan_checksum)
-        .unwrap();
-    let bytes = std::fs::read(dir.0.join("metadata.outcomes")).unwrap();
-    let mut next = first.clone();
-    next.version = 2;
-    next.update_time_ms = 2;
-    assert!(c
-        .commit_object_placement_if_current(next.clone(), None, &plan.plan_checksum)
-        .is_err());
-    assert_eq!(
-        std::fs::read(dir.0.join("metadata.outcomes")).unwrap(),
-        bytes
-    );
-    c.commit_object_placement_if_current(next.clone(), Some(first.clone()), &plan.plan_checksum)
-        .unwrap();
-    drop(c);
-    drop(node);
-    let node = start(&dir.0, "0");
-    let mut c = client(&node);
-    assert_eq!(c.object_placement("conditional", "key").unwrap(), next);
-    let mut last = next.clone();
-    last.version = 3;
-    last.update_time_ms = 3;
-    assert!(c
-        .commit_object_placement_if_current(last.clone(), Some(first), &plan.plan_checksum)
-        .is_err());
-    c.commit_object_placement_if_current(last.clone(), Some(next), &plan.plan_checksum)
-        .unwrap();
-    assert_eq!(c.object_placement("conditional", "key").unwrap(), last);
-    assert_eq!(
-        c.list_placement_nodes()
-            .unwrap()
-            .iter()
-            .map(|n| n.committed_bytes)
-            .sum::<u64>(),
-        10
     );
 }
 

@@ -3,7 +3,7 @@
 #![cfg(all(target_os = "linux", feature = "metadata-consensus"))]
 mod node_regime;
 use matrixobjectstore_rs::cluster::{
-    CommittedPlacement, MetaClientOptions, MetaNodeOptions, MetaNodeServer, MetaRaftOptions, RemoteMetaClient,
+    MetaClientOptions, MetaNodeOptions, MetaNodeServer, MetaRaftOptions, RemoteMetaClient,
 };
 use node_regime::processes::{self, NodeProcess};
 use std::{
@@ -24,6 +24,23 @@ thread_local! {
     static LEADER_LIVENESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     // MATRIXOBJECT_METASERVER_FORGET_PREFIXES for the voters of the next Group built on this thread.
     static FORGET_PREFIXES: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+/// A replicated write that leaves a mark a recovered group must still show: the used bytes of
+/// one node, set to a value that names the step.
+fn mark(client: &mut RemoteMetaClient, step: u64) {
+    client
+        .heartbeat_placement_node("data-0", step + 1, 1 << 30, false, true, step + 10)
+        .unwrap();
+}
+/// The used bytes the group shows for the node `mark` writes.
+fn marked(client: &mut RemoteMetaClient) -> u64 {
+    client
+        .list_placement_nodes()
+        .unwrap()
+        .iter()
+        .find(|node| node.node_id == "data-0")
+        .unwrap()
+        .used_bytes
 }
 struct Group {
     zero_fill: Option<u64>,
@@ -354,25 +371,8 @@ fn process_quorum_preserves_outcomes_across_leader_loss_and_total_restart() {
         client.endpoint(),
         group.nodes[first].as_ref().unwrap().endpoint
     );
-    let mut saved = Vec::new();
     for n in 0..32 {
-        let key = format!("object-{n}");
-        let plan = client
-            .plan_object_placement("bucket", &key, 1024, 2)
-            .unwrap();
-        let placement = CommittedPlacement {
-            bucket: plan.bucket,
-            key: plan.key,
-            length: plan.length,
-            node_ids: plan.node_ids,
-            version: 1,
-            update_time_ms: n + 10,
-        };
-        saved.push(
-            client
-                .commit_object_placement(placement, &plan.plan_checksum)
-                .unwrap(),
-        );
+        mark(&mut client, n);
     }
     assert_eq!(
         client.endpoint(),
@@ -381,12 +381,7 @@ fn process_quorum_preserves_outcomes_across_leader_loss_and_total_restart() {
     group.kill(first);
     let next = group.leader();
     assert_ne!(next, first);
-    for value in &saved {
-        assert_eq!(
-            client.object_placement(&value.bucket, &value.key).unwrap(),
-            *value
-        );
-    }
+    assert_eq!(marked(&mut client), 32);
     {
         let mut directory = matrixobjectstore_rs::cluster::MetaDirectory::open(
             &endpoints.join(","),
@@ -397,12 +392,11 @@ fn process_quorum_preserves_outcomes_across_leader_loss_and_total_restart() {
             },
         )
         .unwrap();
-        assert_eq!(
-            directory
-                .object_placement(&saved[0].bucket, &saved[0].key)
-                .unwrap(),
-            saved[0]
-        );
+        assert!(directory
+            .list_placement_nodes()
+            .unwrap()
+            .iter()
+            .any(|node| node.node_id == "data-0" && node.used_bytes == 32));
     }
     client
         .heartbeat_placement_node("data-0", 321, 1 << 30, true, true, 500)
@@ -429,12 +423,6 @@ fn process_quorum_preserves_outcomes_across_leader_loss_and_total_restart() {
     }
     let leader = group.leader();
     let mut client = group.client(leader);
-    for value in &saved {
-        assert_eq!(
-            client.object_placement(&value.bucket, &value.key).unwrap(),
-            *value
-        );
-    }
     let recovered = client.list_placement_nodes().unwrap();
     // A timed-out proposal may commit after connectivity returns. It must never
     // be acknowledged without quorum, and either complete state is valid here.
@@ -652,26 +640,10 @@ fn configured_placement_writes_real_chunk_processes_and_recovers_after_failover(
         RemoteReplicaSet::connect(&endpoints, 2, 2, &ReplicaClientOptions::default()).unwrap();
     let confirmations = replicas.write_chunk(&page, 0, payload).unwrap();
     assert!((2..=3).contains(&confirmations));
-    let placement = client
-        .commit_object_placement(
-            CommittedPlacement {
-                bucket: plan.bucket,
-                key: plan.key,
-                length: plan.length,
-                node_ids: plan.node_ids,
-                version: 1,
-                update_time_ms: 101,
-            },
-            &plan.plan_checksum,
-        )
-        .unwrap();
     drop(client);
     group.kill(leader);
     let mut client = group.client(group.leader());
-    assert_eq!(
-        client.object_placement("bucket", "object").unwrap(),
-        placement
-    );
+    assert_eq!(client.list_placement_nodes().unwrap().len(), roster.len());
     assert_eq!(
         replicas
             .read_chunk(&page, 0, payload.len() as u64)
@@ -715,10 +687,6 @@ fn configured_placement_writes_real_chunk_processes_and_recovers_after_failover(
             .map(|n| &n.endpoint)
             .collect::<Vec<_>>(),
         roster.iter().map(|n| &n.endpoint).collect::<Vec<_>>()
-    );
-    assert_eq!(
-        client.object_placement("bucket", "object").unwrap(),
-        placement
     );
     let mut replicas =
         RemoteReplicaSet::connect(&endpoints, 2, 2, &ReplicaClientOptions::default()).unwrap();
@@ -1510,20 +1478,7 @@ fn metadata_quorum_reads_leave_the_wal_unchanged_and_refuse_a_minority() {
     let mut group = Group::new();
     let leader = group.leader();
     let mut client = group.client(leader);
-    let plan = client
-        .plan_object_placement("bucket", "readable", 1024, 2)
-        .unwrap();
-    let placement = CommittedPlacement {
-        bucket: plan.bucket,
-        key: plan.key,
-        length: plan.length,
-        node_ids: plan.node_ids,
-        version: 1,
-        update_time_ms: 1,
-    };
-    let saved = client
-        .commit_object_placement(placement, &plan.plan_checksum)
-        .unwrap();
+    mark(&mut client, 0);
     let path = group
         .root
         .join(leader.to_string())
@@ -1533,13 +1488,9 @@ fn metadata_quorum_reads_leave_the_wal_unchanged_and_refuse_a_minority() {
         let mut handles = Vec::new();
         for _ in 0..4 {
             let mut client = group.client(leader);
-            let saved = &saved;
             handles.push(scope.spawn(move || {
                 for _ in 0..16 {
-                    assert_eq!(
-                        client.object_placement("bucket", "readable").unwrap(),
-                        *saved
-                    );
+                    assert_eq!(marked(&mut client), 1);
                     assert_eq!(client.list_placement_nodes().unwrap().len(), 3);
                     client
                         .plan_object_placement("bucket", "planned", 1024, 2)
@@ -1558,36 +1509,20 @@ fn metadata_quorum_reads_leave_the_wal_unchanged_and_refuse_a_minority() {
             group.kill(i);
         }
     }
-    assert!(client.object_placement("bucket", "readable").is_err());
+    assert!(client.list_placement_nodes().is_err());
     assert!(group.client(leader).probe().into_result().is_err());
 }
 
 #[test]
-fn metadata_checkpoints_restore_placements_roster_and_lagging_processes() {
+fn metadata_checkpoints_restore_roster_and_lagging_processes() {
     let mut group = Group::with_catalog_checkpoints(None, None, None, 4096);
     let leader = group.leader();
     let lagging = (leader + 1) % 3;
     let other = (leader + 2) % 3;
     group.kill(lagging);
     let mut client = group.client(leader);
-    let mut saved = Vec::new();
-    for id in 0..80u64 {
-        let plan = client
-            .plan_object_placement("bucket", &format!("checkpoint-{id}"), 1024, 2)
-            .unwrap();
-        let placement = CommittedPlacement {
-            bucket: plan.bucket,
-            key: plan.key,
-            length: plan.length,
-            node_ids: plan.node_ids,
-            version: 1,
-            update_time_ms: id + 10,
-        };
-        saved.push(
-            client
-                .commit_object_placement(placement, &plan.plan_checksum)
-                .unwrap(),
-        );
+    for id in 0..300u64 {
+        mark(&mut client, id);
     }
     client
         .heartbeat_placement_node("data-0", 12345, 1 << 30, true, true, 900)
@@ -1627,14 +1562,6 @@ fn metadata_checkpoints_restore_placements_roster_and_lagging_processes() {
     }
     let recovered = group.leader();
     let mut client = group.client(recovered);
-    for placement in saved {
-        assert_eq!(
-            client
-                .object_placement(&placement.bucket, &placement.key)
-                .unwrap(),
-            placement
-        );
-    }
     assert_eq!(client.list_placement_nodes().unwrap(), final_roster);
     // Persisted draining/offline nodes must remain ineligible after recovery.
     assert!(client
@@ -1643,21 +1570,8 @@ fn metadata_checkpoints_restore_placements_roster_and_lagging_processes() {
     client
         .heartbeat_placement_node("data-1", 777, 1 << 30, false, true, 902)
         .unwrap();
-    let plan = client
-        .plan_object_placement("bucket", "after-recovery", 64, 2)
-        .unwrap();
     client
-        .commit_object_placement(
-            CommittedPlacement {
-                bucket: plan.bucket,
-                key: plan.key,
-                length: plan.length,
-                node_ids: plan.node_ids,
-                version: 1,
-                update_time_ms: 902,
-            },
-            &plan.plan_checksum,
-        )
+        .plan_object_placement("bucket", "after-recovery", 64, 2)
         .unwrap();
 }
 
@@ -1694,32 +1608,15 @@ fn verified_metadata_catalog_refuses_foreign_groups_and_survives_recovery() {
         RemoteMetaClient::connect_verified_raft_catalog(&mixed, &expected, &opts).unwrap();
     // The first follower refuses admission; the foreign leader must never receive this mutation.
     let before = other.client(foreign_leader).probe().into_result().unwrap();
-    let plan = group
-        .client(leader)
-        .plan_object_placement("bucket", "isolated", 4, 1)
-        .unwrap();
-    let placement = CommittedPlacement {
-        bucket: "bucket".into(),
-        key: "isolated".into(),
-        version: 1,
-        length: 4,
-        node_ids: plan.node_ids,
-        update_time_ms: 1,
-    };
     assert!(matches!(
-        client.commit_object_placement_if_current(placement.clone(), None, &plan.plan_checksum),
+        client.heartbeat_placement_node("data-0", 4, 1 << 30, false, true, 1),
         Err(ObjectError::PreconditionFailed(_))
     ));
     assert_eq!(
         other.client(foreign_leader).probe().into_result().unwrap(),
         before
     );
-    assert!(matches!(
-        other
-            .client(foreign_leader)
-            .object_placement("bucket", "isolated"),
-        Err(ObjectError::NotFound(_))
-    ));
+    assert_ne!(marked(&mut other.client(foreign_leader)), 4);
     assert!(RemoteMetaClient::connect_verified_raft_catalog(
         &[other.api_addresses[foreign_leader].to_string()],
         &expected,
@@ -1748,18 +1645,12 @@ fn verified_metadata_catalog_refuses_foreign_groups_and_survives_recovery() {
         .collect();
     let mut client =
         RemoteMetaClient::connect_verified_raft_catalog(&catalog, &expected, &opts).unwrap();
-    assert_eq!(
-        client
-            .commit_object_placement_if_current(placement.clone(), None, &plan.plan_checksum)
-            .unwrap(),
-        placement
-    );
+    client
+        .heartbeat_placement_node("data-0", 4, 1 << 30, false, true, 1)
+        .unwrap();
     group.kill(leader);
     group.leader();
-    assert_eq!(
-        client.object_placement("bucket", "isolated").unwrap(),
-        placement
-    );
+    assert_eq!(marked(&mut client), 4);
     for i in 0..3 {
         if group.nodes[i].is_some() {
             group.kill(i);
@@ -1771,10 +1662,7 @@ fn verified_metadata_catalog_refuses_foreign_groups_and_survives_recovery() {
     group.leader();
     let mut client =
         RemoteMetaClient::connect_verified_raft_catalog(&catalog, &expected, &opts).unwrap();
-    assert_eq!(
-        client.object_placement("bucket", "isolated").unwrap(),
-        placement
-    );
+    assert_eq!(marked(&mut client), 4);
     assert!(expected.same_group(&client.metadata_group_identity().unwrap()));
     let remaining = group.leader();
     for i in 0..3 {
@@ -2202,27 +2090,8 @@ fn metadata_membership_replaces_a_lost_voter_with_a_new_process() {
         operation: op as i32,
         node_id: id,
     };
-    let mut saved = Vec::new();
-    for n in 0..24 {
-        let mut client = group.client(group.leader());
-        let plan = client
-            .plan_object_placement("membership", &format!("key-{n}"), 64, 2)
-            .unwrap();
-        saved.push(
-            client
-                .commit_object_placement(
-                    CommittedPlacement {
-                        bucket: plan.bucket,
-                        key: plan.key,
-                        length: plan.length,
-                        node_ids: plan.node_ids,
-                        version: 1,
-                        update_time_ms: n + 1,
-                    },
-                    &plan.plan_checksum,
-                )
-                .unwrap(),
-        );
+    for n in 0..120 {
+        mark(&mut group.client(group.leader()), n);
     }
     let deadline = Instant::now() + Duration::from_secs(10);
     while !group
@@ -2297,12 +2166,7 @@ fn metadata_membership_replaces_a_lost_voter_with_a_new_process() {
     group.kill(leader);
     let serving = group.leader();
     let mut client = group.client(serving);
-    for item in &saved {
-        assert_eq!(
-            client.object_placement(&item.bucket, &item.key).unwrap(),
-            *item
-        );
-    }
+    assert_eq!(marked(&mut client), 120);
     let allocation = client.allocate_object_pages(3).unwrap();
     drop(client);
     for i in 0..group.nodes.len() {
@@ -2318,12 +2182,7 @@ fn metadata_membership_replaces_a_lost_voter_with_a_new_process() {
     let mut client = group.client(serving);
     let status = client.metadata_membership(command(Op::Read, 0)).unwrap();
     assert_eq!(status.voters, expected);
-    for item in &saved {
-        assert_eq!(
-            client.object_placement(&item.bucket, &item.key).unwrap(),
-            *item
-        );
-    }
+    assert_eq!(marked(&mut client), 120);
     let next = client.allocate_object_pages(3).unwrap();
     assert_ne!(next, allocation);
     assert!(group.client(first).probe().into_result().is_err());
@@ -2397,43 +2256,21 @@ mod star_auto_repair;
 
 
 #[test]
-fn zero_filled_metadata_wals_keep_every_committed_placement_across_leader_loss_and_restart() {
+fn zero_filled_metadata_wals_keep_every_committed_write_across_leader_loss_and_restart() {
     ZERO_FILL.with(|chunk| chunk.set(Some(1 << 20)));
     let mut group = Group::new();
     ZERO_FILL.with(|chunk| chunk.set(None));
     let first = group.leader();
-    let mut saved = Vec::new();
     let mut client = group.client(first);
     for n in 0..32 {
-        let key = format!("object-{n}");
-        let plan = client
-            .plan_object_placement("bucket", &key, 1024, 2)
-            .unwrap();
-        let placement = CommittedPlacement {
-            bucket: plan.bucket,
-            key: plan.key,
-            length: plan.length,
-            node_ids: plan.node_ids,
-            version: 1,
-            update_time_ms: n + 10,
-        };
-        saved.push(
-            client
-                .commit_object_placement(placement, &plan.plan_checksum)
-                .unwrap(),
-        );
+        mark(&mut client, n);
     }
     drop(client);
     group.kill(first);
     let next = group.leader();
     assert_ne!(next, first);
     let mut client = group.client(next);
-    for value in &saved {
-        assert_eq!(
-            client.object_placement(&value.bucket, &value.key).unwrap(),
-            *value
-        );
-    }
+    assert_eq!(marked(&mut client), 32);
     drop(client);
     for i in 0..3 {
         if group.nodes[i].is_some() {
@@ -2445,12 +2282,7 @@ fn zero_filled_metadata_wals_keep_every_committed_placement_across_leader_loss_a
     }
     let leader = group.leader();
     let mut client = group.client(leader);
-    for value in &saved {
-        assert_eq!(
-            client.object_placement(&value.bucket, &value.key).unwrap(),
-            *value
-        );
-    }
+    assert_eq!(marked(&mut client), 32);
     for i in 0..3 {
         let bytes =
             std::fs::read(group.root.join(i.to_string()).join("metadata.peer.wal")).unwrap();

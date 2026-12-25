@@ -211,7 +211,7 @@ fn partial_chunk_heartbeat_configuration_is_refused_before_serving() {
 }
 
 #[test]
-fn reported_usage_and_committed_allocations_both_limit_placement() {
+fn reported_usage_limits_placement() {
     let server = MetaNodeServer::bind("127.0.0.1:0", MetaNodeOptions::default()).unwrap();
     server
         .seed_data_roster(
@@ -226,22 +226,6 @@ fn reported_usage_and_committed_allocations_both_limit_placement() {
     client
         .heartbeat_chunk_node("capacity", "127.0.0.1:17400", 0, 1024, true, 1)
         .unwrap();
-    let plan = client
-        .plan_object_placement("bucket", "stored", 900, 1)
-        .unwrap();
-    client
-        .commit_object_placement(
-            matrixobjectstore_rs::cluster::CommittedPlacement {
-                bucket: plan.bucket,
-                key: plan.key,
-                length: plan.length,
-                node_ids: plan.node_ids,
-                version: 1,
-                update_time_ms: 2,
-            },
-            &plan.plan_checksum,
-        )
-        .unwrap();
     client
         .heartbeat_chunk_node("capacity", "127.0.0.1:17400", 900, 1024, true, 3)
         .unwrap();
@@ -249,7 +233,7 @@ fn reported_usage_and_committed_allocations_both_limit_placement() {
         client
             .plan_object_placement("bucket", "fits", 124, 1)
             .is_ok(),
-        "reported bytes and committed bytes overlap"
+        "bytes reported as used leave room for the rest"
     );
     client
         .heartbeat_chunk_node("capacity", "127.0.0.1:17400", 1000, 1024, true, 4)
@@ -263,15 +247,6 @@ fn reported_usage_and_committed_allocations_both_limit_placement() {
     assert!(client
         .plan_object_placement("bucket", "fits", 24, 1)
         .is_ok());
-    client
-        .heartbeat_chunk_node("capacity", "127.0.0.1:17400", 1, 1024, true, 5)
-        .unwrap();
-    assert!(
-        client
-            .plan_object_placement("bucket", "too-large", 125, 1)
-            .is_err(),
-        "lower physical usage cannot erase committed allocations"
-    );
     drop(client);
     stop.stop();
     worker.join().unwrap();

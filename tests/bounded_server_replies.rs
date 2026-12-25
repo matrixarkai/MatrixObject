@@ -371,14 +371,14 @@ fn metadata_roster_budget_keeps_connection_usable() {
 fn metadata_failure_text_is_bounded_utf8() {
     let node = Node::meta(64, 1);
     let mut stream = node.connect();
-    let request = MetaRequest::ReadObjectRootPlacement {
-        bucket: "界".repeat(8),
+    let request = MetaRequest::ReadChunkManifest {
+        bucket: "bucket".into(),
         key: "界".repeat(10),
     };
     let reply = exchange(&mut stream, encode_meta_request(&request), 64);
     assert_eq!(reply.0, StatusCode::NotFound as u8);
     let text = decode_failure(&reply.1).unwrap();
-    assert!(text.contains("no placement"));
+    assert!(text.contains("界"), "{text}");
     let reply = exchange(&mut stream, encode_meta_request(&MetaRequest::Ping), 64);
     assert_eq!(reply.0, 0);
 }

@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 
 use crate::cluster::message::{check_stamp, decode_failure};
 use crate::cluster::meta_message::{
-    encode_meta_request, encode_native_request_frame, CommittedPlacement, MetaReply, MetaRequest, PlacementAssignment,
+    encode_meta_request, encode_native_request_frame, MetaReply, MetaRequest, PlacementAssignment,
     PlacementNodeSummary,
 };
 use crate::cluster::meta_wire::MetaRequestCode;
@@ -974,52 +974,6 @@ impl RemoteMetaClient {
         }
     }
 
-    /// Commit only if the complete current record matches, or is absent for None.
-    /// This condition is independent of any data-node update.
-    pub fn commit_object_placement_if_current(
-        &mut self,
-        placement: CommittedPlacement,
-        expected: Option<CommittedPlacement>,
-        expected_plan_checksum: &str,
-    ) -> Result<CommittedPlacement, ObjectError> {
-        match self.call(MetaRequest::CommitObjectPlacementIfCurrent {
-            placement,
-            expected,
-            expected_plan_checksum: expected_plan_checksum.into(),
-        })? {
-            MetaReply::Placement(placement) => Ok(placement),
-            other => Err(unexpected_reply("a conditional placement commit", &other)),
-        }
-    }
-
-    pub fn commit_object_placement(
-        &mut self,
-        placement: CommittedPlacement,
-        expected_plan_checksum: &str,
-    ) -> Result<CommittedPlacement, ObjectError> {
-        match self.call(MetaRequest::CommitObjectPlacement {
-            placement,
-            expected_plan_checksum: expected_plan_checksum.to_string(),
-        })? {
-            MetaReply::Placement(placement) => Ok(placement),
-            other => Err(unexpected_reply("a placement commit", &other)),
-        }
-    }
-
-    pub fn object_placement(
-        &mut self,
-        bucket: &str,
-        key: &str,
-    ) -> Result<CommittedPlacement, ObjectError> {
-        match self.call(MetaRequest::ReadObjectRootPlacement {
-            bucket: bucket.to_string(),
-            key: key.to_string(),
-        })? {
-            MetaReply::Placement(placement) => Ok(placement),
-            other => Err(unexpected_reply("a placement read", &other)),
-        }
-    }
-
     /// Allocate a fresh page namespace. An uncertain response burns a namespace;
     /// never infer its ID from a later metadata index or reuse an older allocation.
     pub fn allocate_object_pages(
@@ -1130,7 +1084,6 @@ impl RemoteMetaClient {
             MetaRequest::Ping
                 | MetaRequest::ListRootNodes
                 | MetaRequest::PlanObjectPlacement { .. }
-                | MetaRequest::ReadObjectRootPlacement { .. }
                 | MetaRequest::ReadChunkGroup { .. }
                 | MetaRequest::ReadChunkRoute { .. }
                 | MetaRequest::ReadChunkRoutes { .. }

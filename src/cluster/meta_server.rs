@@ -155,7 +155,7 @@ impl NodeMeta {
 }
 
 use crate::cluster::meta_message::{
-    encode_meta_reply, CommittedPlacement, MetaReply, MetaRequest, PlacementAssignment,
+    encode_meta_reply, MetaReply, MetaRequest, PlacementAssignment,
     PlacementNodeSummary,
 };
 use crate::cluster::meta_wire::MetaRequestCode;
@@ -1206,8 +1206,6 @@ fn apply_with_admission(
         MetaRequest::HeartbeatRootNode { .. }
             | MetaRequest::HeartbeatChunkNode { .. }
             | MetaRequest::ExpireRootNodeHeartbeats { .. }
-            | MetaRequest::CommitObjectPlacement { .. }
-            | MetaRequest::CommitObjectPlacementIfCurrent { .. }
     );
     guard.groups.check_request(&request)?;
     let outcome = if mutating && guard.storage.is_some() {
@@ -1220,16 +1218,6 @@ fn apply_with_admission(
             | MetaRequest::HeartbeatChunkNode { node_id, .. } => (vec![node_id.clone()], None),
             MetaRequest::ExpireRootNodeHeartbeats { ttl_ms, now_ms } => {
                 (expired_node_ids(&guard.service, *ttl_ms, *now_ms)?, None)
-            }
-            MetaRequest::CommitObjectPlacement { placement, .. }
-            | MetaRequest::CommitObjectPlacementIfCurrent { placement, .. } => {
-                let object =
-                    crate::cluster::meta_message::object_id(&placement.bucket, &placement.key);
-                let mut nodes = placement.node_ids.clone();
-                if let Some(previous) = guard.placements.get(&object) {
-                    nodes.extend(previous.node_ids.iter().cloned());
-                }
-                (nodes, Some(object))
             }
             _ => unreachable!(),
         };
@@ -1614,73 +1602,6 @@ pub(super) fn apply_to_meta(
         MetaRequest::GroupIdentity => Err(ObjectError::InvalidArgument(
             "metadata node has no Raft group".into(),
         )),
-        MetaRequest::CommitObjectPlacementIfCurrent {
-            placement,
-            expected,
-            expected_plan_checksum,
-        } => {
-            if placement.version == 0
-                || placement.node_ids.is_empty()
-                || placement
-                    .node_ids
-                    .iter()
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .len()
-                    != placement.node_ids.len()
-                || expected.as_ref().is_some_and(|old| {
-                    old.bucket != placement.bucket
-                        || old.key != placement.key
-                        || old.version >= placement.version
-                })
-            {
-                return Err(ObjectError::InvalidArgument(
-                    "invalid conditional placement identity or version".into(),
-                ));
-            }
-            let current = guard
-                .placements
-                .get(&crate::cluster::meta_message::object_id(
-                    &placement.bucket,
-                    &placement.key,
-                ))
-                .map(CommittedPlacement::from_placement);
-            if current != expected {
-                return Err(ObjectError::PreconditionFailed(
-                    "object placement changed".into(),
-                ));
-            }
-            apply_to_meta(
-                guard,
-                MetaRequest::CommitObjectPlacement {
-                    placement,
-                    expected_plan_checksum,
-                },
-                max_payload_bytes,
-            )
-        }
-        MetaRequest::CommitObjectPlacement {
-            placement,
-            expected_plan_checksum,
-        } => {
-            crate::cluster::message::check_reply_size(
-                crate::cluster::meta_message::placement_payload_len(&placement),
-                max_payload_bytes,
-            )?;
-            let committed = guard
-                .commit_object_placement(placement.into_placement(), &expected_plan_checksum)?;
-            Ok(MetaReply::Placement(CommittedPlacement::from_placement(
-                &committed,
-            )))
-        }
-        MetaRequest::ReadObjectRootPlacement { bucket, key } => {
-            let object_id = crate::cluster::meta_message::object_id(&bucket, &key);
-            let placement = guard.placements.get(&object_id).ok_or_else(|| {
-                ObjectError::NotFound(format!("no placement is committed for {bucket}/{key}"))
-            })?;
-            Ok(MetaReply::Placement(CommittedPlacement::from_placement(
-                placement,
-            )))
-        }
         MetaRequest::Ping => Ok(MetaReply::Pong {
             node_count: guard.nodes.len() as u64,
             placement_count: guard.placements.len() as u64,
