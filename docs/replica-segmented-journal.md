@@ -2,7 +2,7 @@
 <!-- Copyright 2026 MatrixArkAI -->
 # Immutable replica outcome journal
 
-The standalone chunk server has an opt-in journal that separates immutable data
+The standalone chunk server's journal separates immutable data
 from checkpoint metadata. A checkpoint worker reconstructs a private catalog from
 committed outcome metadata and saves changed index paths outside the replica mutex.
 It does not capture the live page map or retain payload or receipt-map handles.
@@ -10,11 +10,13 @@ Foreground writes therefore do not copy a page because a checkpoint owns its dat
 
 ## Configuration
 
-Set these variables for a disposable test deployment:
+The segmented journal is the default whenever `MATRIXOBJECT_REPLICA_JOURNAL` is set and
+neither Raft state nor zero-filled frames are configured. Set
+`MATRIXOBJECT_REPLICA_SEGMENTED_OUTCOMES=false` to use the single-file journal instead.
+A disposable test deployment can set:
 
 ```sh
 export MATRIXOBJECT_REPLICA_JOURNAL=/srv/matrixobject/test-node/journal
-export MATRIXOBJECT_REPLICA_SEGMENTED_OUTCOMES=true
 export MATRIXOBJECT_REPLICA_CHECKPOINT_BYTES=8388608
 export MATRIXOBJECT_REPLICA_LOCAL_RECOVERY=peers
 export MATRIXOBJECT_REPLICA_RESIDENT_PAYLOAD_BYTES=67108864
@@ -23,9 +25,8 @@ chunkserver
 ```
 
 Create the parent directory first and give each replica its own path. The API
-entry point is `ReplicaNodeServer::bind_with_segmented_journal`. The default
-continues to use the existing journal. An existing journal cannot be converted
-by changing this setting: each reader refuses the other layout. There is no
+entry point is `ReplicaNodeServer::bind_with_segmented_journal`. An existing journal
+cannot be converted by changing the setting: each reader refuses the other layout. There is no
 in-place migration. Zero-filled journal frames and chunk Raft configuration
 cannot be combined with this setting.
 

@@ -580,6 +580,7 @@ fn configured_placement_writes_real_chunk_processes_and_recovers_after_failover(
             &[
                 ("MATRIXOBJECT_REPLICA_ADDR", "127.0.0.1:0"),
                 ("MATRIXOBJECT_REPLICA_JOURNAL", path.to_str().unwrap()),
+                ("MATRIXOBJECT_REPLICA_SEGMENTED_OUTCOMES", "false"),
             ],
         ));
     }
@@ -667,6 +668,7 @@ fn configured_placement_writes_real_chunk_processes_and_recovers_after_failover(
             &[
                 ("MATRIXOBJECT_REPLICA_ADDR", address),
                 ("MATRIXOBJECT_REPLICA_JOURNAL", path.to_str().unwrap()),
+                ("MATRIXOBJECT_REPLICA_SEGMENTED_OUTCOMES", "false"),
             ],
         ));
     }

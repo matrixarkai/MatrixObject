@@ -41,6 +41,18 @@ fn start(path: &Path) -> processes::NodeProcess {
         ],
     );
     assert_ne!(node.pid, std::process::id());
+    assert!(node.startup_line.contains("storage=segmented-outcomes"));
+    node
+}
+fn start_single_file(path: &Path) -> processes::NodeProcess {
+    let node = processes::start(
+        env!("CARGO_BIN_EXE_chunkserver"),
+        &[
+            ("MATRIXOBJECT_REPLICA_ADDR", "127.0.0.1:0"),
+            ("MATRIXOBJECT_REPLICA_JOURNAL", path.to_str().unwrap()),
+            ("MATRIXOBJECT_REPLICA_SEGMENTED_OUTCOMES", "false"),
+        ],
+    );
     assert!(node.startup_line.contains("storage=journal"));
     node
 }
@@ -213,6 +225,7 @@ fn recovery_enforces_storage_limits_without_changing_the_journal() {
     let node = processes::start(env!("CARGO_BIN_EXE_chunkserver"), &[
         ("MATRIXOBJECT_REPLICA_ADDR", "127.0.0.1:0"),
         ("MATRIXOBJECT_REPLICA_JOURNAL", dir.file().to_str().unwrap()),
+        ("MATRIXOBJECT_REPLICA_SEGMENTED_OUTCOMES", "false"),
         ("MATRIXOBJECT_REPLICA_CAPACITY_BYTES", "4096"),
         ("MATRIXOBJECT_REPLICA_MAX_PAGES", "2"),
     ]);
@@ -457,6 +470,7 @@ fn star_journal_checkpoints_recover_quorum_pages_and_later_mutations() {
             &[
                 ("MATRIXOBJECT_REPLICA_ADDR", "127.0.0.1:0"),
                 ("MATRIXOBJECT_REPLICA_JOURNAL", path.to_str().unwrap()),
+                ("MATRIXOBJECT_REPLICA_SEGMENTED_OUTCOMES", "false"),
                 ("MATRIXOBJECT_REPLICA_CHECKPOINT_BYTES", "4096"),
             ],
         )
@@ -485,7 +499,7 @@ fn star_journal_checkpoints_recover_quorum_pages_and_later_mutations() {
     }
     drop(set);
     drop(nodes);
-    let nodes: Vec<_> = directories.iter().map(|d| start(&d.file())).collect();
+    let nodes: Vec<_> = directories.iter().map(|d| start_single_file(&d.file())).collect();
     let endpoints: Vec<_> = nodes.iter().map(|n| n.endpoint.clone()).collect();
     let mut set =
         RemoteReplicaSet::connect(&endpoints, 3, 2, &ReplicaClientOptions::default()).unwrap();
@@ -500,7 +514,7 @@ fn star_journal_checkpoints_recover_quorum_pages_and_later_mutations() {
     drop(set);
     drop(nodes);
     for directory in &directories {
-        let node = start(&directory.file());
+        let node = start_single_file(&directory.file());
         let mut connection = client(&node);
         assert_eq!(connection.head_chunk(&page(1)).unwrap(), expected);
         assert_eq!(
@@ -523,6 +537,7 @@ fn failed_journal_checkpoint_fences_serving_and_recovers_the_durable_outcome() {
         &[
             ("MATRIXOBJECT_REPLICA_ADDR", "127.0.0.1:0"),
             ("MATRIXOBJECT_REPLICA_JOURNAL", path.to_str().unwrap()),
+            ("MATRIXOBJECT_REPLICA_SEGMENTED_OUTCOMES", "false"),
             ("MATRIXOBJECT_REPLICA_CHECKPOINT_BYTES", "1024"),
         ],
     );
@@ -532,7 +547,7 @@ fn failed_journal_checkpoint_fences_serving_and_recovers_the_durable_outcome() {
     drop(connection);
     drop(node);
     std::fs::remove_dir(pending).unwrap();
-    let node = start(&path);
+    let node = start_single_file(&path);
     let mut connection = client(&node);
     let result = connection.read_chunk(&page(1), 0, 1024).unwrap();
     assert_eq!(result.data, vec![8; 1024]);
@@ -722,7 +737,7 @@ fn staged_page_install_is_fenced_atomic_and_durable() {
 #[test]
 fn staged_install_disk_failure_fences_node_and_keeps_old_checkpoint() {
     let dir = JournalDir::new();
-    let node = start(&dir.file());
+    let node = start_single_file(&dir.file());
     let mut c = client(&node);
     c.write_chunk(page(0), 0, b"old").unwrap();
     let old = c.head_chunk(&page(0)).unwrap();
@@ -740,7 +755,7 @@ fn staged_install_disk_failure_fences_node_and_keeps_old_checkpoint() {
     drop(c);
     drop(node);
     std::fs::remove_dir(pending).unwrap();
-    let node = start(&dir.file());
+    let node = start_single_file(&dir.file());
     let mut c = client(&node);
     assert_eq!(c.head_chunk(&page(0)).unwrap(), old);
     assert_eq!(c.read_chunk(&page(0), 0, 3).unwrap().data, b"old");
