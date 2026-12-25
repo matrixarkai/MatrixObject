@@ -20,13 +20,6 @@ thread_local! {
     static SUPPRESS_REPORTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     // MATRIXOBJECT_METASERVER_MAX_OBJECTS for the voters of the next Group built on this thread.
     static OBJECT_CAP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-@@END
-@@FILE /root/mo_retire/tests/network_metadata_consensus.rs
-@@OLD
-        if LEADER_LIVENESS.with(|flag| flag.get()) {
-            environment.push(("MATRIXOBJECT_METASERVER_LEADER_LIVENESS", "1"));
-        }
-@@NEW
     // MATRIXOBJECT_METASERVER_FORGET_PREFIXES for the voters of the next Group built on this thread.
     static FORGET_PREFIXES: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }
@@ -223,9 +216,6 @@ impl Group {
         }
         if SUPPRESS_REPORTS.with(|flag| flag.get()) {
             environment.push(("MATRIXOBJECT_METASERVER_SUPPRESS_UNCHANGED_REPORTS", "1"));
-        }
-        if LEADER_LIVENESS.with(|flag| flag.get()) {
-            environment.push(("MATRIXOBJECT_METASERVER_LEADER_LIVENESS", "1"));
         }
         drop(self.reservations[i].take());
         let node = processes::start(env!("CARGO_BIN_EXE_metaserver"), &environment);
