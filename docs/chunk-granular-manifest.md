@@ -373,8 +373,8 @@ cannot read it fails loudly instead of skipping it. The leader checks both bits
 for a grant and for a switch and refuses with "chunk-granular manifests are not
 enabled for this cluster" unless both are raised; one is not enough. A read
 answers from committed state. Of the bits in use, bit 2 (chunk manifest) and bit 4
-(log chunk leases) belong to this feature, and bit 3 is the read grace feature of
-the gateway side. Bits 8 to 15 are held for other records.
+(log chunk leases) belong to this feature. Bits 0, 1 and 3 are retired and stay unassigned. Bits 8 to 15
+are held for other records.
 
 The leader does not know what each chunk server supports. A writer must probe the
 replica verb on the three nodes before it asks for a grant, so that a node that

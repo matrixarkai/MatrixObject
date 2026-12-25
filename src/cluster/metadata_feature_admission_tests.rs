@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 use super::*;
-use crate::cluster_features::{FEATURE_COMPACT_APPEND, FEATURE_RESERVE_NEXT};
-const BOTH: u64 = FEATURE_COMPACT_APPEND | FEATURE_RESERVE_NEXT;
+use crate::cluster_features::{FEATURE_LOG_CHUNK_LEASES, FEATURE_FORGET_PREFIX};
+const BOTH: u64 = FEATURE_LOG_CHUNK_LEASES | FEATURE_FORGET_PREFIX;
 
 fn state() -> MembershipState {
     MembershipState {
@@ -54,11 +54,11 @@ fn metadata_feature_admission_requires_support_from_outgoing_voters_and_learners
         service
             .cluster_features
             .declared
-            .insert(id, FEATURE_COMPACT_APPEND);
+            .insert(id, FEATURE_LOG_CHUNK_LEASES);
         assert!(admitted(&service, FeaturesRequest::raise(BOTH, vec![1, 2, 3, 4, 5])).is_err());
         assert!(admitted(
             &service,
-            FeaturesRequest::raise(FEATURE_COMPACT_APPEND, vec![1, 2, 3, 4, 5])
+            FeaturesRequest::raise(FEATURE_LOG_CHUNK_LEASES, vec![1, 2, 3, 4, 5])
         )
         .is_ok());
     }
@@ -71,7 +71,7 @@ fn metadata_feature_admission_blocks_reader_downgrades_but_allows_standby_declar
         assert!(matches!(
             admitted(
                 &service,
-                FeaturesRequest::declare(id, FEATURE_COMPACT_APPEND)
+                FeaturesRequest::declare(id, FEATURE_LOG_CHUNK_LEASES)
             ),
             Err(ObjectError::PreconditionFailed(_))
         ));
@@ -79,7 +79,7 @@ fn metadata_feature_admission_blocks_reader_downgrades_but_allows_standby_declar
     }
     assert!(admitted(
         &service,
-        FeaturesRequest::declare(9, FEATURE_COMPACT_APPEND)
+        FeaturesRequest::declare(9, FEATURE_LOG_CHUNK_LEASES)
     )
     .is_ok());
 }
@@ -96,7 +96,7 @@ fn metadata_feature_admission_blocks_incompatible_joins_and_promotions() {
         service
             .cluster_features
             .declared
-            .insert(6, FEATURE_COMPACT_APPEND);
+            .insert(6, FEATURE_LOG_CHUNK_LEASES);
         assert!(check_membership_request(&service, &request).is_err());
         service.cluster_features.declared.insert(6, BOTH);
         assert!(check_membership_request(&service, &request).is_ok());

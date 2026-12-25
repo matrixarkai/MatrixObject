@@ -2,9 +2,9 @@
 // Copyright 2026 MatrixArkAI
 use super::*;
 use crate::cluster::FeaturesRequest;
-use crate::cluster_features::{FEATURE_COMPACT_APPEND, FEATURE_RESERVE_NEXT};
+use crate::cluster_features::{FEATURE_LOG_CHUNK_LEASES, FEATURE_FORGET_PREFIX};
 
-const BOTH: u64 = FEATURE_COMPACT_APPEND | FEATURE_RESERVE_NEXT;
+const BOTH: u64 = FEATURE_LOG_CHUNK_LEASES | FEATURE_FORGET_PREFIX;
 
 fn refuse_feature_command(
     service: &mut MatrixMetaService,
@@ -60,7 +60,7 @@ fn metadata_feature_voter_batch_rejects_an_active_reader_downgrade() {
     refuse_feature_command(
         &mut service,
         &groups,
-        FeaturesRequest::declare(1, FEATURE_COMPACT_APPEND),
+        FeaturesRequest::declare(1, FEATURE_LOG_CHUNK_LEASES),
     );
 }
 
@@ -74,7 +74,7 @@ fn metadata_feature_voter_batch_checks_the_speculative_feature_prefix() {
     for command in [
         FeaturesRequest::declare(1, BOTH),
         FeaturesRequest::raise(BOTH, vec![1]),
-        FeaturesRequest::declare(1, FEATURE_COMPACT_APPEND),
+        FeaturesRequest::declare(1, FEATURE_LOG_CHUNK_LEASES),
     ] {
         let (request, rx) = queued(
             MetaRequest::Features(command),

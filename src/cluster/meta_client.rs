@@ -122,9 +122,6 @@ pub struct RemoteMetaClient {
     wide_route_reads: Option<bool>,
     wide_route_limit: usize,
     read_protection_fence: u64,
-    /// Whether the cluster has raised the read grace feature, and when that was last asked. Once
-    /// raised it stays raised; an answer of no (or an error) is asked again after a while.
-    read_grace: Option<(bool, Instant)>,
     /// How long a read may run and still go without a read lease (half the grace window).
     short_read: Duration,
     /// An allocation the caller vouches for: the metadata plane returned it for the next write
@@ -196,7 +193,6 @@ impl RemoteMetaClient {
             wide_route_reads: None,
             wide_route_limit: 32,
             read_protection_fence: 0,
-            read_grace: None,
             short_read: SHORT_READ,
             confirmed_allocation: None,
             #[cfg(feature = "replica-server")]
@@ -1213,7 +1209,6 @@ impl RemoteMetaClient {
 
     fn adopt_connection(&mut self, mut next: Self) {
         next.read_protection_fence = self.read_protection_fence;
-        next.read_grace = self.read_grace.take();
         next.short_read = self.short_read;
         next.frame_scratch = std::mem::take(&mut self.frame_scratch);
         next.route_id_scratch = std::mem::take(&mut self.route_id_scratch);

@@ -174,27 +174,7 @@ mod tests {
             None => false,
         })
     }
-    const BOTH: u64 = FEATURE_COMPACT_APPEND | FEATURE_RESERVE_NEXT;
-
-    #[test]
-    fn the_read_grace_bit_is_known_and_is_raised_like_the_others() {
-        use crate::cluster_features::FEATURE_READ_GRACE;
-        assert_ne!(SUPPORTED_FEATURES & FEATURE_READ_GRACE, 0);
-        assert_eq!(FEATURE_READ_GRACE & (FEATURE_COMPACT_APPEND | FEATURE_RESERVE_NEXT), 0);
-        let mut service = MatrixMetaService::new();
-        for voter in 1..=3 {
-            declare(&mut service, voter, FEATURE_READ_GRACE);
-        }
-        assert!(!service.cluster_features.has(FEATURE_READ_GRACE), "declared is not raised");
-        assert!(raise(&mut service, FEATURE_READ_GRACE, &[1, 2, 3]).unwrap());
-        assert!(service.cluster_features.has(FEATURE_READ_GRACE));
-        assert!(!service.cluster_features.has(FEATURE_COMPACT_APPEND));
-        // one voter that has not declared it keeps it down
-        let mut mixed = MatrixMetaService::new();
-        declare(&mut mixed, 1, FEATURE_READ_GRACE);
-        declare(&mut mixed, 2, FEATURE_COMPACT_APPEND);
-        assert!(raise(&mut mixed, FEATURE_READ_GRACE, &[1, 2]).is_err());
-    }
+    const BOTH: u64 = FEATURE_LOG_CHUNK_LEASES | FEATURE_FORGET_PREFIX;
 
     #[test]
     fn a_declaration_is_recorded_once_and_a_repeat_changes_nothing() {
@@ -206,8 +186,8 @@ mod tests {
         assert!(!declare(&mut service, 1, BOTH), "a restart repeating its declaration proposes nothing");
         assert_eq!(service.placement_commit_index, index + 1);
         // a voter whose build changed declares again and replaces its entry
-        assert!(declare(&mut service, 1, FEATURE_COMPACT_APPEND));
-        assert_eq!(service.cluster_features.declared.get(&1), Some(&FEATURE_COMPACT_APPEND));
+        assert!(declare(&mut service, 1, FEATURE_LOG_CHUNK_LEASES));
+        assert_eq!(service.cluster_features.declared.get(&1), Some(&FEATURE_LOG_CHUNK_LEASES));
     }
 
     #[test]
@@ -216,20 +196,20 @@ mod tests {
         declare(&mut service, 1, BOTH);
         declare(&mut service, 2, BOTH);
         // voter 3 runs an older build: it declared less, or nothing at all
-        for refused in [BOTH, FEATURE_RESERVE_NEXT] {
+        for refused in [BOTH, FEATURE_FORGET_PREFIX] {
             let index = service.placement_commit_index;
             assert!(raise(&mut service, refused, &[1, 2, 3]).is_err(), "voter 3 has not declared anything");
             assert_eq!(service.cluster_features.raised, 0);
             assert_eq!(service.placement_commit_index, index, "a refused raise writes nothing");
         }
-        declare(&mut service, 3, FEATURE_COMPACT_APPEND);
+        declare(&mut service, 3, FEATURE_LOG_CHUNK_LEASES);
         assert!(raise(&mut service, BOTH, &[1, 2, 3]).is_err(), "voter 3 reads only one of the two");
-        assert!(raise(&mut service, FEATURE_COMPACT_APPEND, &[1, 2, 3]).unwrap());
-        assert!(service.cluster_features.has(FEATURE_COMPACT_APPEND));
-        assert!(!service.cluster_features.has(FEATURE_RESERVE_NEXT));
+        assert!(raise(&mut service, FEATURE_LOG_CHUNK_LEASES, &[1, 2, 3]).unwrap());
+        assert!(service.cluster_features.has(FEATURE_LOG_CHUNK_LEASES));
+        assert!(!service.cluster_features.has(FEATURE_FORGET_PREFIX));
         // voter 3 upgrades and declares; now the second bit may be raised
         declare(&mut service, 3, BOTH);
-        assert!(raise(&mut service, FEATURE_RESERVE_NEXT, &[1, 2, 3]).unwrap());
+        assert!(raise(&mut service, FEATURE_FORGET_PREFIX, &[1, 2, 3]).unwrap());
         assert!(service.cluster_features.has(BOTH));
         // raising what is raised is a no-op
         assert!(!raise(&mut service, BOTH, &[1, 2, 3]).unwrap());
@@ -240,7 +220,7 @@ mod tests {
         let mut service = MatrixMetaService::new();
         declare(&mut service, 1, u64::MAX);
         // the caller names voter 2, which never declared
-        assert!(raise(&mut service, FEATURE_COMPACT_APPEND, &[1, 2]).is_err());
+        assert!(raise(&mut service, FEATURE_LOG_CHUNK_LEASES, &[1, 2]).is_err());
         // a bit this build does not read is refused even when the voter declares it
         assert!(raise(&mut service, 1 << 40, &[1]).is_err());
         assert_eq!(service.cluster_features.raised, 0);
@@ -251,12 +231,12 @@ mod tests {
         let mut service = MatrixMetaService::new();
         declare(&mut service, 1, BOTH);
         // a leader decides a raise; before it commits, another declaration commits
-        let stale = prepare(&service, &FeaturesRequest::raise(FEATURE_COMPACT_APPEND, vec![1])).unwrap().unwrap();
+        let stale = prepare(&service, &FeaturesRequest::raise(FEATURE_LOG_CHUNK_LEASES, vec![1])).unwrap().unwrap();
         declare(&mut service, 2, BOTH);
         assert!(stale.apply(&mut service).is_err(), "decided against a set that no longer exists");
         assert_eq!(service.cluster_features.raised, 0);
         // and the same outcome cannot be applied twice
-        let fresh = prepare(&service, &FeaturesRequest::raise(FEATURE_COMPACT_APPEND, vec![1, 2])).unwrap().unwrap();
+        let fresh = prepare(&service, &FeaturesRequest::raise(FEATURE_LOG_CHUNK_LEASES, vec![1, 2])).unwrap().unwrap();
         fresh.apply(&mut service).unwrap();
         assert!(fresh.apply(&mut service).is_err());
     }
@@ -266,7 +246,7 @@ mod tests {
         let mut service = MatrixMetaService::new();
         declare(&mut service, 1, BOTH);
         declare(&mut service, 2, BOTH);
-        raise(&mut service, FEATURE_COMPACT_APPEND, &[1, 2]).unwrap();
+        raise(&mut service, FEATURE_LOG_CHUNK_LEASES, &[1, 2]).unwrap();
         let base = service.cluster_features.clone();
         let decide = |after: ClusterFeatures| PlacementOutcome::features_change(&service, &after);
         let mut lowered = base.clone();
@@ -280,7 +260,7 @@ mod tests {
         removed.declared.remove(&1);
         assert!(decide(removed).is_err(), "a declaration is replaced, not removed");
         let mut both = base.clone();
-        both.raised |= FEATURE_RESERVE_NEXT;
+        both.raised |= FEATURE_FORGET_PREFIX;
         both.declared.insert(1, 0);
         assert!(decide(both).is_err(), "a raise and a declaration are separate commands");
         assert!(decide(base.clone()).is_err(), "no change is not an outcome");
@@ -307,8 +287,8 @@ mod tests {
         for request in [
             FeaturesRequest::declare(1, BOTH),
             FeaturesRequest::declare(2, BOTH),
-            FeaturesRequest::declare(3, FEATURE_COMPACT_APPEND),
-            FeaturesRequest::raise(FEATURE_COMPACT_APPEND, vec![1, 2, 3]),
+            FeaturesRequest::declare(3, FEATURE_LOG_CHUNK_LEASES),
+            FeaturesRequest::raise(FEATURE_LOG_CHUNK_LEASES, vec![1, 2, 3]),
         ] {
             let outcome = prepare(&live, &request).unwrap().unwrap();
             let payload = outcome.to_payload().unwrap();
@@ -336,7 +316,7 @@ mod tests {
             PlacementOutcome::from_payload(payload).unwrap().apply(&mut joiner).unwrap();
         }
         assert_eq!(joiner.cluster_features, live.cluster_features);
-        assert!(joiner.cluster_features.has(FEATURE_COMPACT_APPEND));
+        assert!(joiner.cluster_features.has(FEATURE_LOG_CHUNK_LEASES));
     }
 
     #[test]
@@ -364,7 +344,7 @@ mod tests {
         }
         assert_eq!(MetaRequestCode::from_u8(96), Some(MetaRequestCode::Features));
         assert!(MetaRequestCode::all().contains(&MetaRequestCode::Features));
-        let reply_table = FeatureTable::from_features(&ClusterFeatures { raised: 1, declared: [(1, 3)].into() });
+        let reply_table = FeatureTable::from_features(&ClusterFeatures { raised: FEATURE_CHUNK_MANIFEST, declared: [(1, FEATURE_CHUNK_MANIFEST)].into() });
         assert!(reply_from_payload(&reply_table.encode_to_vec()).is_ok());
         assert!(reply_from_payload(&[reply_table.encode_to_vec(), vec![0]].concat()).is_err());
     }

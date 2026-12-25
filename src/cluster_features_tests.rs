@@ -3,6 +3,9 @@
 use crate::cluster_features::*;
 use crate::{MatrixMetaService, MetaSnapshot};
 
+const A: u64 = FEATURE_LOG_CHUNK_LEASES;
+const B: u64 = FEATURE_FORGET_PREFIX;
+
 fn contains(bytes: &[u8], needle: &[u8]) -> bool {
     bytes.windows(needle.len()).any(|w| w == needle)
 }
@@ -41,7 +44,7 @@ fn an_empty_feature_set_leaves_the_snapshot_encoding_exactly_as_it_was() {
 
 #[test]
 fn a_feature_set_survives_the_snapshot_encoding_both_readers_and_a_late_joiner() {
-    let features = with_features(FEATURE_COMPACT_APPEND | FEATURE_CHUNK_MANIFEST, &[(1, 7), (2, 5), (3, u64::MAX)]);
+    let features = with_features(A | FEATURE_CHUNK_MANIFEST, &[(1, 7), (2, 5), (3, u64::MAX)]);
     let leader = service_with(features.clone());
     let snapshot = leader.export_snapshot();
     assert_eq!(snapshot.cluster_features, features);
@@ -65,7 +68,7 @@ fn a_feature_set_survives_the_snapshot_encoding_both_readers_and_a_late_joiner()
 
 #[test]
 fn a_declaration_alone_without_a_raised_bit_is_state_too() {
-    let features = with_features(0, &[(1, FEATURE_COMPACT_APPEND)]);
+    let features = with_features(0, &[(1, A)]);
     let snapshot = service_with(features.clone()).export_snapshot();
     let bytes = snapshot.to_bytes().unwrap();
     assert!(contains(&bytes[..32], b"MOSRSMETA21"));
@@ -74,7 +77,7 @@ fn a_declaration_alone_without_a_raised_bit_is_state_too() {
 
 #[test]
 fn the_feature_set_is_covered_by_the_checksum_and_damage_is_refused() {
-    let features = with_features(FEATURE_COMPACT_APPEND, &[(1, 3)]);
+    let features = with_features(A, &[(1, 3)]);
     let snapshot = service_with(features).export_snapshot();
     let bytes = snapshot.to_bytes().unwrap();
     let plain = MatrixMetaService::new().export_snapshot();
@@ -98,9 +101,9 @@ fn the_feature_set_is_covered_by_the_checksum_and_damage_is_refused() {
 
 #[test]
 fn a_changed_raised_bit_alone_changes_the_checksum() {
-    let a = service_with(with_features(FEATURE_COMPACT_APPEND, &[(1, 3)])).export_snapshot();
-    let b = service_with(with_features(FEATURE_RESERVE_NEXT, &[(1, 3)])).export_snapshot();
-    let c = service_with(with_features(FEATURE_COMPACT_APPEND, &[(1, 5)])).export_snapshot();
+    let a = service_with(with_features(A, &[(1, 3)])).export_snapshot();
+    let b = service_with(with_features(B, &[(1, 3)])).export_snapshot();
+    let c = service_with(with_features(A, &[(1, 5)])).export_snapshot();
     assert_ne!(a.checksum, b.checksum);
     assert_ne!(a.checksum, c.checksum);
 }
@@ -118,13 +121,13 @@ fn an_invalid_table_is_refused() {
 
 #[test]
 fn has_and_common_support_read_the_set() {
-    let f = with_features(FEATURE_COMPACT_APPEND | FEATURE_CHUNK_MANIFEST, &[(1, 0b111), (2, 0b101), (3, 0b001)]);
-    assert!(f.has(FEATURE_COMPACT_APPEND));
-    assert!(f.has(FEATURE_COMPACT_APPEND | FEATURE_CHUNK_MANIFEST));
-    assert!(!f.has(FEATURE_RESERVE_NEXT));
+    let f = with_features(A | FEATURE_CHUNK_MANIFEST, &[(1, A | B | FEATURE_CHUNK_MANIFEST), (2, A | FEATURE_CHUNK_MANIFEST), (3, A)]);
+    assert!(f.has(A));
+    assert!(f.has(A | FEATURE_CHUNK_MANIFEST));
+    assert!(!f.has(B));
     assert!(!f.has(0));
-    assert_eq!(f.common_support(&[1, 2]), 0b101);
-    assert_eq!(f.common_support(&[1, 2, 3]), 0b001);
+    assert_eq!(f.common_support(&[1, 2]), A | FEATURE_CHUNK_MANIFEST);
+    assert_eq!(f.common_support(&[1, 2, 3]), A);
     // a voter that never declared counts as supporting nothing; an empty roster supports nothing
     assert_eq!(f.common_support(&[1, 9]), 0);
     assert_eq!(f.common_support(&[]), 0);
