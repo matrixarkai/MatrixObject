@@ -34,9 +34,9 @@ the metaserver at startup.
 
 ## Standalone journal checkpoints
 
-On Unix, a chunk process using `MATRIXOBJECT_REPLICA_JOURNAL` can enable
-`MATRIXOBJECT_REPLICA_CHECKPOINT_BYTES` with an interval from 1,024 through
-536,870,912 bytes. It is disabled when absent. It requires standalone journal
+On Unix, a chunk process using `MATRIXOBJECT_REPLICA_JOURNAL` checkpoints its journal
+after 64 MiB of new outcomes. `MATRIXOBJECT_REPLICA_CHECKPOINT_BYTES` sets another
+interval from 1,024 through 536,870,912 bytes. The setting requires standalone journal
 storage and cannot be combined with Raft storage or an in-memory process.
 
 After syncing the outcome that crosses the interval, the node captures a complete
