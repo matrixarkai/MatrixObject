@@ -1476,6 +1476,10 @@ fn metadata_quorum_reads_leave_the_wal_unchanged_and_refuse_a_minority() {
     let leader = group.leader();
     let mut client = group.client(leader);
     mark(&mut client, 0);
+    // Placement needs two live nodes; the seeded ones carry a stamp that expiry soon retires.
+    client
+        .heartbeat_placement_node("data-1", 1, 1 << 30, false, true, wall_ms())
+        .unwrap();
     let path = group
         .root
         .join(leader.to_string())
