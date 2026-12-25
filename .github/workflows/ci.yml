@@ -1112,6 +1112,12 @@ jobs:
           cargo test --locked --all-features --test network_metadata_consensus received_chunk_health_keeps_decided_time_through_failover_restart_and_expiry -- --exact --nocapture | tee /tmp/health-process.log
           grep -q 'test result: ok. 1 passed' /tmp/health-process.log
 
+      - name: unchanged chunk reports are suppressed by default
+        run: |
+          set -o pipefail
+          cargo test --locked --all-features --test metaserver_report_suppression_default -- --test-threads=1 | tee /tmp/report-suppression-default.log
+          grep -q '^test result: ok. 1 passed; 0 failed;' /tmp/report-suppression-default.log
+
       - name: suppressed chunk reports add no entries and never expire a live node
         run: |
           set -o pipefail

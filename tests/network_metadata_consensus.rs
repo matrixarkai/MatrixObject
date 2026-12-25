@@ -16,8 +16,13 @@ use std::{
 thread_local! {
     /// The zero-fill chunk the next `Group` created on this thread gives its voters.
     static ZERO_FILL: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
-    /// Whether the next `Group` created on this thread answers unchanged chunk reports without a log entry.
-    static SUPPRESS_REPORTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+@@END
+@@FILE /root/mo_retire/tests/network_metadata_consensus.rs
+@@OLD
+        if SUPPRESS_REPORTS.with(|flag| flag.get()) {
+            environment.push(("MATRIXOBJECT_METASERVER_SUPPRESS_UNCHANGED_REPORTS", "1"));
+        }
+@@NEW
     // MATRIXOBJECT_METASERVER_MAX_OBJECTS for the voters of the next Group built on this thread.
     static OBJECT_CAP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// Whether the next `Group` created on this thread lets its leader decide expiry from what it has heard.
@@ -2322,18 +2327,15 @@ fn applied_index(client: &mut RemoteMetaClient) -> u64 {
     client.metadata_membership(read).unwrap().applied_index
 }
 
-/// Three real voters that answer unchanged chunk reports without a log entry.
+/// Three real voters; unchanged chunk reports are answered without a log entry by default.
 fn suppression_group(ttl_ms: &str) -> Group {
-    SUPPRESS_REPORTS.with(|flag| flag.set(true));
-    let group = Group::with_membership_options(
+    Group::with_membership_options(
         Some("chunk-1@127.0.0.1:9100@rack".into()),
         Some(ttl_ms.into()),
         None,
         0,
         true,
-    );
-    SUPPRESS_REPORTS.with(|flag| flag.set(false));
-    group
+    )
 }
 
 #[test]
