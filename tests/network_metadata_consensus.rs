@@ -1271,6 +1271,7 @@ fn chunk_processes_report_usage_follow_leaders_and_expire_without_manual_heartbe
 #[cfg(feature = "replica-server")]
 #[test]
 fn verified_chunk_heartbeats_follow_metadata_failover_and_chunk_restart() {
+    REPLICATED_STAMPS.with(|flag| flag.set(true));
     run_chunk_health(true);
 }
 #[cfg(feature = "replica-server")]
@@ -2329,6 +2330,8 @@ fn applied_index(client: &mut RemoteMetaClient) -> u64 {
 
 /// Three real voters; unchanged chunk reports are answered without a log entry by default.
 fn suppression_group(ttl_ms: &str) -> Group {
+    // Report suppression with the replicated stamp doing the expiry (liveness off), so the keepalive shows.
+    REPLICATED_STAMPS.with(|flag| flag.set(true));
     Group::with_membership_options(
         Some("chunk-1@127.0.0.1:9100@rack".into()),
         Some(ttl_ms.into()),
