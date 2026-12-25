@@ -19,7 +19,7 @@
 //!
 //! | variable | default | meaning |
 //! |---|---|---|
-//! | `MATRIXOBJECT_CHUNK_RAFT_CHECKPOINT_BYTES` | `0` | opt-in WAL checkpoint interval; 1024..134217728 bytes when enabled |
+//! | `MATRIXOBJECT_CHUNK_RAFT_CHECKPOINT_BYTES` | `67108864` | new WAL history that triggers a Raft checkpoint; 1024..134217728 bytes, `0` is refused (checkpoints cannot be turned off) |
 //! | `MATRIXOBJECT_REPLICA_ADDR` | `127.0.0.1:17300` | address to bind; port `0` lets the kernel choose |
 //! | `MATRIXOBJECT_CHUNK_NODE_ID` | *(unset)* | configured metadata roster ID; enables reports with the catalog |
 //! | `MATRIXOBJECT_CHUNK_METADATA_ENDPOINTS` | *(unset)* | comma-separated metaserver API IP sockets, 1..7 |
@@ -79,6 +79,15 @@
 //! No signing, no token, no TLS. Anything that can open a socket to this port can read and
 //! overwrite every page this replica holds. The default bind is loopback for that reason, and
 //! a non-loopback bind is reported as the choice it is.
+
+#[cfg(all(feature = "replica-server", feature = "chunk-consensus"))]
+/// How much new WAL history triggers a checkpoint when `MATRIXOBJECT_CHUNK_RAFT_CHECKPOINT_BYTES`
+/// is not set. Without checkpoints a voter's WAL is never truncated; 64 MiB keeps it bounded.
+/// Checkpoints cannot be turned off.
+const DEFAULT_RAFT_CHECKPOINT_BYTES: usize = 64 * 1024 * 1024;
+/// The checkpoint interval the server accepts, in bytes of new WAL history.
+#[cfg(all(feature = "replica-server", feature = "chunk-consensus"))]
+const RAFT_CHECKPOINT_BYTES_RANGE: std::ops::RangeInclusive<usize> = 1024..=134_217_728;
 
 #[cfg(not(feature = "replica-server"))]
 fn main() {
@@ -346,8 +355,20 @@ fn main() {
                         "MATRIXOBJECT_CHUNK_RAFT",
                     )
                     .map_err(|e| e.to_string())?,
-                    checkpoint_after_bytes: env_usize("MATRIXOBJECT_CHUNK_RAFT_CHECKPOINT_BYTES", 0)
-                        as u64,
+                    checkpoint_after_bytes: {
+                        let bytes = env_usize(
+                            "MATRIXOBJECT_CHUNK_RAFT_CHECKPOINT_BYTES",
+                            DEFAULT_RAFT_CHECKPOINT_BYTES,
+                        );
+                        if !RAFT_CHECKPOINT_BYTES_RANGE.contains(&bytes) {
+                            return Err(format!(
+                                "MATRIXOBJECT_CHUNK_RAFT_CHECKPOINT_BYTES {bytes} must be from {} to {}",
+                                RAFT_CHECKPOINT_BYTES_RANGE.start(),
+                                RAFT_CHECKPOINT_BYTES_RANGE.end()
+                            ));
+                        }
+                        bytes as u64
+                    },
                     wal_zero_fill_bytes: wal_zero_fill,
                     node_id,
                     group_id: env_usize("MATRIXOBJECT_CHUNK_RAFT_GROUP_ID", 1) as u64,

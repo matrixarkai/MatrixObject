@@ -211,10 +211,10 @@ leave the connection usable. Malformed routing responses close the connection.
 
 ## Application checkpoint recovery
 
-After upgrading every voter, set `MATRIXOBJECT_CHUNK_RAFT_CHECKPOINT_BYTES`
-to enable automatic capture, for example `33554432` (32 MiB of new WAL history).
-The default is `0`, which disables capture for a controlled rolling upgrade.
-Nonzero values must be between 1024 and 134217728 bytes. Library callers use
+Automatic capture is always on. `MATRIXOBJECT_CHUNK_RAFT_CHECKPOINT_BYTES` sets
+how much new WAL history triggers it and defaults to `67108864` (64 MiB).
+Values must be between 1024 and 134217728 bytes; `0` is refused at startup because
+checkpoints cannot be turned off. Library callers use
 `checkpoint_after_bytes` in their Raft options. The setting does not change group
 identity and may differ between voters; every voter must support restoration.
 
