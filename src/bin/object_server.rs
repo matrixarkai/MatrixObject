@@ -313,6 +313,19 @@ fn run_cluster_gateway(
             std::process::exit(2);
         }
     };
+    // A door that cannot reach the metadata plane does not start.
+    match connect(&startup_options) {
+        Ok(mut client) => {
+            if let Err(error) = client.list_placement_nodes() {
+                eprintln!("the metadata plane could not be reached: {error}");
+                std::process::exit(1);
+            }
+        }
+        Err(err) => {
+            eprintln!("no metadata endpoint in {meta} answered: {err}");
+            std::process::exit(1);
+        }
+    }
     // Bucket creation is idempotent and must finish before the listener binds.
     // Keep its metadata and replica calls inside the same startup budget.
     let startup_connect = connect.clone();
