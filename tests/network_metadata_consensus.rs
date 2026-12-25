@@ -20,6 +20,9 @@ thread_local! {
     static SUPPRESS_REPORTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     // MATRIXOBJECT_METASERVER_MAX_OBJECTS for the voters of the next Group built on this thread.
     static OBJECT_CAP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Whether the voters of the next `Group` built on this thread decide expiry from the replicated stamp
+    /// (`MATRIXOBJECT_METASERVER_LEADER_LIVENESS=0`), for tests of what the replicated stamp means.
+    static REPLICATED_STAMPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     // MATRIXOBJECT_METASERVER_FORGET_PREFIXES for the voters of the next Group built on this thread.
     static FORGET_PREFIXES: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }
@@ -213,6 +216,9 @@ impl Group {
         }
         if let Some(ttl) = &self.heartbeat_ttl {
             environment.push(("MATRIXOBJECT_METASERVER_HEARTBEAT_TTL_MS", ttl));
+        }
+        if REPLICATED_STAMPS.with(|flag| flag.get()) {
+            environment.push(("MATRIXOBJECT_METASERVER_LEADER_LIVENESS", "0"));
         }
         if SUPPRESS_REPORTS.with(|flag| flag.get()) {
             environment.push(("MATRIXOBJECT_METASERVER_SUPPRESS_UNCHANGED_REPORTS", "1"));
@@ -1264,6 +1270,7 @@ fn a_reclaim_sweep_frees_the_pages_of_deleted_and_overwritten_objects_and_only_t
 #[cfg(feature = "replica-server")]
 #[test]
 fn chunk_processes_report_usage_follow_leaders_and_expire_without_manual_heartbeats() {
+    REPLICATED_STAMPS.with(|flag| flag.set(true));
     run_chunk_health(false);
 }
 #[cfg(feature = "replica-server")]
@@ -1782,6 +1789,7 @@ fn chunk_heartbeat_identity_files_refuse_invalid_data_and_foreign_metadata() {
 
 #[test]
 fn received_chunk_health_keeps_decided_time_through_failover_restart_and_expiry() {
+    REPLICATED_STAMPS.with(|flag| flag.set(true));
     let mut group = Group::with_roster(Some("chunk-1@127.0.0.1:9100@rack".into()));
     let first = group.leader();
     let mut endpoints: Vec<_> = (0..3)
