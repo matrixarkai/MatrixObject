@@ -157,7 +157,8 @@ capacity, so overlapping bytes are not counted twice. Invalid or partial configu
 refused before the process begins serving.
 
 Expiry is on by default: `MATRIXOBJECT_METASERVER_HEARTBEAT_TTL_MS` defaults to
-15000 ms (range 1000..3600000 ms) and `0` turns it off. The metaserver prints the
+15000 ms (range 1000..3600000 ms); a value outside it, `0` included, is refused before
+the process serves. The metaserver prints the
 value it runs with as `heartbeat_ttl_ms=` on its startup line. Use a TTL comfortably
 larger than the report interval plus expected election, network, and storage delays;
 the default is five of the chunkserver's default 3000 ms report intervals. A node
