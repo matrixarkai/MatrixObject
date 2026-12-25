@@ -54,8 +54,8 @@
 //!
 //! # RESTART RECOVERY
 //!
-//! On Unix, `MATRIXOBJECT_REPLICA_CHECKPOINT_BYTES` enables standalone journal
-//! compaction after 1024..536870912 new outcome bytes; absent means disabled.
+//! On Unix, a standalone journal compacts itself after 64 MiB of new outcome bytes;
+//! `MATRIXOBJECT_REPLICA_CHECKPOINT_BYTES` sets another interval of 1024..536870912 bytes.
 //! `MATRIXOBJECT_REPLICA_SEGMENTED_OUTCOMES=true` selects an opt-in immutable
 //! outcome journal with background metadata-only checkpoints. Use a fresh journal
 //! path. Optional bounded payload residency uses the durable catalog for cold
@@ -88,6 +88,11 @@ const DEFAULT_RAFT_CHECKPOINT_BYTES: usize = 64 * 1024 * 1024;
 /// The checkpoint interval the server accepts, in bytes of new WAL history.
 #[cfg(all(feature = "replica-server", feature = "chunk-consensus"))]
 const RAFT_CHECKPOINT_BYTES_RANGE: std::ops::RangeInclusive<usize> = 1024..=134_217_728;
+
+/// New outcome bytes after which a standalone journal compacts itself when
+/// `MATRIXOBJECT_REPLICA_CHECKPOINT_BYTES` is not set.
+#[cfg(feature = "replica-server")]
+const DEFAULT_JOURNAL_CHECKPOINT_BYTES: usize = 64 * 1024 * 1024;
 
 #[cfg(not(feature = "replica-server"))]
 fn main() {
@@ -215,6 +220,7 @@ fn main() {
         ..Default::default()
     };
     let journal = std::env::var_os("MATRIXOBJECT_REPLICA_JOURNAL");
+    let journal_configured = journal.is_some();
     let raft_peers = std::env::var_os("MATRIXOBJECT_CHUNK_RAFT_PEERS");
     if !segmented
         && [
@@ -299,8 +305,14 @@ fn main() {
         std::process::exit(2);
     });
 
-    if std::env::var_os("MATRIXOBJECT_REPLICA_CHECKPOINT_BYTES").is_some() {
-        let interval = env_usize("MATRIXOBJECT_REPLICA_CHECKPOINT_BYTES", 0) as u64;
+    // A standalone journal compacts itself after DEFAULT_JOURNAL_CHECKPOINT_BYTES of new
+    // outcomes unless the interval is set. Without a journal there is nothing to compact; naming
+    // the setting then is refused.
+    if (journal_configured && cfg!(unix)) || std::env::var_os("MATRIXOBJECT_REPLICA_CHECKPOINT_BYTES").is_some() {
+        let interval = env_usize(
+            "MATRIXOBJECT_REPLICA_CHECKPOINT_BYTES",
+            DEFAULT_JOURNAL_CHECKPOINT_BYTES,
+        ) as u64;
         if let Err(error) = server.enable_journal_checkpoints(interval) {
             eprintln!("invalid journal checkpoint configuration: {error}");
             std::process::exit(2);

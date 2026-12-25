@@ -532,8 +532,8 @@ blind mutation retries are not idempotent. Linux process-kill tests verify write
 exclusive ownership, and recovery of all three replicas followed by another node loss.
 Power-loss and non-Linux filesystem behavior have not been tested.
 
-Standalone journal nodes support opt-in checkpointing through
-`MATRIXOBJECT_REPLICA_CHECKPOINT_BYTES`. The server writes and syncs a checkpoint before
+Standalone journal nodes checkpoint by default (64 MiB of new outcomes; tune with
+`MATRIXOBJECT_REPLICA_CHECKPOINT_BYTES`). The server writes and syncs a checkpoint before
 reclaiming covered journal records. Do not replace or remove these files while the server runs.
 Recovery restores that node's own durable history; it does not fetch writes missed while offline
 or authorize readmission. Explicit `RemoteReplicaSet::repair_inventory_batch` repairs bounded
