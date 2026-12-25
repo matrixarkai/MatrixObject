@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
-//! A standalone chunk journal compacts itself with NO checkpoint setting present.
+//! A standalone single-file chunk journal compacts itself with NO checkpoint setting present.
 //!
 //! Every process here is started without `MATRIXOBJECT_REPLICA_CHECKPOINT_BYTES`; the default
 //! is what is under test.
@@ -43,6 +43,9 @@ fn start(journal: &std::path::Path, max_pages: &str) -> NodeProcess {
         ("MATRIXOBJECT_REPLICA_ADDR", "127.0.0.1:0"),
         ("MATRIXOBJECT_REPLICA_JOURNAL", journal.to_str().unwrap()),
         ("MATRIXOBJECT_REPLICA_MAX_PAGES", max_pages),
+        // The single-file layout is one file whose length shows the compaction; the segmented
+        // layout keeps data in retained segment files.
+        ("MATRIXOBJECT_REPLICA_SEGMENTED_OUTCOMES", "false"),
     ];
     // Measurement only: a smaller interval makes checkpoints fall inside the timed window.
     let measured = std::env::var("MEASURE_CHECKPOINT_BYTES").ok();
@@ -105,7 +108,7 @@ fn a_journal_checkpoint_interval_out_of_range_or_without_a_journal_is_refused_be
         let mut command = Command::new(env!("CARGO_BIN_EXE_chunkserver"));
         command.env("MATRIXOBJECT_REPLICA_ADDR", "127.0.0.1:0").env(SETTING, value);
         if with_journal {
-            command.env("MATRIXOBJECT_REPLICA_JOURNAL", &journal);
+            command.env("MATRIXOBJECT_REPLICA_JOURNAL", &journal).env("MATRIXOBJECT_REPLICA_SEGMENTED_OUTCOMES", "false");
         }
         let mut child = command.stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
         let status = processes::reap_within(&mut child, Duration::from_secs(10));
