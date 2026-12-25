@@ -128,11 +128,13 @@ fn unchanged_chunk_reports_add_no_raft_entries_with_no_setting_and_the_node_surv
     let again = first_report(&mut client, used);
     assert!(again.online && again.used_bytes == used);
     let steady = voter.committed();
-    for _ in 0..5 {
-        std::thread::sleep(Duration::from_millis(200));
+    // A freshly elected leader may add one entry of its own; twenty unsuppressed reports would add twenty.
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(100));
         client.report_chunk_node("chunk-1", "127.0.0.1:9100", used, 1 << 28, true).unwrap();
     }
-    assert_eq!(voter.committed(), steady, "unchanged reports appended Raft entries after a restart");
+    let added = voter.committed() - steady;
+    assert!(added <= 1, "unchanged reports appended {added} Raft entries after a restart");
 }
 
 /// `cargo test --all-features --test metaserver_report_suppression_default -- --ignored --nocapture`
