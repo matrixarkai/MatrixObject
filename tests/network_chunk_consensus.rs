@@ -109,7 +109,7 @@ impl Group {
             peers,
             root,
             capacity,
-            checkpoint_bytes: 0,
+            checkpoint_bytes: 128 * 1024 * 1024,
             group_id: 1,
             max_pages: 64,
             heartbeat_ms: "100",
