@@ -1120,6 +1120,12 @@ jobs:
           cargo test --locked --all-features --test metaserver_leader_liveness_default -- --test-threads=1 | tee /tmp/leader-liveness-default.log
           grep -q '^test result: ok. 1 passed; 0 failed;' /tmp/leader-liveness-default.log
 
+      - name: unchanged chunk reports are suppressed by default
+        run: |
+          set -o pipefail
+          cargo test --locked --all-features --test metaserver_report_suppression_default -- --test-threads=1 | tee /tmp/report-suppression-default.log
+          grep -q '^test result: ok. 1 passed; 0 failed;' /tmp/report-suppression-default.log
+
       - name: suppressed chunk reports add no entries and never expire a live node
         run: |
           set -o pipefail
