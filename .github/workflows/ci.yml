@@ -766,6 +766,10 @@ jobs:
           grep -q '^test result: ok. 2 passed; 0 failed; 1 ignored' /tmp/replica-deferred-default.log
           cargo test --locked --all-features --test replica_local_recovery_default -- --test-threads=1 | tee /tmp/replica-local-recovery-default.log
           grep -q '^test result: ok. 3 passed; 0 failed; 1 ignored' /tmp/replica-local-recovery-default.log
+          cargo test --locked --all-features --lib striped_replica_set -- --test-threads=1 | tee /tmp/striped-replica-set-unit.log
+          grep -q '^test result: ok. 4 passed; 0 failed;' /tmp/striped-replica-set-unit.log
+          cargo test --locked --all-features --test striped_pages_across_members -- --test-threads=1 | tee /tmp/striped-pages.log
+          grep -q '^test result: ok. 1 passed; 0 failed; 1 ignored' /tmp/striped-pages.log
           cargo test --locked --all-features --test replica_recovery_policy -- --test-threads=1 | tee /tmp/replica-recovery-policy.log
           grep -q '^test result: ok. 1 passed; 0 failed;' /tmp/replica-recovery-policy.log
 
