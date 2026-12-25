@@ -977,7 +977,6 @@ fn read_only(request: &MetaRequest) -> bool {
         | MetaRequest::ReadChunkManifest { .. }
         | MetaRequest::ListChunkManifests(_)
         | MetaRequest::PlanObjectPlacement { .. }
-        | MetaRequest::ReadObjectRootPlacement { .. }
         | MetaRequest::GroupIdentity
         | MetaRequest::Ping => true,
         MetaRequest::ChunkCatalog(_)
@@ -986,9 +985,7 @@ fn read_only(request: &MetaRequest) -> bool {
         | MetaRequest::HeartbeatRootNode { .. }
         | MetaRequest::ReportChunkNode { .. }
         | MetaRequest::HeartbeatChunkNode { .. }
-        | MetaRequest::ExpireRootNodeHeartbeats { .. }
-        | MetaRequest::CommitObjectPlacement { .. }
-        | MetaRequest::CommitObjectPlacementIfCurrent { .. } => false,
+        | MetaRequest::ExpireRootNodeHeartbeats { .. } => false,
     }
 }
 /// A sweep with no candidate. With leader liveness the candidates are the stamp's candidates MINUS the nodes the
@@ -1677,15 +1674,6 @@ fn prepare_batch_reusing_replies(
                 // Earlier heartbeats in this batch can make an offline node expire.
                 nodes.extend(service.nodes.keys().cloned());
             }
-            MetaRequest::CommitObjectPlacement { placement, .. }
-            | MetaRequest::CommitObjectPlacementIfCurrent { placement, .. } => {
-                let object = super::meta_message::object_id(&placement.bucket, &placement.key);
-                nodes.extend(placement.node_ids.iter().cloned());
-                if let Some(previous) = service.placements.get(&object) {
-                    nodes.extend(previous.node_ids.iter().cloned());
-                }
-                objects.insert(object);
-            }
             _ => {}
         }
     }
@@ -1919,15 +1907,6 @@ fn prepare_with_inner(
                 return Ok((Vec::new(), Some(MetaReply::Expired { offline_count: 0 })));
             }
             (nodes, None)
-        }
-        MetaRequest::CommitObjectPlacement { placement, .. }
-        | MetaRequest::CommitObjectPlacementIfCurrent { placement, .. } => {
-            let object = super::meta_message::object_id(&placement.bucket, &placement.key);
-            let mut nodes = placement.node_ids.clone();
-            if let Some(previous) = service.placements.get(&object) {
-                nodes.extend(previous.node_ids.iter().cloned());
-            }
-            (nodes, Some(object))
         }
         _ => return Ok((Vec::new(), None)),
     };
@@ -2421,22 +2400,6 @@ mod tests {
             now_ms: 2,
         }
     }
-    fn placement(service: &MatrixMetaService, key: &str) -> MetaRequest {
-        let plan = service
-            .plan_object_placement(ObjectId::new("bucket", key), 256, 1)
-            .unwrap();
-        MetaRequest::CommitObjectPlacement {
-            placement: super::super::meta_message::CommittedPlacement {
-                bucket: "bucket".into(),
-                key: key.into(),
-                version: 2,
-                length: 256,
-                node_ids: plan.node_ids,
-                update_time_ms: 2,
-            },
-            expected_plan_checksum: plan.plan_checksum,
-        }
-    }
     fn state(service: &MatrixMetaService) -> (Vec<u8>, String) {
         (
             service.export_snapshot().to_bytes().unwrap(),
@@ -2450,15 +2413,8 @@ mod tests {
     ) {
         let saved = state(service);
         let mut candidate = service.clone();
-        let object = match &request {
-            MetaRequest::CommitObjectPlacement { placement, .. } => Some(ObjectId::new(
-                placement.bucket.clone(),
-                placement.key.clone(),
-            )),
-            _ => None,
-        };
         let before =
-            PlacementOutcome::capture(service, service.nodes.keys().cloned().collect(), object)
+            PlacementOutcome::capture(service, service.nodes.keys().cloned().collect(), None)
                 .unwrap();
         let reply =
             apply_with_groups(&mut candidate, request.clone(), 16 * 1024 * 1024, groups).unwrap();
@@ -2529,10 +2485,6 @@ mod tests {
         let (mut service, groups) = fixture(32, 1000);
         compare_preparation(&mut service, &groups, heartbeat());
         assert_eq!(service.nodes["group-0"].used_bytes, 256);
-        let new = placement(&service, "new-object");
-        compare_preparation(&mut service, &groups, new);
-        let replacement = placement(&service, "object-0");
-        compare_preparation(&mut service, &groups, replacement);
         compare_preparation(
             &mut service,
             &groups,
@@ -2612,32 +2564,6 @@ mod tests {
         assert!(prepare(&mut service, &invalid, 65536, &groups).is_err());
         assert_eq!(state(&service), saved);
     }
-    #[test]
-    fn preparation_restores_placement_when_outcome_exceeds_limit() {
-        let (mut service, groups) = fixture(1, 0);
-        let key = "k".repeat(4 * 1024 * 1024);
-        let request = placement(&service, &key);
-        apply_with_groups(&mut service, request, 16 * 1024 * 1024, &groups).unwrap();
-        let mut request = placement(&service, &key);
-        if let MetaRequest::CommitObjectPlacement { placement, .. } = &mut request {
-            placement.version = 3;
-        }
-        let saved = state(&service);
-        let captured = service.capture_checkpoint_snapshot();
-        let expected = service.export_snapshot();
-        let error = prepare(&mut service, &request, 16 * 1024 * 1024, &groups).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("placement outcome exceeds size limit"),
-            "{error}"
-        );
-        assert_eq!(state(&service), saved);
-        let mut captured = captured.into_snapshot();
-        captured.checksum = captured.checksum_material_hash();
-        assert_eq!(captured, expected);
-    }
-
     struct PeerFiles(PathBuf);
     impl Drop for PeerFiles {
         fn drop(&mut self) {
@@ -3179,9 +3105,8 @@ mod tests {
         let read = peer.begin_read().unwrap();
         peer.process_ready(|_, _| Ok(())).unwrap();
 
-        let key = "read-after-pending";
         let (write, reply) = queued(
-            placement(&service, key),
+            heartbeat(),
             Instant::now() + Duration::from_secs(10),
         );
         let mut queued = VecDeque::from([write]);
@@ -3199,7 +3124,7 @@ mod tests {
         assert!(poll_ordered_read(&mut peer, read, &pending).unwrap());
         let response = apply_with_groups(
             &mut service,
-            MetaRequest::ReadObjectRootPlacement { bucket: "bucket".into(), key: key.into() },
+            MetaRequest::ListRootNodes,
             65536,
             &groups,
         );
@@ -3239,25 +3164,6 @@ mod tests {
     fn proposal_batch_preserves_ordered_outcomes_and_commit_only_replies() {
         let (_files, mut peer) = batch_peer();
         let (mut service, groups) = fixture(2, 1);
-        let first = placement(&service, "batch-object");
-        let mut second = first.clone();
-        if let MetaRequest::CommitObjectPlacement {
-            placement,
-            expected_plan_checksum,
-        } = &mut second
-        {
-            placement.version = 3;
-            placement.node_ids = vec!["group-0".into()];
-            *expected_plan_checksum = crate::placement_plan_checksum(&crate::PlacementPlan {
-                object_id: ObjectId::new(placement.bucket.clone(), placement.key.clone()),
-                length: placement.length,
-                node_ids: placement.node_ids.clone(),
-                skipped_draining: 0,
-                skipped_offline: 0,
-                skipped_capacity: 0,
-                plan_checksum: String::new(),
-            });
-        }
         let mut another = heartbeat();
         if let MetaRequest::HeartbeatChunkNode {
             node_id,
@@ -3275,12 +3181,6 @@ mod tests {
         let operations = vec![
             heartbeat(),
             another,
-            first,
-            second,
-            MetaRequest::ReadObjectRootPlacement {
-                bucket: "bucket".into(),
-                key: "batch-object".into(),
-            },
             invalid,
             MetaRequest::ExpireRootNodeHeartbeats {
                 ttl_ms: 1,
@@ -3312,7 +3212,7 @@ mod tests {
             &mut pending,
         )
         .unwrap();
-        assert_eq!(pending.len(), 8);
+        assert_eq!(pending.len(), 5);
         assert!(requests.is_empty());
         assert_eq!(state(&service), saved);
         assert!(receivers
@@ -3350,7 +3250,12 @@ mod tests {
     fn rejected_proposal_group_restores_prepared_state_and_replies_to_every_request() {
         let (_files, mut peer) = batch_peer();
         let (mut service, groups) = fixture(2, 1);
-        let operations = [heartbeat(), placement(&service, "refused-object")];
+        let mut other = heartbeat();
+        if let MetaRequest::HeartbeatChunkNode { node_id, expected_endpoint, .. } = &mut other {
+            *node_id = "member-0-1".into();
+            *expected_endpoint = "127.0.0.1:10004".into();
+        }
+        let operations = [heartbeat(), other];
         let saved = state(&service);
         // Keep the core's admission budget occupied until Ready processing.
         peer.propose(vec![0; 4 * 1024 * 1024]).unwrap();
@@ -3379,77 +3284,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn proposal_batches_bound_bytes_and_keep_deferred_requests() {
-        let (_files, mut peer) = batch_peer();
-        let (mut service, groups) = fixture(1, 0);
-        let (expired, expired_rx) = queued(MetaRequest::Ping, Instant::now());
-        let mut requests = VecDeque::from([expired]);
-        let mut receivers = Vec::new();
-        for prefix in ["a", "b"] {
-            let key = prefix.repeat(2 * 1024 * 1024);
-            let request = placement(&service, &key);
-            let (request, rx) = queued(request, Instant::now() + Duration::from_secs(30));
-            requests.push_back(request);
-            receivers.push(rx);
-        }
-        let saved = state(&service);
-        let mut pending = VecDeque::new();
-        propose_batch(
-            &mut peer,
-            &mut service,
-            &groups,
-            8 * 1024 * 1024,
-            &mut requests,
-            &mut pending,
-        )
-        .unwrap();
-        assert!(expired_rx.try_recv().unwrap().is_err());
-        assert_eq!(pending.len(), 1);
-        assert_eq!(requests.len(), 1);
-        assert_eq!(state(&service), saved);
-        assert!(receivers
-            .iter()
-            .all(|rx| matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty))));
-        peer.process_ready(|id, bytes| {
-            apply_committed(
-                &mut service,
-                &groups,
-                8 * 1024 * 1024,
-                &mut pending,
-                id,
-                bytes,
-            )
-        })
-        .unwrap();
-        assert!(receivers[0].try_recv().unwrap().is_ok());
-        assert_eq!(service.placements.len(), 1);
-        propose_batch(
-            &mut peer,
-            &mut service,
-            &groups,
-            8 * 1024 * 1024,
-            &mut requests,
-            &mut pending,
-        )
-        .unwrap();
-        assert!(requests.is_empty());
-        assert_eq!(pending.len(), 1);
-        assert_eq!(service.placements.len(), 1);
-        peer.process_ready(|id, bytes| {
-            apply_committed(
-                &mut service,
-                &groups,
-                8 * 1024 * 1024,
-                &mut pending,
-                id,
-                bytes,
-            )
-        })
-        .unwrap();
-        assert!(receivers[1].try_recv().unwrap().is_ok());
-        assert_eq!(service.placements.len(), 2);
-    }
     #[test]
     #[ignore = "bounded local preparation timing; run with --release and --nocapture"]
     fn measure_heartbeat_preparation_by_catalog_size() {

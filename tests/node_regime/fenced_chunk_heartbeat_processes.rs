@@ -93,11 +93,11 @@ fn automatic_fenced_reports_follow_chunk_replacement_and_coupled_restart() {
     }
     let first = chunks.leader();
     let mut writer = client.connect_chunk_group("group-a", &Default::default()).unwrap();
-    let mut placements = Vec::new();
+    let mut stored = Vec::new();
     for i in 0..16 {
-        placements.push(store(&mut client, &mut writer, i));
+        stored.push(store(&mut writer, i));
     }
-    health(&mut client, true, 4096, 4096);
+    health(&mut client, true, 4096, 0);
     for i in 0..3 {
         member_health(&mut client, &chunks.member_id(i), 4096);
     }
@@ -117,11 +117,11 @@ fn automatic_fenced_reports_follow_chunk_replacement_and_coupled_restart() {
     advance(&mut client, &identity, &mut fence, status);
     chunks.start(3);
     member_health(&mut client, &chunks.member_id(3), 4096);
-    health(&mut client, true, 4096, 4096);
+    health(&mut client, true, 4096, 0);
     // One remaining old voter plus a caught-up learner cannot make a majority.
     let other = (0..3).find(|i| *i != first && *i != leader).unwrap();
     chunks.kill(other);
-    health(&mut client, false, 4096, 4096);
+    health(&mut client, false, 4096, 0);
     chunks.start(other);
     // Wait for the restored quorum to commit a read before issuing membership writes.
     chunks.leader();
@@ -143,7 +143,7 @@ fn automatic_fenced_reports_follow_chunk_replacement_and_coupled_restart() {
     };
     assert!(!status.outgoing_voters.is_empty());
     advance(&mut client, &identity, &mut fence, status);
-    health(&mut client, true, 4096, 4096);
+    health(&mut client, true, 4096, 0);
     for (op, id) in [
         (Op::LeaveJoint, 0),
         (Op::Remove, first as u64 + 1),
@@ -151,11 +151,11 @@ fn automatic_fenced_reports_follow_chunk_replacement_and_coupled_restart() {
     ] {
         let status = writer.chunk_membership(command(op, id)).unwrap();
         advance(&mut client, &identity, &mut fence, status);
-        health(&mut client, true, 4096, 4096);
+        health(&mut client, true, 4096, 0);
     }
     assert_eq!(fence.voters().len(), 3);
     assert!(!fence.voters().contains(&(first as u64 + 1)));
-    verify(&mut client, &mut writer, &placements);
+    verify(&mut writer, &stored);
     drop(client);
     drop(writer);
     for i in 0..4 {
@@ -175,11 +175,11 @@ fn automatic_fenced_reports_follow_chunk_replacement_and_coupled_restart() {
         chunks.start(i);
     }
     let mut client = metadata.ready();
-    health(&mut client, true, 4096, 4096);
+    health(&mut client, true, 4096, 0);
     let leader = chunks.leader();
     assert_ne!(leader, first);
     let mut writer = connect_after_election(&mut client);
-    verify(&mut client, &mut writer, &placements);
+    verify(&mut writer, &stored);
     let recovered = client.read_chunk_route("group-a").unwrap();
     assert_eq!(recovered.membership_fence().unwrap().unwrap(), fence);
     assert!(!recovered.active_members().unwrap().iter().any(|(_, id)| *id == first as u64 + 1));
@@ -190,5 +190,5 @@ fn automatic_fenced_reports_follow_chunk_replacement_and_coupled_restart() {
     for i in &active[..2] {
         chunks.kill(*i);
     }
-    health(&mut client, false, 4096, 4096);
+    health(&mut client, false, 4096, 0);
 }

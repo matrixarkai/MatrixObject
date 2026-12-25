@@ -12,10 +12,10 @@
 //! # THE VERBS ARE THE ONES THE CONTROL PLANE ALREADY HAS
 //!
 //! Every request here names a method that already exists on this store's control plane:
-//! `heartbeat_placement_node`, `expire_placement_node_heartbeats`, `plan_object_placement`,
-//! `commit_object_placement`. The facade in `src/store/core/readiness_catalog/` has been
-//! request-shaped since before there was a socket -- register, heartbeat, plan, commit,
-//! resolve, discover -- and inventing a parallel vocabulary beside it would leave two names
+//! `heartbeat_placement_node`, `expire_placement_node_heartbeats` and
+//! `plan_object_placement`. The facade in `src/store/core/readiness_catalog/` has been
+//! request-shaped since before there was a socket -- register, heartbeat, plan, resolve,
+//! discover -- and inventing a parallel vocabulary beside it would leave two names
 //! for every operation and a reader with no way to tell which one the store believes.
 //!
 //! # WHAT A NODE LOOKS LIKE ON THE WIRE, AND WHAT IS LEFT OFF
@@ -44,7 +44,7 @@
 
 use crate::cluster::meta_wire::{put_bool, take_bool, MetaRequestCode};
 use crate::cluster::wire::{put_str, put_u64, Cursor, StatusCode};
-use crate::{ObjectError, ObjectId, ObjectPlacement, PlacementNode, PlacementPlan};
+use crate::{ObjectError, ObjectId, PlacementNode, PlacementPlan};
 use prost::Message;
 
 /// A node in the roster, as the wire reports it: everything except the telemetry.
@@ -161,41 +161,6 @@ impl PlacementAssignment {
     }
 }
 
-/// A placement the metaserver has committed.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CommittedPlacement {
-    pub bucket: String,
-    pub key: String,
-    pub version: u64,
-    pub length: u64,
-    pub node_ids: Vec<String>,
-    pub update_time_ms: u64,
-}
-
-impl CommittedPlacement {
-    pub fn from_placement(placement: &ObjectPlacement) -> Self {
-        Self {
-            bucket: placement.object_id.bucket.as_str().to_string(),
-            key: placement.object_id.key.as_str().to_string(),
-            version: placement.version,
-            length: placement.length,
-            node_ids: placement.node_ids.clone(),
-            update_time_ms: placement.update_time_ms,
-        }
-    }
-
-    pub fn into_placement(self) -> ObjectPlacement {
-        ObjectPlacement {
-            object_id: object_id(&self.bucket, &self.key),
-            version: self.version,
-            length: self.length,
-            node_ids: self.node_ids,
-            group_bytes: Vec::new(),
-            update_time_ms: self.update_time_ms,
-        }
-    }
-}
-
 /// An object's identity from its two names.
 pub fn object_id(bucket: &str, key: &str) -> ObjectId {
     ObjectId {
@@ -227,11 +192,6 @@ pub enum MetaRequest {
         page_count: u32,
     },
     GroupIdentity,
-    CommitObjectPlacementIfCurrent {
-        placement: CommittedPlacement,
-        expected: Option<CommittedPlacement>,
-        expected_plan_checksum: String,
-    },
     ReportChunkNode {
         node_id: String,
         expected_endpoint: String,
@@ -269,14 +229,6 @@ pub enum MetaRequest {
         length: u64,
         replica_count: u64,
     },
-    CommitObjectPlacement {
-        placement: CommittedPlacement,
-        expected_plan_checksum: String,
-    },
-    ReadObjectRootPlacement {
-        bucket: String,
-        key: String,
-    },
     Ping,
 }
 
@@ -307,11 +259,6 @@ impl MetaRequest {
             MetaRequest::ListRootNodes => MetaRequestCode::ListRootNodes,
             MetaRequest::ReadChunkGroup { .. } => MetaRequestCode::ReadChunkGroup,
             MetaRequest::PlanObjectPlacement { .. } => MetaRequestCode::PlanObjectPlacement,
-            MetaRequest::CommitObjectPlacement { .. } => MetaRequestCode::CommitObjectPlacement,
-            MetaRequest::CommitObjectPlacementIfCurrent { .. } => {
-                MetaRequestCode::CommitObjectPlacementIfCurrent
-            }
-            MetaRequest::ReadObjectRootPlacement { .. } => MetaRequestCode::ReadObjectRootPlacement,
             MetaRequest::Ping => MetaRequestCode::Ping,
         }
     }
@@ -347,19 +294,6 @@ impl MetaRequest {
             // An outcome that cannot be framed encodes to nothing, which the server refuses by name.
             MetaRequest::PublishChunkManifest(outcome) => return outcome.to_bytes().unwrap_or_default(),
             MetaRequest::GroupIdentity => {}
-            MetaRequest::CommitObjectPlacementIfCurrent {
-                placement,
-                expected,
-                expected_plan_checksum,
-            } => {
-                return super::conditional_requests::PlacementCommit {
-                    version: 1,
-                    placement: Some(placement.into()),
-                    expected: expected.as_ref().map(Into::into),
-                    plan_checksum: expected_plan_checksum.clone(),
-                }
-                .encode_to_vec();
-            }
             MetaRequest::ReportChunkNode {
                 node_id,
                 expected_endpoint,
@@ -423,17 +357,6 @@ impl MetaRequest {
                 put_str(&mut out, key);
                 put_u64(&mut out, *length);
                 put_u64(&mut out, *replica_count);
-            }
-            MetaRequest::CommitObjectPlacement {
-                placement,
-                expected_plan_checksum,
-            } => {
-                put_placement(&mut out, placement);
-                put_str(&mut out, expected_plan_checksum);
-            }
-            MetaRequest::ReadObjectRootPlacement { bucket, key } => {
-                put_str(&mut out, bucket);
-                put_str(&mut out, key);
             }
         }
         out
@@ -529,26 +452,6 @@ impl MetaRequest {
             }
             return Ok(Self::PublishChunkManifest(crate::chunk_catalog::ChunkOutcome::from_bytes(payload)?));
         }
-
-        if code == MetaRequestCode::CommitObjectPlacementIfCurrent {
-            let value: super::conditional_requests::PlacementCommit =
-                super::conditional_requests::decode(payload)?;
-            if value.version != 1 {
-                return Err(ObjectError::Corruption(
-                    "unsupported conditional placement version".into(),
-                ));
-            }
-            return Ok(Self::CommitObjectPlacementIfCurrent {
-                placement: value
-                    .placement
-                    .ok_or_else(|| {
-                        ObjectError::Corruption("conditional placement is missing".into())
-                    })?
-                    .into(),
-                expected: value.expected.map(Into::into),
-                expected_plan_checksum: value.plan_checksum,
-            });
-        }
         let mut cursor = Cursor::new(payload);
         let request = match code {
             MetaRequestCode::Membership
@@ -565,8 +468,7 @@ impl MetaRequest {
             | MetaRequestCode::AllocateObjectPages
             | MetaRequestCode::PublishChunkManifest
             | MetaRequestCode::ReadChunkManifest
-            | MetaRequestCode::ListChunkManifests
-            | MetaRequestCode::CommitObjectPlacementIfCurrent => unreachable!(),
+            | MetaRequestCode::ListChunkManifests => unreachable!(),
             MetaRequestCode::ReadChunkGroup => MetaRequest::ReadChunkGroup {
                 placement_id: cursor.take_str()?,
             },
@@ -598,14 +500,6 @@ impl MetaRequest {
                 let replica_count = cursor.take_u64()?;
                 MetaRequest::PlanObjectPlacement { bucket, key, length, replica_count }
             }
-            MetaRequestCode::CommitObjectPlacement => MetaRequest::CommitObjectPlacement {
-                placement: take_placement(&mut cursor)?,
-                expected_plan_checksum: cursor.take_str()?,
-            },
-            MetaRequestCode::ReadObjectRootPlacement => MetaRequest::ReadObjectRootPlacement {
-                bucket: cursor.take_str()?,
-                key: cursor.take_str()?,
-            },
             MetaRequestCode::Ping => MetaRequest::Ping,
             MetaRequestCode::GroupIdentity => MetaRequest::GroupIdentity,
         };
@@ -645,7 +539,6 @@ pub enum MetaReply {
         offline_count: u64,
     },
     Plan(PlacementAssignment),
-    Placement(CommittedPlacement),
     /// The metaserver is answering, and this is what it holds.
     Pong {
         node_count: u64,
@@ -695,7 +588,6 @@ impl MetaReply {
                 .saturating_add(plan.key.len())
                 .saturating_add(plan.plan_checksum.len())
                 .saturating_add(strings(&plan.node_ids)),
-            Self::Placement(placement) => placement_payload_len(placement),
             Self::Pong { .. } => 24,
         }
     }
@@ -737,7 +629,6 @@ impl MetaReply {
                 put_u64(&mut out, plan.skipped_capacity);
                 put_str(&mut out, &plan.plan_checksum);
             }
-            MetaReply::Placement(placement) => put_placement(&mut out, placement),
             MetaReply::Pong {
                 node_count,
                 placement_count,
@@ -913,11 +804,6 @@ impl MetaReply {
                     plan_checksum: cursor.take_str()?,
                 })
             }
-            MetaRequestCode::CommitObjectPlacement
-            | MetaRequestCode::CommitObjectPlacementIfCurrent
-            | MetaRequestCode::ReadObjectRootPlacement => {
-                MetaReply::Placement(take_placement(&mut cursor)?)
-            }
             MetaRequestCode::Ping => MetaReply::Pong {
                 node_count: cursor.take_u64()?,
                 placement_count: cursor.take_u64()?,
@@ -944,15 +830,6 @@ pub(crate) fn node_payload_len(id: &str, endpoint: &str, kind: &str, domain: &st
     [id, endpoint, kind, domain]
         .iter()
         .fold(MIN_NODE_BYTES, |n, text| n.saturating_add(text.len()))
-}
-
-pub(crate) fn placement_payload_len(placement: &CommittedPlacement) -> usize {
-    placement.node_ids.iter().fold(
-        40usize
-            .saturating_add(placement.bucket.len())
-            .saturating_add(placement.key.len()),
-        |n, id| n.saturating_add(4).saturating_add(id.len()),
-    )
 }
 
 fn put_node(out: &mut Vec<u8>, node: &PlacementNodeSummary) {
@@ -992,46 +869,6 @@ fn take_node(cursor: &mut Cursor<'_>) -> Result<PlacementNodeSummary, ObjectErro
         last_heartbeat_ms: cursor.take_u64()?,
         allocator_shard_index: cursor.take_u64()?,
         allocator_shard_count: cursor.take_u64()?,
-    })
-}
-
-fn put_placement(out: &mut Vec<u8>, placement: &CommittedPlacement) {
-    put_str(out, &placement.bucket);
-    put_str(out, &placement.key);
-    put_u64(out, placement.version);
-    put_u64(out, placement.length);
-    put_u64(out, placement.node_ids.len() as u64);
-    for node_id in &placement.node_ids {
-        put_str(out, node_id);
-    }
-    put_u64(out, placement.update_time_ms);
-}
-
-fn take_placement(cursor: &mut Cursor<'_>) -> Result<CommittedPlacement, ObjectError> {
-    let bucket = cursor.take_str()?;
-    let key = cursor.take_str()?;
-    let version = cursor.take_u64()?;
-    let length = cursor.take_u64()?;
-    let count = cursor.take_u64()?;
-    let floor = (count as usize).saturating_mul(4);
-    if floor > cursor.remaining() {
-        return Err(ObjectError::Corruption(format!(
-            "a placement claims {count} node(s), which need at least {floor} byte(s), with \
-             only {} left in the frame",
-            cursor.remaining()
-        )));
-    }
-    let mut node_ids = Vec::with_capacity(count as usize);
-    for _ in 0..count {
-        node_ids.push(cursor.take_str()?);
-    }
-    Ok(CommittedPlacement {
-        bucket,
-        key,
-        version,
-        length,
-        node_ids,
-        update_time_ms: cursor.take_u64()?,
     })
 }
 

@@ -65,18 +65,12 @@ pub enum MetaRequestCode {
     ListRootNodes = 66,
     /// Choose nodes for an object without committing to them.
     PlanObjectPlacement = 67,
-    /// Commit a plan, charging the chosen nodes for the bytes.
-    CommitObjectPlacement = 68,
-    /// The placement committed for an object, if there is one.
-    ReadObjectRootPlacement = 69,
     /// Ask whether this metaserver is answering, and what it holds. Empty payload.
     Ping = 70,
     /// Refresh a chunk only if its configured endpoint matches the sender.
     HeartbeatChunkNode = 71,
     /// Read one persisted chunk-group catalog entry.
     ReadChunkGroup = 72,
-    /// Commit only if the current placement equals the supplied expected record.
-    CommitObjectPlacementIfCurrent = 73,
     /// Read immutable Raft voter configuration without a read barrier.
     GroupIdentity = 74,
     AllocateObjectPages = 77,
@@ -116,12 +110,9 @@ impl MetaRequestCode {
             65 => Some(MetaRequestCode::ExpireRootNodeHeartbeats),
             66 => Some(MetaRequestCode::ListRootNodes),
             67 => Some(MetaRequestCode::PlanObjectPlacement),
-            68 => Some(MetaRequestCode::CommitObjectPlacement),
-            69 => Some(MetaRequestCode::ReadObjectRootPlacement),
             70 => Some(MetaRequestCode::Ping),
             71 => Some(MetaRequestCode::HeartbeatChunkNode),
             72 => Some(MetaRequestCode::ReadChunkGroup),
-            73 => Some(MetaRequestCode::CommitObjectPlacementIfCurrent),
             74 => Some(MetaRequestCode::GroupIdentity),
             77 => Some(MetaRequestCode::AllocateObjectPages),
             78 => Some(MetaRequestCode::ReportChunkNode),
@@ -149,12 +140,9 @@ impl MetaRequestCode {
             MetaRequestCode::ExpireRootNodeHeartbeats,
             MetaRequestCode::ListRootNodes,
             MetaRequestCode::PlanObjectPlacement,
-            MetaRequestCode::CommitObjectPlacement,
-            MetaRequestCode::ReadObjectRootPlacement,
             MetaRequestCode::Ping,
             MetaRequestCode::HeartbeatChunkNode,
             MetaRequestCode::ReadChunkGroup,
-            MetaRequestCode::CommitObjectPlacementIfCurrent,
             MetaRequestCode::GroupIdentity,
             MetaRequestCode::AllocateObjectPages,
             MetaRequestCode::ReportChunkNode,

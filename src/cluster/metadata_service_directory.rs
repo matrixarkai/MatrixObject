@@ -21,7 +21,7 @@
 
 use crate::cluster::meta_client::{MetaCallOutcome, MetaClientOptions, RemoteMetaClient};
 use crate::cluster::meta_message::{
-    CommittedPlacement, MetaReply, MetaRequest, PlacementAssignment, PlacementNodeSummary,
+    MetaReply, MetaRequest, PlacementAssignment, PlacementNodeSummary,
 };
 use crate::{MatrixMetaService, ObjectError};
 
@@ -255,56 +255,6 @@ impl MetaDirectory {
                 }) {
                     MetaCallOutcome::Answered(MetaReply::Plan(plan)) => Ok(plan),
                     outcome => Err(control_plane_error("plan a placement", outcome)),
-                }
-            }
-        }
-    }
-
-    pub fn commit_object_placement(
-        &mut self,
-        placement: CommittedPlacement,
-        expected_plan_checksum: &str,
-    ) -> Result<CommittedPlacement, ObjectError> {
-        match self {
-            MetaDirectory::InProcess(meta) => {
-                let committed = meta.commit_object_placement(
-                    placement.into_placement(),
-                    expected_plan_checksum,
-                )?;
-                Ok(CommittedPlacement::from_placement(&committed))
-            }
-            MetaDirectory::Remote(client) => {
-                match client.try_call(MetaRequest::CommitObjectPlacement {
-                    placement,
-                    expected_plan_checksum: expected_plan_checksum.to_string(),
-                }) {
-                    MetaCallOutcome::Answered(MetaReply::Placement(placement)) => Ok(placement),
-                    outcome => Err(control_plane_error("commit a placement", outcome)),
-                }
-            }
-        }
-    }
-
-    pub fn object_placement(
-        &mut self,
-        bucket: &str,
-        key: &str,
-    ) -> Result<CommittedPlacement, ObjectError> {
-        match self {
-            MetaDirectory::InProcess(meta) => {
-                let object_id = crate::cluster::meta_message::object_id(bucket, key);
-                let placement = meta.placements.get(&object_id).ok_or_else(|| {
-                    ObjectError::NotFound(format!("no placement is committed for {bucket}/{key}"))
-                })?;
-                Ok(CommittedPlacement::from_placement(placement))
-            }
-            MetaDirectory::Remote(client) => {
-                match client.try_call(MetaRequest::ReadObjectRootPlacement {
-                    bucket: bucket.to_string(),
-                    key: key.to_string(),
-                }) {
-                    MetaCallOutcome::Answered(MetaReply::Placement(placement)) => Ok(placement),
-                    outcome => Err(control_plane_error("read a placement", outcome)),
                 }
             }
         }
