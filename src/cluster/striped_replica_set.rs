@@ -11,7 +11,8 @@
 //! # Addressing
 //!
 //! Every member holds exactly one unit of each group, so member `r` stores group `g`'s unit at its
-//! own page offset `g * unit_bytes`: a member's page is dense, one unit per group, with no holes.
+//! own page offset `g * (unit_bytes + 8)`: a member's page is dense, one slot per group, with no
+//! holes. A slot is an 8-byte little-endian version and then the unit, written in one member call.
 //! Which unit that is rotates with the group ([`EcStripeLayout::replica_for`]).
 //!
 //! # What the caller owns
@@ -27,17 +28,26 @@
 //!   tolerates, so it is refused up front and nothing is sent.
 //! - A read survives one member being down, unreachable, restarted empty or returning short data.
 //!   Two lost units in one group are an error, never invented bytes.
-//! - Within one group, data units are written before the redundancy unit. A writer that dies in
-//!   between leaves that group's redundancy stale until the same write is repeated (a repeat is
-//!   idempotent: it recomputes the group from its data units). Reads that touch no lost unit never
-//!   read redundancy and are unaffected. There is no per-stripe version, so a corrupt byte on a
-//!   member that still answers is NOT detected here; the object's own digest is what catches it.
+//! - Within one group, data units are written before the redundancy unit, and every unit carries
+//!   the version of the write that stored it. A writer that dies in between leaves some units of
+//!   a group at the new version and some at the old one. A read never combines units of two
+//!   versions: it rebuilds from the units that share a version when enough of them do (two of
+//!   three), and otherwise refuses with an error rather than invent bytes. A repeat of the
+//!   interrupted write is idempotent and brings the group to one version again. A corrupt byte on
+//!   a member that still answers is NOT detected here; the object's own digest catches it.
+//!   A read of data units that agree never reads redundancy, so a stale redundancy unit is only
+//!   noticed by a read that needs it.
 //! - Pages only grow: `write` accepts an offset up to the current length, never past it.
 use super::client::{RemoteReplicaClient, ReplicaClientOptions};
 use crate::{reconstruct_stripe_unit, EcStripeLayout, ObjectError, PageId};
 
-/// Bytes of one member write or read. Well under the frame limit, so a long page is a few calls.
-const MEMBER_IO_BYTES: usize = 512 * 1024;
+/// The largest stripe unit. A member call carries at least one whole slot of it.
+const MAX_UNIT_BYTES: usize = 512 * 1024;
+/// Bytes of the version header in front of every unit a member stores.
+const VERSION_BYTES: usize = 8;
+/// Bytes of one member write or read. Well under the frame limit, so a long page is a few calls,
+/// and room for one whole slot (a version header and the largest unit).
+const MEMBER_IO_BYTES: usize = MAX_UNIT_BYTES + 8 * 1024;
 /// Groups decoded at a time while repairing, bounding the memory a repair holds.
 const REPAIR_GROUPS_PER_BATCH: u64 = 256;
 
@@ -61,6 +71,20 @@ pub struct StripedReplicaSet {
     members: Vec<Member>,
     options: ReplicaClientOptions,
     reconstructed_units: u64,
+    last_version: u64,
+}
+
+/// One decoded group: the real bytes of each data unit and the version the group was written at.
+struct DecodedGroup {
+    units: Vec<Vec<u8>>,
+    version: u64,
+}
+
+/// A slot read off a member: the version header split from the unit bytes.
+fn split_slot(slot: &[u8]) -> (u64, Vec<u8>) {
+    let mut version = [0u8; VERSION_BYTES];
+    version.copy_from_slice(&slot[..VERSION_BYTES]);
+    (u64::from_le_bytes(version), slot[VERSION_BYTES..].to_vec())
 }
 
 /// The redundancy unit of one group: XOR of its data units, as long as the first of them, because
@@ -97,9 +121,9 @@ impl StripedReplicaSet {
                 "XOR redundancy recovers exactly one lost unit per group, so exactly one redundancy unit is supported".into(),
             ));
         }
-        if unit_bytes > MEMBER_IO_BYTES {
+        if unit_bytes > MAX_UNIT_BYTES {
             return Err(ObjectError::InvalidArgument(format!(
-                "a stripe unit is at most {MEMBER_IO_BYTES} bytes"
+                "a stripe unit is at most {MAX_UNIT_BYTES} bytes"
             )));
         }
         let layout = EcStripeLayout::for_replicas(endpoints.len(), redundancy_units, unit_bytes)?;
@@ -117,6 +141,7 @@ impl StripedReplicaSet {
                 .collect(),
             options: options.clone(),
             reconstructed_units: 0,
+            last_version: 0,
         };
         for index in 0..set.members.len() {
             let _ = set.client(index);
@@ -188,7 +213,38 @@ impl StripedReplicaSet {
         logical_len.div_ceil(self.layout.group_data_bytes() as u64)
     }
 
-    /// The bytes of `member`'s page for groups `first..=last`, or `None` if the member cannot
+    /// Bytes member `member` stores for `group`: a version header, then its unit. A unit with no
+    /// bytes in this page has no slot at all.
+    fn slot_len(&self, member: usize, group: u64, logical_len: u64) -> usize {
+        match self.member_unit_len(member, group, logical_len) {
+            0 => 0,
+            len => VERSION_BYTES + len,
+        }
+    }
+
+    /// Where `group`'s slot starts on a member. Every group before the last is full, so this does
+    /// not depend on the page's length.
+    fn slot_start(&self, group: u64) -> u64 {
+        group * (self.layout.unit_bytes + VERSION_BYTES) as u64
+    }
+
+    /// The slot `member` holds for `group`, split into version and unit bytes, out of a buffer
+    /// fetched for groups starting at `first`. `None` if the member supplied nothing.
+    fn slot_of(
+        &self,
+        buffers: &[Option<Vec<u8>>],
+        first: u64,
+        member: usize,
+        group: u64,
+        logical_len: u64,
+    ) -> Option<(u64, Vec<u8>)> {
+        let buffer = buffers[member].as_ref()?;
+        let before: usize = (first..group).map(|g| self.slot_len(member, g, logical_len)).sum();
+        let len = self.slot_len(member, group, logical_len);
+        Some(split_slot(&buffer[before..before + len]))
+    }
+
+    /// The slots of `member`'s page for groups `first..=last`, or `None` if the member cannot
     /// supply every one of them: down, unreachable, never had the page, or short.
     fn fetch(
         &mut self,
@@ -198,11 +254,11 @@ impl StripedReplicaSet {
         last: u64,
         logical_len: u64,
     ) -> Option<Vec<u8>> {
-        let want: usize = (first..=last).map(|g| self.member_unit_len(member, g, logical_len)).sum();
+        let want: usize = (first..=last).map(|g| self.slot_len(member, g, logical_len)).sum();
         if want == 0 {
             return Some(Vec::new());
         }
-        let start = first * self.layout.unit_bytes as u64;
+        let start = self.slot_start(first);
         let mut out = Vec::with_capacity(want);
         while out.len() < want {
             let take = (want - out.len()).min(MEMBER_IO_BYTES);
@@ -222,7 +278,11 @@ impl StripedReplicaSet {
     /// Decode the data units of groups `first..=last`. `exclude` is treated as lost whether or
     /// not it answers, which is how a repair rebuilds from everyone else.
     ///
-    /// Returns, per group, the real bytes of each data unit.
+    /// Every unit carries the version of the write that stored it. A group whose units disagree
+    /// was left half written by a writer that died: the units that agree with at least as many
+    /// others as a rebuild needs are the group's state, and a unit at another version is treated
+    /// as lost and rebuilt from them. When no version has enough units to rebuild from, the group
+    /// is refused, never decoded from units of two different writes.
     fn decode_groups(
         &mut self,
         page: &PageId,
@@ -230,7 +290,7 @@ impl StripedReplicaSet {
         last: u64,
         logical_len: u64,
         exclude: Option<usize>,
-    ) -> Result<Vec<Vec<Vec<u8>>>, ObjectError> {
+    ) -> Result<Vec<DecodedGroup>, ObjectError> {
         let n = self.members.len();
         let k = self.layout.data_units;
         let unit_bytes = self.layout.unit_bytes;
@@ -254,7 +314,15 @@ impl StripedReplicaSet {
                     && (Some(m) == exclude || (fetched[m] && buffers[m].is_none()))
             })
         });
-        if any_lost {
+        // Data units written by different writes cannot be returned together: the redundancy
+        // unit says which of them is the group's state.
+        let torn = (first..=last).any(|g| {
+            let mut versions = (0..n)
+                .filter(|m| matches!(self.role(*m, g), Role::Data(_)) && self.slot_len(*m, g, logical_len) > 0)
+                .filter_map(|m| self.slot_of(&buffers, first, m, g, logical_len).map(|slot| slot.0));
+            versions.next().is_some_and(|head| versions.any(|version| version != head))
+        });
+        if any_lost || torn {
             for member in 0..n {
                 if !fetched[member] && Some(member) != exclude {
                     fetched[member] = true;
@@ -264,27 +332,74 @@ impl StripedReplicaSet {
         }
         let mut groups = Vec::with_capacity((last - first + 1) as usize);
         for group in first..=last {
-            let mut units: Vec<Option<Vec<u8>>> = vec![None; k];
-            let mut redundancy: Option<Vec<u8>> = None;
+            let mut data: Vec<Option<(u64, Vec<u8>)>> = vec![None; k];
+            let mut empty = vec![false; k];
+            let mut redundancy: Option<(u64, Vec<u8>)> = None;
+            // Units with no bytes carry no version and agree with any version.
+            let mut wild = 0usize;
             for member in 0..n {
                 let len = self.member_unit_len(member, group, logical_len);
-                let slice = buffers[member].as_ref().map(|buffer| {
-                    let before: usize = (first..group).map(|g| self.member_unit_len(member, g, logical_len)).sum();
-                    buffer[before..before + len].to_vec()
-                });
+                let slot = if len == 0 { None } else { self.slot_of(&buffers, first, member, group, logical_len) };
                 match self.role(member, group) {
-                    Role::Data(unit) => {
-                        // An empty unit has nothing to lose and nothing to fetch.
-                        units[unit] = if len == 0 { Some(Vec::new()) } else { slice };
+                    Role::Data(unit) if len == 0 => {
+                        empty[unit] = true;
+                        wild += 1;
                     }
-                    Role::Redundancy => {
-                        redundancy = slice.map(|mut bytes| {
-                            bytes.resize(unit_bytes, 0);
-                            bytes
-                        });
-                    }
+                    Role::Data(unit) => data[unit] = slot,
+                    Role::Redundancy if len == 0 => wild += 1,
+                    Role::Redundancy => redundancy = slot,
                 }
             }
+            let unavailable = (0..k).filter(|unit| data[*unit].is_none() && !empty[*unit]).count();
+            let versions: Vec<u64> = data.iter().flatten().map(|slot| slot.0).collect();
+            let agree = versions.windows(2).all(|pair| pair[0] == pair[1]);
+            let lost_message = || {
+                ObjectError::Corruption(format!(
+                    "group {group} of a striped page has lost more than one unit; one unit of redundancy recovers one"
+                ))
+            };
+            let version = if unavailable == 0 && agree {
+                versions.first().copied().unwrap_or(0)
+            } else {
+                let mut candidates = versions.clone();
+                candidates.extend(redundancy.iter().map(|slot| slot.0));
+                candidates.sort_unstable();
+                candidates.dedup();
+                let supported: Vec<u64> = candidates
+                    .into_iter()
+                    .filter(|version| {
+                        let held = data.iter().flatten().filter(|slot| slot.0 == *version).count()
+                            + redundancy.iter().filter(|slot| slot.0 == *version).count();
+                        held + wild >= k
+                    })
+                    .collect();
+                match supported.as_slice() {
+                    [version] => *version,
+                    _ if unavailable >= 2 || (unavailable >= 1 && redundancy.is_none()) => return Err(lost_message()),
+                    _ => {
+                        return Err(ObjectError::Corruption(format!(
+                            "group {group} of a striped page was left half written: its units are at different versions and no version has enough units to rebuild from"
+                        )))
+                    }
+                }
+            };
+            let mut units: Vec<Option<Vec<u8>>> = (0..k)
+                .map(|unit| {
+                    if empty[unit] {
+                        return Some(Vec::new());
+                    }
+                    match data[unit].take() {
+                        Some((held, bytes)) if held == version => Some(bytes),
+                        _ => None,
+                    }
+                })
+                .collect();
+            let redundancy = redundancy.and_then(|(held, mut bytes)| {
+                (held == version).then(|| {
+                    bytes.resize(unit_bytes, 0);
+                    bytes
+                })
+            });
             let missing: Vec<usize> = (0..k).filter(|unit| units[*unit].is_none()).collect();
             match (missing.len(), redundancy.as_ref()) {
                 (0, _) => {}
@@ -295,15 +410,22 @@ impl StripedReplicaSet {
                     units[missing[0]] = Some(rebuilt);
                     self.reconstructed_units += 1;
                 }
-                _ => {
-                    return Err(ObjectError::Corruption(format!(
-                        "group {group} of a striped page has lost more than one unit; one unit of redundancy recovers one"
-                    )))
-                }
+                _ => return Err(lost_message()),
             }
-            groups.push(units.into_iter().map(Option::unwrap_or_default).collect());
+            groups.push(DecodedGroup { units: units.into_iter().map(Option::unwrap_or_default).collect(), version });
         }
         Ok(groups)
+    }
+
+    /// A version no earlier write of this page has carried: later than `seen`, later than any this
+    /// set handed out, and later than the clock, so writers that never met still differ.
+    fn next_version(&mut self, seen: u64) -> u64 {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos() as u64);
+        let version = now.max(seen.saturating_add(1)).max(self.last_version.saturating_add(1));
+        self.last_version = version;
+        version
     }
 
     /// Read `length` bytes at `offset` of a page that is `logical_len` bytes long.
@@ -328,9 +450,9 @@ impl StripedReplicaSet {
         let (first, last) = (offset / group_bytes, (end - 1) / group_bytes);
         let groups = self.decode_groups(page, first, last, logical_len, None)?;
         let mut out = Vec::with_capacity(length as usize);
-        for (index, units) in groups.iter().enumerate() {
+        for (index, decoded) in groups.iter().enumerate() {
             let base = (first + index as u64) * group_bytes;
-            let joined: Vec<u8> = units.concat();
+            let joined: Vec<u8> = decoded.units.concat();
             let from = offset.saturating_sub(base) as usize;
             let to = (end - base).min(joined.len() as u64) as usize;
             out.extend_from_slice(&joined[from..to]);
@@ -379,9 +501,12 @@ impl StripedReplicaSet {
             stop > start && !(offset <= start && end >= stop)
         };
         let mut new_groups: Vec<Vec<Vec<u8>>> = Vec::with_capacity((last - first + 1) as usize);
+        let mut seen_version = 0u64;
         for group in first..=last {
             let mut units: Vec<Vec<u8>> = if needs_old(group) {
-                self.decode_groups(page, group, group, old_len, None)?.remove(0)
+                let decoded = self.decode_groups(page, group, group, old_len, None)?.remove(0);
+                seen_version = seen_version.max(decoded.version);
+                decoded.units
             } else {
                 vec![Vec::new(); k]
             };
@@ -402,6 +527,8 @@ impl StripedReplicaSet {
         }
         // One contiguous write per member covers every group of the span: each member holds
         // exactly one unit per group, so its units are adjacent in its own page.
+        // Every unit this write stores carries its version, in the same member write as the unit.
+        let version = self.next_version(seen_version).to_le_bytes();
         let n = self.members.len();
         let mut per_member: Vec<Vec<u8>> = vec![Vec::new(); n];
         for (index, units) in new_groups.iter().enumerate() {
@@ -409,12 +536,19 @@ impl StripedReplicaSet {
             let redundancy = redundancy_unit(units);
             for (member, buffer) in per_member.iter_mut().enumerate() {
                 match self.role(member, group) {
-                    Role::Data(unit) => buffer.extend_from_slice(&units[unit]),
-                    Role::Redundancy => buffer.extend_from_slice(&redundancy),
+                    Role::Data(unit) if units[unit].is_empty() => {}
+                    Role::Data(unit) => {
+                        buffer.extend_from_slice(&version);
+                        buffer.extend_from_slice(&units[unit]);
+                    }
+                    Role::Redundancy => {
+                        buffer.extend_from_slice(&version);
+                        buffer.extend_from_slice(&redundancy);
+                    }
                 }
             }
         }
-        let start = first * unit_bytes;
+        let start = self.slot_start(first);
         // Members that hold data in the span first, a redundancy-only member last.
         let (mut order, redundancy_only): (Vec<usize>, Vec<usize>) = (0..n)
             .partition(|member| (first..=last).any(|g| matches!(self.role(*member, g), Role::Data(_))));
@@ -426,9 +560,12 @@ impl StripedReplicaSet {
     }
 
     fn write_member(&mut self, member: usize, page: &PageId, start: u64, bytes: &[u8]) -> Result<(), ObjectError> {
+        // A call ends on a slot boundary, so a unit never reaches a member without its version.
+        let slot = self.layout.unit_bytes + VERSION_BYTES;
+        let call_bytes = MEMBER_IO_BYTES / slot * slot;
         let mut done = 0usize;
         while done < bytes.len() {
-            let take = (bytes.len() - done).min(MEMBER_IO_BYTES);
+            let take = (bytes.len() - done).min(call_bytes);
             let endpoint = self.members[member].endpoint.clone();
             let client = self.client(member).ok_or_else(|| {
                 ObjectError::PreconditionFailed(format!("striped member {endpoint} is not reachable"))
@@ -473,15 +610,22 @@ impl StripedReplicaSet {
             // rebuilt from the others, and `reconstructed_units` is the repair's cost.
             let decoded = self.decode_groups(page, group, last, logical_len, Some(member))?;
             let mut buffer = Vec::new();
-            for (index, units) in decoded.iter().enumerate() {
+            for (index, decoded) in decoded.iter().enumerate() {
+                // The repaired member rejoins at the version the others agree on.
+                let version = decoded.version.to_le_bytes();
                 match self.role(member, group + index as u64) {
-                    Role::Data(unit) => buffer.extend_from_slice(&units[unit]),
+                    Role::Data(unit) if decoded.units[unit].is_empty() => {}
+                    Role::Data(unit) => {
+                        buffer.extend_from_slice(&version);
+                        buffer.extend_from_slice(&decoded.units[unit]);
+                    }
                     Role::Redundancy => {
-                        buffer.extend_from_slice(&redundancy_unit(units));
+                        buffer.extend_from_slice(&version);
+                        buffer.extend_from_slice(&redundancy_unit(&decoded.units));
                     }
                 }
             }
-            self.write_member(member, page, group * self.layout.unit_bytes as u64, &buffer)?;
+            self.write_member(member, page, self.slot_start(group), &buffer)?;
             bytes_written += buffer.len() as u64;
             group = last + 1;
         }
