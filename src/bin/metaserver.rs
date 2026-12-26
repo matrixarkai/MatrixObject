@@ -20,6 +20,8 @@
 //!
 //! | variable | default | meaning |
 //! |---|---|---|
+//! | `MATRIXOBJECT_METASERVER_ERASURE_AUTO_RAISE` | `1` | the leader declares and raises the erasure-stripe feature bit (and no other) once every journal reader has declared it; `0` leaves the bit to an operator |
+//! | `MATRIXOBJECT_METASERVER_API_ENDPOINTS` | unset | comma-separated metadata API endpoints of every voter (one through seven). With it, this voter declares that it reads erasure-coded extents even while it is a follower; without it the declaration is made only while this voter leads. The leader raises the bit once every journal reader has declared it |
 //! | `MATRIXOBJECT_METASERVER_RAFT_CHECKPOINT_BYTES` | `67108864` | WAL checkpoint interval; 1024..134217728 bytes; any other value, `0` included, is refused. A WAL without checkpoints is never truncated and a voter refuses appends at 512 MiB |
 //! | `MATRIXOBJECT_NATIVE_TRACE_CHECKPOINTS` | unset | when set, emit checkpoint capture, preparation, and installation intervals to stderr for latency diagnosis |
 //! | `MATRIXOBJECT_METASERVER_MAX_OBJECTS` | `100000` | most objects the catalog may name before creating another is refused with `catalog full` (HTTP 507 at the gateway); 1..=100000, the ceiling the format allows. A tombstone counts: deleting an object keeps its slot. Enforced where the leader decides a publication, never at apply or restore |
@@ -99,6 +101,25 @@ const RAFT_CHECKPOINT_BYTES_RANGE: std::ops::RangeInclusive<usize> = 1024..=134_
 #[cfg(feature = "meta-server")]
 fn worker_threads_for_parallelism(parallelism: usize) -> usize {
     parallelism.clamp(4, 16)
+}
+
+/// Declare, for this voter, that its build reads erasure-coded extents, until the group records it.
+/// Retried every two seconds so that a group still electing its first leader is not an error.
+#[cfg(all(feature = "meta-server", feature = "metadata-consensus"))]
+fn declare_erasure_stripes(endpoints: Vec<String>, node_id: u64) {
+    use matrixobjectstore_rs::cluster::{ApiTlsConfig, MetaClientOptions, RemoteMetaClient};
+    use matrixobjectstore_rs::cluster_features::FEATURE_ERASURE_STRIPES;
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let options = MetaClientOptions { tls: ApiTlsConfig::from_env("MATRIXOBJECT_API").ok().flatten(), ..Default::default() };
+        let Ok(mut client) = RemoteMetaClient::connect_catalog(&endpoints, &options) else { continue };
+        let Ok(features) = client.read_cluster_features() else { continue };
+        let own = features.declared.get(&node_id).copied().unwrap_or(0);
+        if own & FEATURE_ERASURE_STRIPES != 0 {
+            return;
+        }
+        let _ = client.declare_voter_features(node_id, own | FEATURE_ERASURE_STRIPES);
+    }
 }
 
 #[cfg(feature = "meta-server")]
@@ -438,6 +459,9 @@ fn main() {
             if env_usize("MATRIXOBJECT_METASERVER_LEADER_LIVENESS", 1) == 0 {
                 server.leader_liveness(false);
             }
+            if env_usize("MATRIXOBJECT_METASERVER_ERASURE_AUTO_RAISE", 1) == 0 {
+                server.erasure_auto_raise(false);
+            }
             if env_usize("MATRIXOBJECT_METASERVER_SUPPRESS_UNCHANGED_REPORTS", 1) == 0 {
                 server.suppress_unchanged_reports(false);
             }
@@ -456,6 +480,23 @@ fn main() {
                 }
             };
             storage = "raft";
+            // A follower cannot propose, so it states what its build reads through the metadata
+            // API, which reaches the leader. The leader declares for itself without this.
+            if env_usize("MATRIXOBJECT_METASERVER_ERASURE_AUTO_RAISE", 1) != 0 {
+              if let Ok(raw) = std::env::var("MATRIXOBJECT_METASERVER_API_ENDPOINTS") {
+                let endpoints: Vec<String> = raw
+                    .split(',')
+                    .map(|endpoint| endpoint.trim().to_string())
+                    .filter(|endpoint| !endpoint.is_empty())
+                    .collect();
+                let node_id = env_usize("MATRIXOBJECT_METASERVER_RAFT_NODE_ID", 0) as u64;
+                if endpoints.is_empty() || endpoints.len() > 7 || node_id == 0 {
+                    eprintln!("invalid MATRIXOBJECT_METASERVER_API_ENDPOINTS: one through seven endpoints and a Raft node id are required");
+                    std::process::exit(2);
+                }
+                std::thread::spawn(move || declare_erasure_stripes(endpoints, node_id));
+              }
+            }
         }
     }
 

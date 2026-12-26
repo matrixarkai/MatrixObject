@@ -277,6 +277,9 @@ impl RemoteMetaClient {
         self.check_operation_deadline().map_err(before)?;
         expected.validate().map_err(before)?;
         let invalid = |message: &str| before(ObjectError::InvalidArgument(message.into()));
+        if expected.has_erasure_coded_extent() {
+            return Err(invalid("an erasure-coded object is not overwritten as copies"));
+        }
         if expected.deleted || expected.kind != crate::chunk_manifest::CHUNK_KIND_PAGED
             || expected.page_bytes != options.page_bytes as u64
             || expected.length > options.max_object_bytes as u64
@@ -409,6 +412,9 @@ impl RemoteMetaClient {
         expected.validate().map_err(before)?;
         if expected.deleted || expected.kind != crate::chunk_manifest::CHUNK_KIND_PAGED {
             return Err(before(ObjectError::InvalidArgument("only a live paged chunk object is appended to".into())));
+        }
+        if expected.has_erasure_coded_extent() {
+            return Err(before(ObjectError::InvalidArgument("an erasure-coded object is not appended to as copies".into())));
         }
         if data.is_empty() {
             return Err(before(ObjectError::InvalidArgument("an append needs at least one byte".into())));

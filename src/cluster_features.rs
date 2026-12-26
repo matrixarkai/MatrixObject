@@ -46,6 +46,11 @@ pub const FEATURE_NATIVE_OBJECT_NAMES: u64 = 1 << 17;
 pub const FEATURE_NATIVE_PARTIAL_PUBLICATION_RECEIPTS: u64 = 1 << 18;
 /// Reader support for authenticated tenant ownership of durable native stages.
 pub const FEATURE_NATIVE_TENANT_STAGES: u64 = 1 << 19;
+/// Readers understand erasure-coded paged extents (`CHUNK_FLAG_ERASURE_CODED`). A publication that
+/// names one is refused until the group has raised this bit. The metadata leader raises it by
+/// itself once every journal reader has declared it (see `erasure_feature`); no other bit is
+/// raised that way.
+pub const FEATURE_ERASURE_STRIPES: u64 = 1 << 20;
 const NATIVE_EXTENSION_FEATURES: u64 = FEATURE_NATIVE_PARTIAL_REPLACEMENT
     | FEATURE_NATIVE_OBJECT_NAMES | FEATURE_NATIVE_PARTIAL_PUBLICATION_RECEIPTS | FEATURE_NATIVE_TENANT_STAGES;
 /// Every bit this build knows how to read.
@@ -53,7 +58,7 @@ pub const SUPPORTED_FEATURES: u64 =
     FEATURE_CHUNK_MANIFEST
         | FEATURE_LOG_CHUNK_LEASES | FEATURE_FORGET_PREFIX
         | FEATURE_GATEWAY_RESERVED_MASK | FEATURE_UNIFIED_LOG_WRITERS
-        | FEATURE_NATIVE_OBJECT_STATE | NATIVE_EXTENSION_FEATURES;
+        | FEATURE_NATIVE_OBJECT_STATE | NATIVE_EXTENSION_FEATURES | FEATURE_ERASURE_STRIPES;
 
 /// Most voters a declaration table holds.
 pub const MAX_DECLARED_VOTERS: usize = 1024;

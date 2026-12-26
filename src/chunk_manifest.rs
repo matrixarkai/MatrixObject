@@ -46,6 +46,29 @@ pub const CHUNK_FLAG_SEALED: u32 = 1;
 pub const CHUNK_FLAG_TAIL: u32 = 2;
 /// `footer_sha256` is recorded (a sealed log chunk).
 pub const CHUNK_FLAG_FOOTER_SHA256: u32 = 4;
+/// A paged extent whose pages are erasure-coded across the three members of its group: each
+/// member holds a different unit of every stripe group (two data units and one XOR redundancy
+/// unit), not a copy of the page. Valid only together with `CHUNK_FLAG_SEALED`, and only with a
+/// stripe unit recorded in bits 8..16 (see [`erasure_flags`]). `length`, `digest` and the page
+/// arithmetic are those of the logical page, exactly as for a replicated extent.
+pub const CHUNK_FLAG_ERASURE_CODED: u32 = 8;
+/// Members of an erasure-coded group: two data units and one redundancy unit per stripe group.
+pub const ERASURE_MEMBERS: usize = 3;
+/// Data units per stripe group of an erasure-coded extent.
+pub const ERASURE_DATA_UNITS: u64 = 2;
+const ERASURE_UNIT_SHIFT_AT: u32 = 8;
+const ERASURE_UNIT_MASK: u32 = 0xff << ERASURE_UNIT_SHIFT_AT;
+/// Smallest and largest stripe unit, as powers of two.
+const ERASURE_UNIT_SHIFTS: std::ops::RangeInclusive<u32> = 9..=19;
+
+/// The `flags` of an erasure-coded paged extent whose stripe unit is `unit_bytes`. `None` unless
+/// `unit_bytes` is a power of two from 512 B to 512 KiB.
+pub fn erasure_flags(unit_bytes: u64) -> Option<u32> {
+    if !unit_bytes.is_power_of_two() || !ERASURE_UNIT_SHIFTS.contains(&unit_bytes.trailing_zeros()) {
+        return None;
+    }
+    Some(CHUNK_FLAG_SEALED | CHUNK_FLAG_ERASURE_CODED | (unit_bytes.trailing_zeros() << ERASURE_UNIT_SHIFT_AT))
+}
 
 #[derive(Clone, PartialEq, Eq, Message)]
 pub struct ChunkExtent {
@@ -84,6 +107,18 @@ pub struct ChunkExtent {
 }
 
 impl ChunkExtent {
+    /// Whether the extent's pages are erasure-coded rather than copied to every member.
+    pub fn is_erasure_coded(&self) -> bool {
+        self.flags & CHUNK_FLAG_ERASURE_CODED != 0
+    }
+
+    /// The stripe unit of an erasure-coded extent, in bytes; `None` for a replicated one.
+    pub fn erasure_unit_bytes(&self) -> Option<u64> {
+        let shift = (self.flags & ERASURE_UNIT_MASK) >> ERASURE_UNIT_SHIFT_AT;
+        // an extent that was never validated may carry any shift: no panic, just no unit
+        (self.is_erasure_coded() && ERASURE_UNIT_SHIFTS.contains(&shift)).then(|| 1u64 << shift)
+    }
+
     /// The pages of the allocation this paged extent covers: the first page index and the count.
     pub fn pages(&self, page_bytes: u64) -> Result<(u64, u64), ObjectError> {
         if self.kind != CHUNK_KIND_PAGED || page_bytes == 0 || self.chunk_offset % page_bytes != 0 {
@@ -294,12 +329,25 @@ fn stored_pages(extent: &ChunkExtent, page_bytes: u64) -> Option<(u64, u64)> {
 fn paged_extent_ok(extent: &ChunkExtent, page_bytes: u64) -> bool {
     let Some((first, stored)) = stored_pages(extent, page_bytes) else { return false };
     extent.length != 0
-        && extent.flags == CHUNK_FLAG_SEALED
+        && paged_flags_ok(extent.flags, page_bytes)
         && extent.footer_crc == 0
         && extent.footer_sha256.is_empty()
         && extent.digest.len() == 32
         && extent.chunk_offset % page_bytes == 0
         && first.checked_add(stored).is_some_and(|end| end <= PAGES_PER_ALLOCATION)
+}
+
+/// A paged extent is sealed; it may also be erasure-coded, in which case the flags carry a valid
+/// stripe unit and the page holds a whole number of stripe groups (so a page is never split
+/// across a group boundary).
+fn paged_flags_ok(flags: u32, page_bytes: u64) -> bool {
+    if flags == CHUNK_FLAG_SEALED {
+        return true;
+    }
+    let shift = (flags & ERASURE_UNIT_MASK) >> ERASURE_UNIT_SHIFT_AT;
+    flags & !(ERASURE_UNIT_MASK) == CHUNK_FLAG_SEALED | CHUNK_FLAG_ERASURE_CODED
+        && ERASURE_UNIT_SHIFTS.contains(&shift)
+        && page_bytes % (ERASURE_DATA_UNITS << shift) == 0
 }
 
 fn log_extent_ok(extent: &ChunkExtent, is_last: bool) -> bool {
@@ -319,6 +367,11 @@ fn log_extent_ok(extent: &ChunkExtent, is_last: bool) -> bool {
 }
 
 impl ChunkManifest {
+    /// Whether any extent is erasure-coded.
+    pub fn has_erasure_coded_extent(&self) -> bool {
+        self.extents.iter().any(ChunkExtent::is_erasure_coded)
+    }
+
     fn carries_attributes(&self) -> bool {
         !self.content_type.is_empty()
             || !self.user_metadata.is_empty()
