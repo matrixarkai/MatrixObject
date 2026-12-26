@@ -7,7 +7,11 @@ permissions:
 jobs:
   compare:
     runs-on: ubuntu-22.04
-    timeout-minutes: 120
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        order: [0, 1]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -21,6 +25,7 @@ jobs:
       - name: Compare the gateway allocation paths
         shell: bash
         env:
+          BENCHMARK_ORDER: ${{ matrix.order }}
           MO_SERVER_CPUSET: '0,1'
           MO_CLIENT_CPUSET: '2'
           MO_PRESSURE_CPUSET: '3'
@@ -53,10 +58,10 @@ jobs:
           ) 2>&1 | tee "$out/candidate-startup.log"
           sudo env MO_RESULTS_DIR="$out" MO_CLIENT_CPUSET="$MO_CLIENT_CPUSET" MO_PRESSURE_CPUSET="$MO_PRESSURE_CPUSET" \
             bash "$bench/mo-run-gateway-put-ab-pressure.sh" "$bench" \
-            --corpora 128 16384 65536 --samples 2048 --repeats 2 | tee "$out/summary.txt"
+            --corpora 128 16384 65536 --samples 2048 --repeats 1 --first-repeat "$BENCHMARK_ORDER" | tee "$out/summary.txt"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: gateway-put-latency
+          name: gateway-put-latency-order-${{ matrix.order }}
           path: ${{ runner.temp }}/gateway-put-latency
           if-no-files-found: warn
