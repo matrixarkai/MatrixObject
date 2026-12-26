@@ -53,7 +53,7 @@ keyring = $lab/mgr/keyring
 
 [client.rgw.parity]
 keyring = $lab/rgw.keyring
-rgw frontends = beast endpoint=127.0.0.1:$rgw_port
+rgw frontends = beast endpoint=127.0.0.1:$rgw_port tcp_nodelay=1
 EOF
 
 ceph() { timeout 15 /usr/bin/ceph -c "$conf" -n client.admin -k "$admin" "$@"; }
