@@ -17,11 +17,12 @@ cleanup() {
         kill "$pressure_pid" 2>/dev/null || true
         wait "$pressure_pid" 2>/dev/null || true
     fi
-    if [[ -n "${MO_RESULTS_DIR:-}" && -f "$observations/pressure.tsv" ]]; then
-        install -m 0644 "/pressure.tsv" "/.pressure.tsv"
-        chmod a+r ""
+    if [[ -n "${MO_RESULTS_DIR:-}" ]]; then
+        chmod a+r "$log"
+        if [[ -f "$observations/pressure.tsv" ]]; then
+            install -m 0644 "$observations/pressure.tsv" "$MO_RESULTS_DIR/$(basename "$log" .jsonl).pressure.tsv"
+        fi
     fi
-    if [[ -n "" ]]; then chmod a+r "" ""/*.pressure.tsv 2>/dev/null || true; fi
     if mountpoint -q "$disk/mount"; then umount "$disk/mount"; fi
 }
 trap cleanup EXIT
