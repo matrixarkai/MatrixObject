@@ -130,6 +130,10 @@ and the digest are those of the page, as for a replicated extent.
   except that naming a different coding is refused, as is a range that spans extents of different
   coding. The bytes around the range are read back (rebuilding a down member if need be) and rewritten
   with it. The replaced pages are not freed by this change.
+- **Freeing pages.** The pages an overwrite replaces and the pages of a deleted object are freed by the
+  ordinary reclaim sweep, on all three members. A page whose members hold different bytes by design has
+  no quorum head to discard against, so the sweep discards each member's first-write copy on its own;
+  a member that cannot be reached makes the sweep report an error for that page and try again later.
 - **Appending.** An append writes new extents after the last one, onto fresh pages, and publishes
   them one generation later; the extents already there are reused. The new extents keep the coding of
   the object (the stripe unit its extents share, or copies). Naming a different coding in

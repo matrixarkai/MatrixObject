@@ -2208,6 +2208,46 @@ impl RemoteReplicaSet {
         crate::cluster::placement::vote_heads(answered, read_quorum)
     }
 
+    /// Free a page whose members do not hold the same bytes, such as an erasure-coded page that
+    /// keeps one stripe unit on each member, so there is no quorum head to discard against.
+    ///
+    /// Every member is asked first, and nothing is discarded unless every member answered: a member
+    /// that cannot be reached is an error, so the caller tries again later and no member has lost
+    /// its copy while another has not been looked at.
+    ///
+    /// Nothing is discarded either unless EVERY member holds the page at `first_sequence`, each with
+    /// bytes in it: a writer fills its members one after another, so a page that is missing from a
+    /// member, or already past its first write there, may belong to a writer that is still at work,
+    /// and it is left alone (`Ok(false)`) for a later sweep. Each member's discard is then made only
+    /// if that member is still at `first_sequence` when it arrives. Returns whether anything was
+    /// discarded.
+    pub fn discard_first_write_on_each_member(
+        &mut self,
+        page_id: &PageId,
+        first_sequence: u64,
+    ) -> Result<bool, ObjectError> {
+        self.reconnect_failed();
+        let mut heads = Vec::with_capacity(self.replicas.len());
+        for replica in &mut self.replicas {
+            heads.push(match replica.head_chunk(page_id) {
+                Ok(head) => Some(head),
+                Err(ObjectError::NotFound(_)) => None,
+                Err(error) => return Err(error),
+            });
+        }
+        let all_at_first_write = heads
+            .iter()
+            .all(|head| head.as_ref().is_some_and(|head| head.write_sequence == first_sequence && head.logical_length != 0));
+        if !all_at_first_write {
+            return Ok(false);
+        }
+        for (replica, head) in self.replicas.iter_mut().zip(heads) {
+            let Some(head) = head else { continue };
+            replica.discard_chunk_if_sequence(page_id, 0, head.logical_length, first_sequence)?;
+        }
+        Ok(true)
+    }
+
     /// Repair one existing page from max(read_quorum, write_quorum) validated copies.
     /// Does not delete pages, retry uncertain commits, or run in the background.
     /// The report describes the selected state, not a cross-node transaction.
