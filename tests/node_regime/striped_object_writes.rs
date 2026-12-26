@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
-//! A new object is written as erasure-coded stripes across the three members of its group and
-//! published with the erasure-stripe bit raised; it is then read whole, with a member down, and
-//! after every member restarts. Overwrite and append of such an object stay refused.
+//! Objects written erasure-coded across the three members of their group: a new object, then range
+//! overwrites of it. Each is published with the erasure-stripe bit raised, read whole, read with a
+//! member down, and read after every member restarts. Append of such an object stays refused.
 use super::*;
 use matrixobjectstore_rs::cluster::{
     ChunkGroupCatalog, ChunkGroupConfig, ChunkGroupIdentity, ObjectWriteOptions, ReplicaClientOptions,
@@ -16,73 +16,124 @@ fn bytes(length: usize, salt: usize) -> Vec<u8> {
     (0..length).map(|index| (index * 31 + salt) as u8).collect()
 }
 
-#[test]
-fn a_new_object_is_written_erasure_coded_published_and_read_back_degraded() {
-    // the leader raises the bit by itself once every voter declares it
-    ERASURE_AUTO_RAISE.with(|flag| flag.set(1));
-    let reservations: Vec<_> = (0..3).map(|_| TcpListener::bind("127.0.0.1:0").unwrap()).collect();
-    let endpoints: Vec<String> =
-        reservations.iter().map(|listener| listener.local_addr().unwrap().to_string()).collect();
-    let members: Vec<String> = (1..=3).map(|id| format!("stripe-{id}")).collect();
-    let catalog = ChunkGroupCatalog::new(vec![ChunkGroupConfig {
-        placement_id: "stripe-group".into(),
-        failure_domain: "rack-a".into(),
-        identity: Some(ChunkGroupIdentity {
-            version: 3,
-            group_id: 1,
-            node_id: 1,
-            capacity_bytes: 1 << 28,
-            max_pages: 4096,
-            voters: vec![1, 2, 3],
-            peer_endpoints: Vec::new(),
-            bootstrap_voters: Vec::new(),
-            bootstrap_id: 0,
-        }),
-        api_endpoints: endpoints.clone(),
-        member_ids: members.clone(),
-    }])
-    .unwrap();
-    let metadata = Group::with_catalog(None, None, Some(catalog.to_bytes().unwrap()));
-    ERASURE_AUTO_RAISE.with(|flag| flag.set(0));
-    let journals: Vec<_> = (0..3).map(|index| metadata.root.join(format!("stripe-{index}.log"))).collect();
-    drop(reservations);
-    let start = |index: usize| {
+/// A metadata group with the erasure-stripe bit raised and three chunk servers forming one group.
+struct Cluster {
+    metadata: Group,
+    endpoints: Vec<String>,
+    journals: Vec<std::path::PathBuf>,
+    chunks: Vec<Option<NodeProcess>>,
+    client: RemoteMetaClient,
+    replica: ReplicaClientOptions,
+}
+
+impl Cluster {
+    fn new() -> Self {
+        // the leader raises the bit by itself once every voter declares it
+        ERASURE_AUTO_RAISE.with(|flag| flag.set(1));
+        let reservations: Vec<_> = (0..3).map(|_| TcpListener::bind("127.0.0.1:0").unwrap()).collect();
+        let endpoints: Vec<String> =
+            reservations.iter().map(|listener| listener.local_addr().unwrap().to_string()).collect();
+        let members: Vec<String> = (1..=3).map(|id| format!("stripe-{id}")).collect();
+        let catalog = ChunkGroupCatalog::new(vec![ChunkGroupConfig {
+            placement_id: "stripe-group".into(),
+            failure_domain: "rack-a".into(),
+            identity: Some(ChunkGroupIdentity {
+                version: 3,
+                group_id: 1,
+                node_id: 1,
+                capacity_bytes: 1 << 28,
+                max_pages: 4096,
+                voters: vec![1, 2, 3],
+                peer_endpoints: Vec::new(),
+                bootstrap_voters: Vec::new(),
+                bootstrap_id: 0,
+            }),
+            api_endpoints: endpoints.clone(),
+            member_ids: members.clone(),
+        }])
+        .unwrap();
+        let metadata = Group::with_catalog(None, None, Some(catalog.to_bytes().unwrap()));
+        ERASURE_AUTO_RAISE.with(|flag| flag.set(0));
+        let journals: Vec<_> = (0..3).map(|index| metadata.root.join(format!("stripe-{index}.log"))).collect();
+        drop(reservations);
+        let mut cluster = Self {
+            client: metadata.client(metadata.leader()),
+            metadata,
+            endpoints,
+            journals,
+            chunks: Vec::new(),
+            replica: ReplicaClientOptions {
+                read_timeout: Duration::from_secs(10),
+                write_timeout: Duration::from_secs(10),
+                connect_timeout: Duration::from_millis(500),
+                ..Default::default()
+            },
+        };
+        cluster.chunks = (0..3).map(|index| Some(cluster.start(index))).collect();
+        for member in &members {
+            cluster.client.heartbeat_placement_node(member, 0, 1 << 28, false, true, wall_ms()).unwrap();
+        }
+        wait_for_bit(&cluster.metadata, 1 << 20, Duration::from_secs(40));
+        cluster
+    }
+
+    fn start(&self, index: usize) -> NodeProcess {
         processes::start(
             env!("CARGO_BIN_EXE_chunkserver"),
-            &[("MATRIXOBJECT_REPLICA_ADDR", &endpoints[index]), ("MATRIXOBJECT_REPLICA_JOURNAL", journals[index].to_str().unwrap())],
+            &[
+                ("MATRIXOBJECT_REPLICA_ADDR", &self.endpoints[index]),
+                ("MATRIXOBJECT_REPLICA_JOURNAL", self.journals[index].to_str().unwrap()),
+            ],
         )
-    };
-    let mut chunks: Vec<Option<NodeProcess>> = (0..3).map(|index| Some(start(index))).collect();
-    let mut client = metadata.client(metadata.leader());
-    for member in &members {
-        client.heartbeat_placement_node(member, 0, 1 << 28, false, true, wall_ms()).unwrap();
     }
-    wait_for_bit(&metadata, 1 << 20, Duration::from_secs(40));
 
-    let replica = ReplicaClientOptions {
-        read_timeout: Duration::from_secs(10),
-        write_timeout: Duration::from_secs(10),
-        connect_timeout: Duration::from_millis(500),
-        ..Default::default()
-    };
-    let coded = ObjectWriteOptions {
-        page_bytes: PAGE,
-        target_groups: 1,
-        erasure_unit_bytes: Some(UNIT),
-        replica: replica.clone(),
-        ..Default::default()
-    };
+    fn restart_all(&mut self) {
+        for chunk in &mut self.chunks {
+            drop(chunk.take());
+        }
+        for index in 0..3 {
+            self.chunks[index] = Some(self.start(index));
+        }
+    }
+
+    fn options(&self, unit: Option<usize>) -> ObjectWriteOptions {
+        ObjectWriteOptions {
+            page_bytes: PAGE,
+            target_groups: 1,
+            erasure_unit_bytes: unit,
+            replica: self.replica.clone(),
+            ..Default::default()
+        }
+    }
+
+    /// The object as stored: whole, with a member down, and after every member restarts.
+    fn assert_reads(&mut self, key: &str, expected: &[u8]) {
+        let options = self.options(None);
+        assert_eq!(self.client.read_chunk_object("chunk", key, &options).unwrap().1, expected);
+        drop(self.chunks[2].take());
+        assert_eq!(self.client.read_chunk_object("chunk", key, &options).unwrap().1, expected, "one member down");
+        self.restart_all();
+        assert_eq!(self.client.read_chunk_object("chunk", key, &options).unwrap().1, expected, "after a restart");
+    }
+}
+
+#[test]
+fn a_new_object_is_written_erasure_coded_published_and_read_back_degraded() {
+    let mut cluster = Cluster::new();
+    let coded = cluster.options(Some(UNIT));
     let stripe = 4 * PAGE as u64;
     let object = bytes(2 * PAGE + 777, 5);
-    let manifest = client.write_chunk_object("chunk", "coded", None, &object, &coded, stripe).unwrap();
+    let manifest = cluster.client.write_chunk_object("chunk", "coded", None, &object, &coded, stripe).unwrap();
     assert!(manifest.has_erasure_coded_extent());
     assert!(manifest.extents.iter().all(|extent| extent.erasure_unit_bytes() == Some(UNIT as u64)));
 
     // the member pages are the layout's 1.5x, never three copies
-    let stored: u64 = endpoints
+    let stored: u64 = cluster
+        .endpoints
         .iter()
         .map(|endpoint| {
-            let mut member = matrixobjectstore_rs::cluster::RemoteReplicaClient::connect(endpoint, &replica).unwrap();
+            let mut member =
+                matrixobjectstore_rs::cluster::RemoteReplicaClient::connect(endpoint, &cluster.replica).unwrap();
             let extent = &manifest.extents[0];
             let chunk = matrixobjectstore_rs::ChunkId::new(extent.volume_id, extent.chunk_id).unwrap();
             (0..4)
@@ -96,28 +147,54 @@ fn a_new_object_is_written_erasure_coded_published_and_read_back_degraded() {
         })
         .sum();
     assert!(stored < 2 * (object.len() as u64 + 128), "members hold {stored} bytes for {} object bytes", object.len());
+    cluster.assert_reads("coded", &object);
 
-    // read it back from the catalog: whole, then with a member down
-    let (published, whole) = client.read_chunk_object("chunk", "coded", &coded).unwrap();
-    assert_eq!(published.generation, manifest.generation);
-    assert_eq!(whole, object);
-    drop(chunks[2].take());
-    assert_eq!(client.read_chunk_object("chunk", "coded", &coded).unwrap().1, object);
-
-    // restart every member from its journal
-    drop(chunks[0].take());
-    drop(chunks[1].take());
-    for index in 0..3 {
-        chunks[index] = Some(start(index));
-    }
-    assert_eq!(client.read_chunk_object("chunk", "coded", &coded).unwrap().1, object);
-
-    // overwrite and append stay refused, with the object untouched
-    let copies = ObjectWriteOptions { erasure_unit_bytes: None, ..coded.clone() };
-    assert!(client.overwrite_chunk_object_range(&manifest, 0, b"patch", &copies).is_err());
-    assert!(client.append_chunk_object(&manifest, b"more", &copies, stripe).is_err());
-    assert!(client.append_chunk_object(&manifest, b"more", &coded, stripe).is_err());
-    let refused = client.overwrite_chunk_object_range(&manifest, 0, b"patch", &coded).unwrap_err();
+    // append stays refused, with and without the option, and the object is untouched
+    let copies = cluster.options(None);
+    assert!(cluster.client.append_chunk_object(&manifest, b"more", &copies, stripe).is_err());
+    assert!(cluster.client.append_chunk_object(&manifest, b"more", &coded, stripe).is_err());
+    let refused = cluster.client.append_chunk_object(&manifest, b"more", &coded, stripe).unwrap_err();
     assert!(matches!(refused.into_error(), ObjectError::InvalidArgument(_)));
-    assert_eq!(client.read_chunk_object("chunk", "coded", &coded).unwrap().1, object);
+    assert_eq!(cluster.client.read_chunk_object("chunk", "coded", &copies).unwrap().1, object);
+}
+
+#[test]
+fn a_range_overwrite_of_an_erasure_coded_object_keeps_its_coding_and_reads_back_degraded() {
+    let mut cluster = Cluster::new();
+    let coded = cluster.options(Some(UNIT));
+    let copies = cluster.options(None);
+    // one extent per page, so an overwrite touches some extents and leaves the others as they were
+    let mut model = bytes(3 * PAGE, 9);
+    let first = cluster.client.write_chunk_object("chunk", "over", None, &model, &coded, PAGE as u64).unwrap();
+    assert_eq!(first.extents.len(), 3);
+
+    // a range inside the middle extent only
+    let patch = bytes(900, 77);
+    let second = cluster.client.overwrite_chunk_object_range(&first, PAGE as u64 + 100, &patch, &coded).unwrap();
+    model[PAGE + 100..PAGE + 1000].copy_from_slice(&patch);
+    assert_eq!(second.generation, first.generation + 1);
+    assert_eq!(second.extents[0], first.extents[0], "an untouched extent is reused");
+    assert_eq!(second.extents[2], first.extents[2], "an untouched extent is reused");
+    assert_ne!(second.extents[1], first.extents[1]);
+    assert!(second.extents.iter().all(|extent| extent.erasure_unit_bytes() == Some(UNIT as u64)));
+
+    // a range across two extents, written with the default (no) option: the coding is the object's
+    let patch = bytes(1500, 3);
+    let third = cluster.client.overwrite_chunk_object_range(&second, 2 * PAGE as u64 - 700, &patch, &copies).unwrap();
+    model[2 * PAGE - 700..2 * PAGE + 800].copy_from_slice(&patch);
+    assert_eq!(third.generation, second.generation + 1);
+    assert_eq!(third.extents[0], second.extents[0]);
+    assert!(third.extents.iter().all(|extent| extent.erasure_unit_bytes() == Some(UNIT as u64)));
+    cluster.assert_reads("over", &model);
+
+    // an object of copies is not turned into stripes by an overwrite, and stays readable
+    let plain = bytes(2 * PAGE, 4);
+    let stored = cluster.client.write_chunk_object("chunk", "plain", None, &plain, &copies, PAGE as u64).unwrap();
+    assert!(!stored.has_erasure_coded_extent());
+    assert!(cluster.client.overwrite_chunk_object_range(&stored, 0, b"patch", &coded).is_err());
+    let kept = cluster.client.overwrite_chunk_object_range(&stored, 0, b"patch", &copies).unwrap();
+    assert!(!kept.has_erasure_coded_extent());
+    let mut expected = plain;
+    expected[..5].copy_from_slice(b"patch");
+    assert_eq!(cluster.client.read_chunk_object("chunk", "plain", &copies).unwrap().1, expected);
 }
