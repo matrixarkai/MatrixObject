@@ -1,0 +1,64 @@
+name: MatrixObject gateway GET pressure
+on:
+  push:
+    branches: [bench/gateway-get-pressure]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - name: Install benchmark dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends protobuf-compiler python3-boto3
+      - name: Compare two gateways against shared storage
+        shell: bash
+        env:
+          MO_SERVER_CPUSET: '0,1'
+          MO_CLIENT_CPUSET: '2'
+          MO_PRESSURE_CPUSET: '3'
+          GET_BASELINE: cb0e89cf820bfce5333533f71470e384f07aa74f
+          MAX_PAGES: '1048576'
+        run: |
+          set -euo pipefail
+          bench="$GITHUB_WORKSPACE/scripts/ceph-s3-benchmark"
+          out="$RUNNER_TEMP/gateway-get-latency"
+          mkdir -p "$out"
+          {
+            printf 'baseline %s\ncandidate %s\n' "$GET_BASELINE" "$(git rev-parse HEAD)"
+            uname -sr
+            nproc
+            df -h /var/tmp
+          } > "$out/environment.txt"
+          /usr/bin/python3 -m py_compile "$bench/"*.py
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/bench-target"
+          git worktree add --detach "$RUNNER_TEMP/get-baseline-source" "$GET_BASELINE"
+          (cd "$RUNNER_TEMP/get-baseline-source" && cargo build --release --locked --all-features --bin object_server) \
+            2>&1 | tee "$out/baseline-build.log"
+          cp "$CARGO_TARGET_DIR/release/object_server" "$RUNNER_TEMP/baseline-object-server"
+          bash "$bench/mo-matrixobject-ceph-lab.sh" 2>&1 | tee "$out/candidate-startup.log"
+          taskset -c "$MO_SERVER_CPUSET" env MATRIXOBJECT_HTTP_ADDR=127.0.0.1:18420 MATRIXOBJECT_BUCKET=temporalstore \
+            MATRIXOBJECT_THREADS=8 MATRIXOBJECT_CLUSTER_META=127.0.0.1:18404,127.0.0.1:18405,127.0.0.1:18406 \
+            MATRIXOBJECT_CLUSTER_META_GROUP=1 "$RUNNER_TEMP/baseline-object-server" >"$out/baseline-server.log" 2>&1 &
+          baseline=$!
+          trap 'kill "$baseline" 2>/dev/null || true' EXIT
+          curl --retry 15 --retry-connrefused -fsS --max-time 3 http://127.0.0.1:18420/healthz
+          run_id=$(tr -d '-' </proc/sys/kernel/random/uuid | cut -c1-10)
+          taskset -c "$MO_CLIENT_CPUSET" /usr/bin/python3 "$bench/mo-gateway-get-seed.py" "$run_id" 128 16384 65536 \
+            | tee "$out/prefill.jsonl"
+          sudo env MO_RESULTS_DIR="$out" MO_CLIENT_CPUSET="$MO_CLIENT_CPUSET" MO_PRESSURE_CPUSET="$MO_PRESSURE_CPUSET" \
+            bash "$bench/mo-run-gateway-get-ab-pressure.sh" "$bench" --run-id "$run_id" \
+            --baseline http://127.0.0.1:18420 --candidate http://127.0.0.1:18410 --samples 8192 --repeats 4 | tee "$out/summary.txt"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: gateway-get-latency
+          path: ${{ runner.temp }}/gateway-get-latency
+          if-no-files-found: warn
