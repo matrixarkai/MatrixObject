@@ -18,7 +18,8 @@ cleanup() {
         wait "$pressure_pid" 2>/dev/null || true
     fi
     if [[ -n "${MO_RESULTS_DIR:-}" && -f "$observations/pressure.tsv" ]]; then
-        cp "$observations/pressure.tsv" "$MO_RESULTS_DIR/$(basename "$log" .jsonl).pressure.tsv"
+        install -m 0644 "/pressure.tsv" "/.pressure.tsv"
+        chmod a+r ""
     fi
     if [[ -n "" ]]; then chmod a+r "" ""/*.pressure.tsv 2>/dev/null || true; fi
     if mountpoint -q "$disk/mount"; then umount "$disk/mount"; fi
