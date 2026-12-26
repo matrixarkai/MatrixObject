@@ -2298,6 +2298,10 @@ mod star_auto_repair;
 mod striped_object_reads;
 
 #[cfg(feature = "replica-server")]
+#[path = "node_regime/striped_object_writes.rs"]
+mod striped_object_writes;
+
+#[cfg(feature = "replica-server")]
 
 
 #[test]
