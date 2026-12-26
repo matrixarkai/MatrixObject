@@ -382,6 +382,19 @@ leg() {
         "$logs/$label.log" | tee -a "$logs/summary.log"
 }
 
+compare_ownership_sync() {
+    local filesystem=$1 objects
+    if [[ "${PRESSURE_COMPARE_OWNERSHIP_SYNC:-false}" != true ]]; then
+        return
+    fi
+    for objects in 128 16384; do
+        leg "ownership-$objects-off-1" "$objects" on "$dwell" true "$binary" false standard "$filesystem"
+        leg "ownership-$objects-on-1" "$objects" on "$dwell" true "$binary" true standard "$filesystem"
+        leg "ownership-$objects-on-2" "$objects" on "$dwell" true "$binary" true standard "$filesystem"
+        leg "ownership-$objects-off-2" "$objects" on "$dwell" true "$binary" false standard "$filesystem"
+    done
+}
+
 if [[ -n "$fast_scratch" ]]; then
     export MATRIXOBJECT_RAFT_STREAMS=1
     for ((pair = 1; pair <= scale_pairs; pair++)); do
@@ -397,6 +410,7 @@ if [[ -n "$fast_scratch" ]]; then
             done
         fi
     done
+    compare_ownership_sync fast-commit
     report_pressure_windows
     exit 0
 fi
@@ -482,14 +496,7 @@ if [[ "${PRESSURE_COMPARE_REGISTRY_FIRST:-false}" == true ]]; then
     done
 fi
 
-if [[ "${PRESSURE_COMPARE_OWNERSHIP_SYNC:-false}" == true ]]; then
-    for objects in 128 16384; do
-        leg "ownership-$objects-off-1" "$objects" on "$dwell" true "$binary" false
-        leg "ownership-$objects-on-1" "$objects" on "$dwell" true "$binary" true
-        leg "ownership-$objects-on-2" "$objects" on "$dwell" true "$binary" true
-        leg "ownership-$objects-off-2" "$objects" on "$dwell" true "$binary" false
-    done
-fi
+compare_ownership_sync standard
 
 if [[ "${PRESSURE_COMPARE_METADATA_WAL_FILL:-false}" == true ]]; then
     for objects in 128 16384; do
