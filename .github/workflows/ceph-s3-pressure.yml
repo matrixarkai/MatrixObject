@@ -1,0 +1,54 @@
+name: MatrixObject and Ceph S3 latency
+on:
+  push:
+    branches: [bench/ceph-s3-pressure]
+permissions:
+  contents: read
+jobs:
+  pressure:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - name: Install benchmark dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ceph-common ceph-mon ceph-mgr ceph-osd radosgw python3-boto3
+      - name: Run matched S3 benchmark
+        shell: bash
+        env:
+          MO_SERVER_CPUSET: '0,1'
+          MO_CLIENT_CPUSET: '2'
+          MO_PRESSURE_CPUSET: '3'
+          MAX_PAGES: '1048576'
+        run: |
+          set -euo pipefail
+          bench="$GITHUB_WORKSPACE/scripts/ceph-s3-benchmark"
+          out="$RUNNER_TEMP/s3-latency"
+          mkdir -p "$out"
+          {
+            git rev-parse HEAD
+            ceph --version
+            uname -sr
+            nproc
+            df -h /var/tmp
+          } > "$out/environment.txt"
+          for script in "$bench/"*.sh; do bash -n "$script"; done
+          /usr/bin/python3 -m py_compile "$bench/"*.py
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/bench-target"
+          bash "$bench/mo-matrixobject-ceph-lab.sh" 2>&1 | tee "$out/matrixobject-startup.log"
+          sudo env MO_SERVER_CPUSET="$MO_SERVER_CPUSET" bash "$bench/mo-ceph-latency-lab.sh" 2>&1 | tee "$out/ceph-startup.log"
+          lab=$(sed -n 's/^Ceph lab \(\/var\/tmp\/mo-ceph-latency\.[[:alnum:]]\+\)$/\1/p' "$out/ceph-startup.log")
+          [[ -n "$lab" ]]
+          sudo env MO_RESULTS_DIR="$out" MO_CLIENT_CPUSET="$MO_CLIENT_CPUSET" MO_PRESSURE_CPUSET="$MO_PRESSURE_CPUSET" \
+            bash "$bench/mo-run-ceph-parity-pressure.sh" "$lab" "$bench" \
+            --corpora 128 16384 65536 --samples 2048 --get-samples 8192 --repeats 2 | tee "$out/summary.txt"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: s3-latency
+          path: ${{ runner.temp }}/s3-latency
+          if-no-files-found: warn
