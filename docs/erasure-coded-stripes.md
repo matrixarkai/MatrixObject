@@ -19,7 +19,8 @@ This page says what exists, how the client works, and what is deliberately not d
 | Capability bit for that marker (`FEATURE_ERASURE_STRIPES`, `1 << 20`) | In the tree, raised by the metadata leader by default |
 | Object read path (`read_chunk_object_range`, `verify_chunk_object_range`) through `StripedReplicaSet`, degraded reads included | In the tree |
 | New-object write through `StripedReplicaSet` (opt in with `ObjectWriteOptions::erasure_unit_bytes`) | In the tree. Not the default yet |
-| Overwrite and append of an erasure-coded object | Not done; both refuse |
+| Range overwrite of an erasure-coded object | In the tree |
+| Append to an erasure-coded object | Not done; refuses |
 | Per-stripe version that closes the torn-write window | Not done |
 
 Two things that look related are not:
@@ -123,9 +124,14 @@ and the digest are those of the page, as for a replicated extent.
   (copies); nothing turns erasure coding on by itself yet. A striped page write reaches all three
   members before the publication, but a writer that dies between the data units and the redundancy
   unit can still leave stale redundancy; that is the torn-write window above.
-- **Overwrite and append are refused.** Overwriting or appending to an object that holds an
-  erasure-coded extent as if it were copies is refused, and so is passing the erasure option to either
-  call, until those paths go through `StripedReplicaSet`.
+- **Overwriting a range.** An overwrite rewrites the extents it touches whole, onto fresh pages, and
+  publishes the new stripe map one generation later; untouched extents are reused as they are. The
+  rewritten extents keep the coding of the ones they replace, whatever `erasure_unit_bytes` says,
+  except that naming a different coding is refused, as is a range that spans extents of different
+  coding. The bytes around the range are read back (rebuilding a down member if need be) and rewritten
+  with it. The replaced pages are not freed by this change.
+- **Append is refused.** Appending to an object that holds an erasure-coded extent, or passing the
+  erasure option to an append, is refused until that path goes through `StripedReplicaSet`.
 
 ## Operating it
 
