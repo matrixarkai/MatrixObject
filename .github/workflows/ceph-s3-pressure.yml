@@ -1,7 +1,7 @@
 name: MatrixObject and Ceph S3 latency with unsigned requests under heavier disk pressure
 on:
   push:
-    branches: [bench/ceph-s3-unsigned-heavy]
+    branches: [bench/ceph-s3-heavy-reverse-retry]
 permissions:
   contents: read
 jobs:
@@ -11,8 +11,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        order: [0, 1]
-        corpus: [128, 16384, 65536]
+        order: [1]
+        corpus: [65536]
     steps:
       - uses: actions/checkout@v7
         with:
