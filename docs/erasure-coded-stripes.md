@@ -20,7 +20,7 @@ This page says what exists, how the client works, and what is deliberately not d
 | Object read path (`read_chunk_object_range`, `verify_chunk_object_range`) through `StripedReplicaSet`, degraded reads included | In the tree |
 | New-object write through `StripedReplicaSet` (opt in with `ObjectWriteOptions::erasure_unit_bytes`) | In the tree. Not the default yet |
 | Range overwrite of an erasure-coded object | In the tree |
-| Append to an erasure-coded object | Not done; refuses |
+| Append to an erasure-coded object | In the tree |
 | Per-stripe version that closes the torn-write window | Not done |
 
 Two things that look related are not:
@@ -130,8 +130,10 @@ and the digest are those of the page, as for a replicated extent.
   except that naming a different coding is refused, as is a range that spans extents of different
   coding. The bytes around the range are read back (rebuilding a down member if need be) and rewritten
   with it. The replaced pages are not freed by this change.
-- **Append is refused.** Appending to an object that holds an erasure-coded extent, or passing the
-  erasure option to an append, is refused until that path goes through `StripedReplicaSet`.
+- **Appending.** An append writes new extents after the last one, onto fresh pages, and publishes
+  them one generation later; the extents already there are reused. The new extents keep the coding of
+  the object (the stripe unit its extents share, or copies). Naming a different coding in
+  `erasure_unit_bytes` is refused, and so is an object whose extents differ in coding.
 
 ## Operating it
 
