@@ -1,7 +1,7 @@
-name: MatrixObject and Ceph S3 latency with unsigned requests
+name: MatrixObject and Ceph S3 latency with unsigned requests under heavier disk pressure
 on:
   push:
-    branches: [bench/ceph-s3-unsigned]
+    branches: [bench/ceph-s3-unsigned-heavy]
 permissions:
   contents: read
 jobs:
@@ -29,6 +29,7 @@ jobs:
           MO_SERVER_CPUSET: '0,1'
           MO_CLIENT_CPUSET: '2'
           MO_PRESSURE_CPUSET: '3'
+          MO_PRESSURE_SYNC_KIB: '512'
           MAX_PAGES: '1048576'
           MATRIXOBJECT_SOURCE: 30d85c947d034dc797201bc246c872937fbeb24c
         run: |
@@ -52,12 +53,12 @@ jobs:
           sudo env MO_SERVER_CPUSET="$MO_SERVER_CPUSET" bash "$bench/mo-ceph-latency-lab.sh" 2>&1 | tee "$out/ceph-startup.log"
           lab=$(sed -n 's/^Ceph lab \(\/var\/tmp\/mo-ceph-latency\.[[:alnum:]]\+\)$/\1/p' "$out/ceph-startup.log")
           [[ -n "$lab" ]]
-          sudo env MO_RESULTS_DIR="$out" MO_CLIENT_CPUSET="$MO_CLIENT_CPUSET" MO_PRESSURE_CPUSET="$MO_PRESSURE_CPUSET" \
+          sudo env MO_PRESSURE_SYNC_KIB="$MO_PRESSURE_SYNC_KIB" MO_RESULTS_DIR="$out" MO_CLIENT_CPUSET="$MO_CLIENT_CPUSET" MO_PRESSURE_CPUSET="$MO_PRESSURE_CPUSET" \
             bash "$bench/mo-run-ceph-parity-pressure.sh" "$lab" "$bench" \
             --corpora 128 16384 65536 --samples 2048 --get-samples 8192 --repeats 1 --first-repeat "$BENCHMARK_ORDER" | tee "$out/summary.txt"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: s3-unsigned-latency-order-${{ matrix.order }}
+          name: s3-unsigned-heavy-order-${{ matrix.order }}
           path: ${{ runner.temp }}/s3-latency
           if-no-files-found: warn

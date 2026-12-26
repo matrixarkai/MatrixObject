@@ -27,13 +27,17 @@ cleanup() {
 }
 trap cleanup EXIT
 mkdir "$disk/mount"
-fallocate -l 256M "$disk/pressure.img"
+pressure_kib=${MO_PRESSURE_SYNC_KIB:-128}
+[[ "$pressure_kib" =~ ^[1-9][0-9]{0,3}$ ]]
+image_mib=$(( (12 * 64 * pressure_kib + 1023) / 1024 + 64 ))
+if (( image_mib < 256 )); then image_mib=256; fi
+fallocate -l "${image_mib}M" "$disk/pressure.img"
 mkfs.ext4 -q -F "$disk/pressure.img"
 mount -o loop "$disk/pressure.img" "$disk/mount"
 gate="$observations/gate"
 ready="$observations/ready"
 taskset -c "${MO_PRESSURE_CPUSET:-14,15}" python3 "$script_dir/mo-ceph-gateway-gated-pressure.py" "$disk/mount" \
-    --gate "$gate" --ready "$ready" --syncs 200 --workers 12 >"$observations/pressure.tsv" &
+    --gate "$gate" --ready "$ready" --syncs 200 --workers 12 --sync-size-kib "$pressure_kib" >"$observations/pressure.tsv" &
 pressure_pid=$!
 for attempt in {1..30}; do
     kill -0 "$pressure_pid"
