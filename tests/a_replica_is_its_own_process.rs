@@ -746,3 +746,33 @@ fn page_inventory_codec_refuses_malformed_rows_and_preserves_old_verbs() {
     );
     assert!(RequestCode::from_u8(63).is_none());
 }
+
+/// The first write of a page is create-only on a Star group too (expected sequence 0 on a durable write
+/// quorum). A writer that drew an id another object already holds is refused and the first object's page,
+/// on every member, keeps its bytes.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_first_write_to_a_page_that_exists_is_refused_by_a_star_set_and_every_member_keeps_its_bytes() {
+    let binary = env!("CARGO_BIN_EXE_chunkserver");
+    let token = node_regime::run_token("create-only-star");
+    let nodes: Vec<processes::NodeProcess> = (0..3).map(|_| processes::start_replica(binary, &token)).collect();
+    let endpoints: Vec<String> = nodes.iter().map(|node| node.endpoint.clone()).collect();
+    let options = ReplicaClientOptions {
+        connect_timeout: Duration::from_secs(5),
+        read_timeout: Duration::from_secs(20),
+        write_timeout: Duration::from_secs(20),
+        ..ReplicaClientOptions::default()
+    };
+    let mut set = RemoteReplicaSet::connect(&endpoints, 3, 2, &options).unwrap();
+    let page = corpus_page_id(900);
+    set.write_chunks_if_sequence(&[(page.clone(), 0, b"first object".as_slice(), 0)]).unwrap();
+    let refused = set.write_chunks_if_sequence(&[(page.clone(), 0, b"second object, other bytes".as_slice(), 0)]);
+    assert!(refused.is_err(), "a duplicate first write was accepted by the quorum");
+    assert_eq!(set.read_chunk_state(&page).unwrap().data.as_slice(), b"first object");
+    // each member, asked alone, still holds the first object's bytes
+    for endpoint in &endpoints {
+        let mut member = store::cluster::RemoteReplicaClient::connect(endpoint, &options).unwrap();
+        assert_eq!(member.read_chunk_state(&page).unwrap().data.as_slice(), b"first object", "{endpoint}");
+    }
+    drop(nodes);
+}

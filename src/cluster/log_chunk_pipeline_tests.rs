@@ -110,13 +110,13 @@ mod log_chunk_pipeline_tests {
         );
         assert!(leader.cluster_features.has(both) && follower.cluster_features.has(both));
 
-        // two grants (a new object each: manifest, placement, capacity, lease) and a page allocation
+        // two grants (a new object each: manifest, placement, capacity, lease)
         run_batch(
-            "grants and an allocation",
+            "two grants",
             &mut leader,
             &mut follower,
             &groups,
-            vec![grant("o1", "gw-a"), grant("o2", "gw-a"), MetaRequest::AllocateObjectPages { page_count: 3 }],
+            vec![grant("o1", "gw-a"), grant("o2", "gw-a")],
             true,
         );
         assert_eq!(leader.writer_leases.len(), 2);

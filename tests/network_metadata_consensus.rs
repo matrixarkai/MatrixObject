@@ -328,13 +328,13 @@ fn cluster_features_are_declared_and_raised_through_the_leader_and_survive_failo
     assert_eq!(raised.raised, FIRST | SECOND);
     // the leader still leads and still commits
     assert_eq!(group.leader(), leader, "a declaration or a raise changed the leader");
-    client.allocate_object_pages(1).unwrap();
+    mark(&mut client, 1000);
     assert_eq!(client.read_cluster_features().unwrap().raised, FIRST | SECOND);
     // leader loss: the set is the same on the new leader
     group.kill(leader);
     let mut client = group.client(group.leader());
     assert_eq!(client.read_cluster_features().unwrap().raised, FIRST | SECOND);
-    client.allocate_object_pages(1).unwrap();
+    mark(&mut client, 1001);
     // total restart: replay reaches the same set
     for index in 0..3 { if group.nodes[index].is_some() { group.kill(index); } }
     for index in 0..3 { group.start(index); }
@@ -1230,6 +1230,24 @@ fn a_reclaim_sweep_frees_the_pages_of_deleted_and_overwritten_objects_and_only_t
     // a later sweep has nothing left to do
     let idle = client.reclaim_sweep(&mut candidates, 10 * grace, grace, &options).unwrap();
     assert!(idle.freed.is_empty() && idle.unnamed_pages == 0, "{idle:?}");
+
+    // A WRITER THAT PUT ITS PAGES DOWN AND NEVER PUBLISHED. Chunk ids are named by the writer, so no
+    // metadata log records them; the sweep finds them from the groups' inventories alone. The writer here
+    // holds a generation that has since moved on: its pages are written and its publication is refused,
+    // which leaves exactly the state a writer killed between its last page and its publication leaves.
+    let held = client.reclaim_inventory(&options).unwrap().len();
+    let orphan_data = bytes(3 * 4096, 9);
+    let refused = client.write_chunk_object("chunk", "c", Some(&c_old), &orphan_data, &options, stripe);
+    assert!(matches!(refused, Err(matrixobjectstore_rs::cluster::ChunkWriteFailure::BeforePublication(_))), "{refused:?}");
+    let with_orphans = client.reclaim_inventory(&options).unwrap().len();
+    assert_eq!(with_orphans, held + 4, "the refused writer left four unpublished pages");
+    let seen = client.reclaim_sweep(&mut candidates, 20 * grace, grace, &options).unwrap();
+    assert_eq!((seen.unnamed_pages, seen.freed.len()), (4, 0), "first sight starts the clock");
+    let collected = client.reclaim_sweep(&mut candidates, 21 * grace, grace, &options).unwrap();
+    assert_eq!(collected.freed.len(), 4, "the unpublished pages are collected: {collected:?}");
+    assert!(collected.freed.iter().all(|page| !c_new_pages.contains(page) && !b_pages.contains(page)));
+    assert_eq!(client.read_chunk_object("chunk", "c", &options).unwrap().1, c_data);
+    assert_eq!(client.read_chunk_object("chunk", "b", &options).unwrap().1, b_data);
 
     // THE LAST CHECK, END TO END: an object that is deleted and then published again between the scan
     // that found its pages unnamed and the discard keeps every page, and still reads back verified.
@@ -2175,7 +2193,7 @@ fn metadata_membership_replaces_a_lost_voter_with_a_new_process() {
     let serving = group.leader();
     let mut client = group.client(serving);
     assert_eq!(marked(&mut client), 120);
-    let allocation = client.allocate_object_pages(3).unwrap();
+    mark(&mut client, 500);
     drop(client);
     for i in 0..group.nodes.len() {
         if group.nodes[i].is_some() {
@@ -2190,9 +2208,9 @@ fn metadata_membership_replaces_a_lost_voter_with_a_new_process() {
     let mut client = group.client(serving);
     let status = client.metadata_membership(command(Op::Read, 0)).unwrap();
     assert_eq!(status.voters, expected);
-    assert_eq!(marked(&mut client), 120);
-    let next = client.allocate_object_pages(3).unwrap();
-    assert_ne!(next, allocation);
+    assert_eq!(marked(&mut client), 501);
+    mark(&mut client, 501);
+    assert_eq!(marked(&mut client), 502);
     assert!(group.client(first).probe().into_result().is_err());
 }
 
@@ -2246,10 +2264,10 @@ fn metadata_membership_never_acknowledges_without_quorum() {
         .unwrap();
     assert!(!status.voters.contains(&(serving as u64 + 1)));
     assert!(status.outgoing_voters.is_empty());
-    assert!(client.allocate_object_pages(1).is_err());
+    assert!(client.heartbeat_placement_node("data-0", 1, 1 << 30, false, true, wall_ms()).is_err());
     let next = group.leader();
     assert_ne!(next, serving);
-    group.client(next).allocate_object_pages(1).unwrap();
+    mark(&mut group.client(next), 1);
 }
 
 #[cfg(feature = "replica-server")]

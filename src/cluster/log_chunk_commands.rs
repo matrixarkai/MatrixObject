@@ -286,13 +286,12 @@ pub fn reply_from_payload(bytes: &[u8]) -> Result<LogChunkReply, ObjectError> {
     Ok(reply)
 }
 
-/// The volume and the chunk of the chunk a commit at raft index `index` opens. This is the very
-/// function a page allocation derives its chunk from (`ObjectPageAllocation::page`): both name a
-/// chunk after the index of the one entry that creates it, in one id space with one encoding.
-/// An entry is either an allocation or a grant, never both, so a chunk id is the index of
-/// exactly one entry: unique, never reused after a lease ends or a chunk seals (an index is never
-/// issued twice, and it is part of the snapshot), and never equal to a page's. Each half fits 32
-/// bits, which the chunkserver's store requires.
+/// The volume and the chunk of the chunk a commit at raft index `index` opens: the chunk is named
+/// after the index of the one entry that creates it, so a chunk id is the index of exactly one entry:
+/// unique, never reused after a lease ends or a chunk seals (an index is never issued twice, and it is
+/// part of the snapshot). Each half fits 32 bits, which the chunkserver's store requires. A writer that
+/// names its own chunks draws from the other half of the volume space
+/// (`object_manifest::WRITER_NAMED_VOLUME_BIT`).
 pub fn chunk_identity(index: u64) -> (u64, u64) {
     crate::object_manifest::chunk_identity_of_index(index)
 }

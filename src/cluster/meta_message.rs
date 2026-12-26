@@ -187,9 +187,6 @@ pub enum MetaRequest {
     ReadChunkRoutes { placement_ids: Vec<String> },
     ReadChunkRoutesWide { placement_ids: Vec<String> },
     ListChunkRoutes { after: String, limit: u32 },
-    AllocateObjectPages {
-        page_count: u32,
-    },
     GroupIdentity,
     ReportChunkNode {
         node_id: String,
@@ -234,7 +231,6 @@ pub enum MetaRequest {
 impl MetaRequest {
     pub fn code(&self) -> MetaRequestCode {
         match self {
-            MetaRequest::AllocateObjectPages { .. } => MetaRequestCode::AllocateObjectPages,
             MetaRequest::Membership(_) => MetaRequestCode::Membership,
             MetaRequest::ChunkCatalog(_) => MetaRequestCode::ChunkCatalog,
             MetaRequest::ReadChunkRoute { .. } => MetaRequestCode::ReadChunkRoute,
@@ -264,13 +260,6 @@ impl MetaRequest {
     pub fn encode_payload(&self) -> Vec<u8> {
         let mut out = Vec::new();
         match self {
-            MetaRequest::AllocateObjectPages { page_count } => {
-                return super::conditional_requests::AllocateObjectPages {
-                    version: 1,
-                    page_count: *page_count,
-                }
-                .encode_to_vec();
-            }
             MetaRequest::ReadChunkManifest { bucket, key } => {
                 return super::conditional_requests::ManifestRead {
                     version: 1,
@@ -422,23 +411,6 @@ impl MetaRequest {
         if code == MetaRequestCode::ReportChunkNode {
             return super::health_report::decode(payload);
         }
-        if code == MetaRequestCode::AllocateObjectPages {
-            if payload.len() > 32 {
-                return Err(ObjectError::Corruption(
-                    "allocation request exceeds bound".into(),
-                ));
-            }
-            let value: super::conditional_requests::AllocateObjectPages =
-                super::conditional_requests::decode(payload)?;
-            if value.version != 1 || !(1..=4096).contains(&value.page_count) {
-                return Err(ObjectError::InvalidArgument(
-                    "invalid allocation request".into(),
-                ));
-            }
-            return Ok(Self::AllocateObjectPages {
-                page_count: value.page_count,
-            });
-        }
         if code == MetaRequestCode::PublishChunkManifest {
             if payload.len() > 2 * 1024 * 1024 + 256 {
                 return Err(ObjectError::Corruption(
@@ -459,7 +431,6 @@ impl MetaRequest {
             | MetaRequestCode::LogChunk
             | MetaRequestCode::NativeObject
             | MetaRequestCode::ReportChunkNode
-            | MetaRequestCode::AllocateObjectPages
             | MetaRequestCode::PublishChunkManifest
             | MetaRequestCode::ReadChunkManifest
             | MetaRequestCode::ListChunkManifests => unreachable!(),
@@ -518,7 +489,6 @@ pub enum MetaReply {
     ChunkManifest(crate::chunk_manifest::ChunkManifest),
     Manifests(crate::object_manifest::ManifestListPage),
     Membership(super::MembershipStatus),
-    ObjectPages(crate::object_manifest::ObjectPageAllocation),
     GroupIdentity(super::MetaGroupIdentity),
     ChunkGroup(super::ChunkGroupConfig),
     ChunkRoute(super::ChunkGroupRoute),
@@ -575,7 +545,6 @@ impl MetaReply {
                     &node.failure_domain,
                 ))
             }),
-            Self::ObjectPages(value) => value.encoded_len(),
             Self::Expired { .. } => 8,
             Self::Plan(plan) => 52usize
                 .saturating_add(plan.bucket.len())
@@ -589,7 +558,6 @@ impl MetaReply {
     pub fn encode_payload(&self) -> Vec<u8> {
         let mut out = Vec::new();
         match self {
-            MetaReply::ObjectPages(value) => return value.encode_to_vec(),
             MetaReply::Membership(value) => return value.encode_to_vec(),
             MetaReply::NotLeader => {}
             MetaReply::GroupIdentity(identity) => return identity.encode_to_vec(),
@@ -660,17 +628,6 @@ impl MetaReply {
             }
             return Ok(Self::ChunkManifest(crate::chunk_manifest::ChunkManifest::from_bytes(payload)?));
         }
-        if code == MetaRequestCode::AllocateObjectPages {
-            if payload.len() > 32 {
-                return Err(ObjectError::Corruption(
-                    "allocation reply exceeds bound".into(),
-                ));
-            }
-            let value: crate::object_manifest::ObjectPageAllocation =
-                super::conditional_requests::decode(payload)?;
-            value.validate()?;
-            return Ok(Self::ObjectPages(value));
-        }
         if code == MetaRequestCode::GroupIdentity {
             if payload.len() > 16384 {
                 return Err(ObjectError::Corruption(
@@ -728,7 +685,6 @@ impl MetaReply {
         let mut cursor = Cursor::new(payload);
         let reply = match code {
             MetaRequestCode::Membership
-            | MetaRequestCode::AllocateObjectPages
             | MetaRequestCode::ReadChunkGroup
             | MetaRequestCode::ReadChunkRoute
             | MetaRequestCode::ReadChunkRoutes

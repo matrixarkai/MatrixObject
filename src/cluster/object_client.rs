@@ -5,7 +5,7 @@ use super::{
     ChunkGroupRoute, RemoteMetaClient, RemoteReplicaClient, RemoteReplicaSet,
     ReplicaClientOptions,
 };
-use crate::object_manifest::{ManifestOutcome, ObjectManifest, ObjectPageAllocation};
+use crate::object_manifest::{ManifestOutcome, ObjectManifest};
 use crate::ObjectError;
 
 // Match the retained write window so a client can reuse every verified group
@@ -13,9 +13,55 @@ use crate::ObjectError;
 const MAX_CACHED_GROUP_CONNECTIONS: usize = 32;
 const DEFAULT_OBJECT_PAGE_LEASE_PAGES: u32 = 64;
 
+/// The pages of one chunk whose id the writer chose itself.
+///
+/// Nothing in the metadata group hands these out. The id is drawn from 63 random bits with the top
+/// bit of the volume set; the chunks the metadata log names (a chunk is named after the raft index
+/// of the entry that opens it) have a volume below 2^31 for any index a log will reach, so the two
+/// id spaces never meet: they are partitioned on the volume id (`WRITER_NAMED_VOLUME_BIT`), and the log
+/// refuses a change before its index could name a chunk with that bit set. Two writers drawing the same
+/// id is a 2^-63 event per pair, and the page write is create-only (expected sequence 0): the second
+/// writer's first write finds the page and is refused, its write fails before any publication, and the
+/// first object's page is untouched. The caller's retry draws a new id.
+#[derive(Clone, Debug)]
+pub(super) struct FreshPageRun {
+    chunk_id: crate::ChunkId,
+    page_count: u32,
+}
+
+impl FreshPageRun {
+    pub(super) fn draw(page_count: u32) -> Result<Self, ObjectError> {
+        use std::hash::{BuildHasher, Hash, Hasher};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        if !(1..=crate::chunk_manifest::PAGES_PER_ALLOCATION as u32).contains(&page_count) {
+            return Err(ObjectError::InvalidArgument("invalid object page count".into()));
+        }
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        SEQUENCE.fetch_add(1, Ordering::Relaxed).hash(&mut hasher);
+        std::process::id().hash(&mut hasher);
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos())
+            .hash(&mut hasher);
+        let drawn = hasher.finish();
+        let volume = crate::object_manifest::WRITER_NAMED_VOLUME_BIT
+            | ((drawn >> 32) & (crate::object_manifest::WRITER_NAMED_VOLUME_BIT - 1));
+        let id = (drawn & 0xffff_ffff).max(1);
+        Ok(Self { chunk_id: crate::ChunkId::new(volume, id)?, page_count })
+    }
+
+    pub(super) fn page(&self, index: u32) -> Result<crate::PageId, ObjectError> {
+        if index >= self.page_count {
+            return Err(ObjectError::InvalidArgument("object page index exceeds the run".into()));
+        }
+        Ok(crate::PageId { chunk_id: self.chunk_id.clone(), page_index: u64::from(index) })
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct ObjectPageLease {
-    allocation: ObjectPageAllocation,
+    allocation: FreshPageRun,
     next_index: u32,
     configured_size: u32,
 }
@@ -173,7 +219,7 @@ impl RemoteMetaClient {
         &mut self,
         pages: u32,
         configured_size: u32,
-    ) -> Result<(ObjectPageAllocation, u32), ObjectError> {
+    ) -> Result<(FreshPageRun, u32), ObjectError> {
         if let Some(lease) = &mut self.object_page_lease {
             if lease.configured_size == configured_size
                 && lease.next_index + pages <= lease.allocation.page_count
@@ -185,8 +231,7 @@ impl RemoteMetaClient {
         }
         // A discarded tail has never been handed to a writer and is never reused.
         self.object_page_lease = None;
-        let allocation = self.allocate_object_pages(pages.max(configured_size))?;
-        allocation.validate()?;
+        let allocation = FreshPageRun::draw(pages.max(configured_size))?;
         self.object_page_lease = Some(ObjectPageLease {
             allocation: allocation.clone(),
             next_index: pages,
@@ -241,21 +286,11 @@ include!("chunk_reclaim_client.rs");
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cluster::{MetaClientOptions, MetaReply, MetaRequest, MetaRequestCode, StatusCode};
+    use crate::cluster::{MetaClientOptions, StatusCode};
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::time::Duration;
     include!("refused_publication_tests.rs");
-    fn receive(stream: &mut TcpStream) -> MetaRequest {
-        let mut header = [0; 6];
-        stream.read_exact(&mut header).unwrap();
-        assert_eq!(header[0], crate::cluster::PROTOCOL_STAMP);
-        let size = u32::from_be_bytes(header[2..].try_into().unwrap()) as usize;
-        assert!(size <= 4096);
-        let mut payload = vec![0; size];
-        stream.read_exact(&mut payload).unwrap();
-        MetaRequest::decode(MetaRequestCode::from_u8(header[1]).unwrap(), &payload).unwrap()
-    }
     fn receive_replica(stream: &mut TcpStream) -> crate::cluster::ReplicaRequest {
         let mut header = [0; 6];
         stream.read_exact(&mut header).unwrap();
@@ -271,39 +306,33 @@ mod tests {
         .unwrap()
     }
     #[test]
-    fn page_lease_renews_without_reusing_candidate_pages() {
+    fn page_lease_hands_out_runs_of_self_named_pages_with_no_metadata_request() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = listener.local_addr().unwrap().to_string();
         let worker = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            for (allocation_id, page_count) in [(7, 64), (8, 64), (9, 1)] {
-                assert!(matches!(
-                    receive(&mut stream),
-                    MetaRequest::AllocateObjectPages { page_count: requested }
-                        if requested == page_count
-                ));
-                stream
-                    .write_all(&crate::cluster::meta_message::encode_meta_reply(
-                        &MetaReply::ObjectPages(ObjectPageAllocation {
-                            format_version: 1,
-                            allocation_id,
-                            page_count,
-                        }),
-                    ))
-                    .unwrap();
-            }
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            // The client sends nothing while it takes pages; it only closes at the end.
             assert_eq!(stream.read(&mut [0]).unwrap(), 0);
         });
         let mut client = RemoteMetaClient::connect(&endpoint, &MetaClientOptions::default()).unwrap();
-        for index in 0..65 {
-            let (allocation, first) = client.take_object_page_range(1, 64).unwrap();
-            let page = allocation.page(first).unwrap();
-            assert_eq!(page.chunk_id.id(), if index < 64 { 7 } else { 8 });
+        let mut chunks = Vec::new();
+        for index in 0..65u64 {
+            let (run, first) = client.take_object_page_range(1, 64).unwrap();
+            let page = run.page(first).unwrap();
             assert_eq!(page.page_index, if index < 64 { index } else { 0 });
+            assert!(page.chunk_id.volume_id() >= crate::object_manifest::WRITER_NAMED_VOLUME_BIT, "outside the ids the metadata log names");
+            assert!(page.chunk_id.id() >= 1);
+            chunks.push(page.chunk_id.clone());
         }
-        let (allocation, first) = client.take_object_page_range(1, 1).unwrap();
-        assert_eq!(allocation.page(first).unwrap().chunk_id.id(), 9);
+        assert!(chunks[..64].iter().all(|chunk| *chunk == chunks[0]), "a lease is one chunk");
+        assert_ne!(chunks[64], chunks[0], "a spent lease is never reused");
+        let (run, first) = client.take_object_page_range(3, 1).unwrap();
+        assert!(run.page(first + 3).is_err(), "a run holds exactly the pages asked for");
+        let distinct: std::collections::BTreeSet<_> = (0..1000)
+            .map(|_| client.take_object_page_range(1, 1).unwrap().0.page(0).unwrap().chunk_id)
+            .collect();
+        assert_eq!(distinct.len(), 1000, "drawn ids repeat");
         drop(client);
         worker.join().unwrap();
     }

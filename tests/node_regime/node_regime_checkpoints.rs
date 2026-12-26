@@ -12,8 +12,18 @@ struct WalRecord {
     version: u32,
     #[prost(bytes = "vec", tag = "5")]
     hard_state: Vec<u8>,
+    #[prost(bytes = "vec", repeated, tag = "6")]
+    entries: Vec<Vec<u8>>,
     #[prost(bytes = "vec", tag = "7")]
     snapshot: Vec<u8>,
+}
+/// The two fields of a replicated log entry a test needs: its position and its payload.
+#[derive(Clone, PartialEq, Message)]
+struct LogEntry {
+    #[prost(uint64, tag = "3")]
+    index: u64,
+    #[prost(bytes = "vec", tag = "4")]
+    data: Vec<u8>,
 }
 #[derive(Clone, PartialEq, Message)]
 struct HardStatePosition {
@@ -56,6 +66,19 @@ pub fn committed_index(path: &Path) -> u64 {
         );
     }
     commit
+}
+/// Every entry a peer's journal holds, by log index; a later record for an index replaces an earlier one.
+#[allow(dead_code)]
+pub fn journal_entries(path: &Path) -> std::collections::BTreeMap<u64, Vec<u8>> {
+    let mut file = std::fs::File::open(path).unwrap();
+    let mut entries = std::collections::BTreeMap::new();
+    while let Some(record) = record(&mut file) {
+        for encoded in &record.entries {
+            let entry = LogEntry::decode(encoded.as_slice()).unwrap();
+            entries.insert(entry.index, entry.data);
+        }
+    }
+    entries
 }
 #[allow(dead_code)]
 pub fn wait_for_checkpoint_index(path: &Path, minimum_index: u64) {

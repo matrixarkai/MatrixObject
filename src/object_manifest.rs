@@ -151,17 +151,6 @@ pub fn catalog_full_refusal(error: &ObjectError) -> bool {
     bare.starts_with("catalog full: ") || bare.starts_with("catalog image too large: ")
 }
 
-/// A committed namespace for immutable object pages.
-/// Allocation IDs are unique within one metadata history, including recovery.
-#[derive(Clone, PartialEq, Eq, Message)]
-pub struct ObjectPageAllocation {
-    #[prost(uint32, tag = "1")]
-    pub format_version: u32,
-    #[prost(uint64, tag = "2")]
-    pub allocation_id: u64,
-    #[prost(uint32, tag = "3")]
-    pub page_count: u32,
-}
 /// The (volume, chunk) that the raft index of an entry names. The pages of an allocation and the
 /// chunk a log chunk grant opens are both named by this, after the index of the entry that creates
 /// them, so no two of them can be equal: a chunk id IS the index of one entry, and an entry
@@ -170,32 +159,40 @@ pub fn chunk_identity_of_index(index: u64) -> (u64, u64) {
     (index >> 32, index & 0xffff_ffff)
 }
 
-impl ObjectPageAllocation {
-    pub fn validate(&self) -> Result<(), ObjectError> {
-        if self.format_version != 1
-            || self.allocation_id == 0
-            || !(1..=4096).contains(&self.page_count)
-        {
-            return Err(ObjectError::InvalidArgument(
-                "invalid object page allocation".into(),
-            ));
-        }
-        Ok(())
+/// The volume bit that marks a chunk a writer named itself. THE TWO CHUNK ID SPACES ARE PARTITIONED ON THE
+/// VOLUME ID: a chunk the metadata log names has volume `index >> 32` below this bit; a chunk a writer
+/// draws has it set. (Expressed on the raft index, the log's names run out at index 2^63.)
+pub const WRITER_NAMED_VOLUME_BIT: u64 = 0x8000_0000;
+
+/// Refuse a change that would be committed at raft index `next_index` if that index would name a chunk
+/// in the writer-named volume space. The leader decides this before it proposes, so the refusal reaches the
+/// writer as an error; a committed entry is never re-judged on replay. Unreachable in practice (2^63
+/// entries), but a refusal is what a log at the edge of its id space must say.
+pub fn check_log_index_names_a_log_volume(next_index: u64) -> Result<(), ObjectError> {
+    if chunk_identity_of_index(next_index).0 >= WRITER_NAMED_VOLUME_BIT {
+        return Err(ObjectError::PreconditionFailed(
+            "the chunk ids the metadata log names are exhausted: the rest belong to writers".into(),
+        ));
     }
-    pub fn page(&self, index: u32) -> Result<crate::PageId, ObjectError> {
-        self.validate()?;
-        if index >= self.page_count {
-            return Err(ObjectError::InvalidArgument(
-                "object page index exceeds allocation".into(),
-            ));
+    Ok(())
+}
+
+#[cfg(test)]
+mod writer_named_id_space_tests {
+    use super::*;
+    #[test]
+    fn the_log_and_the_writers_name_chunks_in_disjoint_volume_ranges_and_the_log_refuses_at_the_boundary() {
+        // the last index whose volume is below the bit, and the first whose volume has it
+        let last_ok = (WRITER_NAMED_VOLUME_BIT << 32) - 1;
+        assert_eq!(chunk_identity_of_index(last_ok), (WRITER_NAMED_VOLUME_BIT - 1, 0xffff_ffff));
+        assert_eq!(chunk_identity_of_index(last_ok + 1), (WRITER_NAMED_VOLUME_BIT, 0));
+        for index in [0u64, 1, u32::MAX as u64, 1 << 32, (1 << 62) + 12345, last_ok] {
+            assert!(check_log_index_names_a_log_volume(index).is_ok(), "index {index}");
+            assert_eq!(chunk_identity_of_index(index).0 & WRITER_NAMED_VOLUME_BIT, 0, "index {index}");
         }
-        Ok(crate::PageId {
-            chunk_id: {
-                let (volume, chunk) = chunk_identity_of_index(self.allocation_id);
-                ChunkId::new(volume, chunk)?
-            },
-            page_index: u64::from(index),
-        })
+        for index in [last_ok + 1, last_ok + 2, 1 << 63, u64::MAX] {
+            assert!(matches!(check_log_index_names_a_log_volume(index), Err(ObjectError::PreconditionFailed(_))), "index {index}");
+        }
     }
 }
 
