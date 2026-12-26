@@ -55,6 +55,13 @@ impl RemoteGroupClient {
             Ok(head) => head,
             // gone since the inventory: nothing to free
             Err(ObjectError::NotFound(_)) => return Ok(false),
+            // The members of a Star group do not agree on this page: it is one whose members hold
+            // different bytes by design (an erasure-coded page, a unit on each member), so there is
+            // no quorum head to vote on. It is still garbage, so each member's copy is freed on its own.
+            Err(_) if matches!(self, Self::Star(_)) => {
+                let Self::Star(set) = self else { unreachable!() };
+                return set.discard_first_write_on_each_member(page, crate::chunk_reclaim::FIRST_WRITE_SEQUENCE);
+            }
             Err(error) => return Err(error),
         };
         if head.write_sequence != crate::chunk_reclaim::FIRST_WRITE_SEQUENCE || head.logical_length == 0 {
@@ -68,7 +75,12 @@ impl RemoteGroupClient {
                 crate::chunk_reclaim::FIRST_WRITE_SEQUENCE,
             )?,
             Self::Star(set) => {
-                set.discard_chunk(page, 0, head.logical_length)?;
+                // The members may hold different bytes by design (an erasure-coded page keeps one
+                // stripe unit on each), which no write quorum of matching state can discard: the page
+                // is garbage all the same, so each member's copy is freed on its own.
+                if set.discard_chunk(page, 0, head.logical_length).is_err() {
+                    return set.discard_first_write_on_each_member(page, crate::chunk_reclaim::FIRST_WRITE_SEQUENCE);
+                }
             }
         }
         Ok(true)

@@ -235,3 +235,69 @@ fn a_range_overwrite_of_an_erasure_coded_object_keeps_its_coding_and_reads_back_
     expected[..5].copy_from_slice(b"patch");
     assert_eq!(cluster.client.read_chunk_object("chunk", "plain", &copies).unwrap().1, expected);
 }
+
+fn sequence_on_member(endpoint: &str, page: &matrixobjectstore_rs::chunk_reclaim::PageKey, replica: &ReplicaClientOptions) -> u64 {
+    let mut member = matrixobjectstore_rs::cluster::RemoteReplicaClient::connect(endpoint, replica).unwrap();
+    let id = matrixobjectstore_rs::PageId {
+        chunk_id: matrixobjectstore_rs::ChunkId::new(page.volume_id, page.chunk_id).unwrap(),
+        page_index: page.page_index,
+    };
+    member.head_chunk(&id).map(|head| head.write_sequence).unwrap_or(0)
+}
+
+#[test]
+fn the_pages_an_overwrite_replaces_are_reclaimed_on_all_three_members() {
+    use matrixobjectstore_rs::chunk_reclaim::{live_pages_of, Candidates};
+    let mut cluster = Cluster::new();
+    let coded = cluster.options(Some(UNIT));
+    let model = bytes(3 * PAGE, 9);
+    let first = cluster.client.write_chunk_object("chunk", "swept", None, &model, &coded, PAGE as u64).unwrap();
+    let before = live_pages_of([&first]);
+    assert_eq!(before.len(), 3);
+    let patch = bytes(900, 77);
+    let second = cluster.client.overwrite_chunk_object_range(&first, PAGE as u64 + 100, &patch, &coded).unwrap();
+    let after = live_pages_of([&second]);
+    let replaced: Vec<_> = before.difference(&after).cloned().collect();
+    assert_eq!(replaced.len(), 1, "the overwrite replaced exactly the middle extent's page");
+    let page = &replaced[0];
+    for endpoint in &cluster.endpoints {
+        assert_eq!(sequence_on_member(endpoint, page, &cluster.replica), 1, "every member holds a unit of the replaced page, written once");
+    }
+
+    // the first sight starts the clock and frees nothing; once the grace is out the replaced page goes
+    let mut candidates = Candidates::new();
+    let grace = 1_000;
+    let seen = cluster.client.reclaim_sweep(&mut candidates, 0, grace, &coded).unwrap();
+    assert!(seen.freed.is_empty());
+    let swept = cluster.client.reclaim_sweep(&mut candidates, grace, grace, &coded).unwrap();
+    assert_eq!(swept.freed, replaced, "exactly the replaced page is freed: {swept:?}");
+
+    // freed on every member, not on some: a discarded page has moved past its first write on each
+    for (index, endpoint) in cluster.endpoints.iter().enumerate() {
+        assert_eq!(sequence_on_member(endpoint, page, &cluster.replica), 2, "member {index} has not discarded the replaced page");
+    }
+    // the live pages are untouched and the object reads back, whole and with a member down
+    let mut expected = model;
+    expected[PAGE + 100..PAGE + 1000].copy_from_slice(&patch);
+    cluster.assert_reads("swept", &expected);
+
+    // the same for a deleted object: every page it named is discarded, on every member
+    cluster.client.delete_chunk_object("chunk", "swept").unwrap();
+    let live: Vec<_> = live_pages_of([&second]).into_iter().collect();
+    let mut watch = Candidates::new();
+    let later = 10 * grace;
+    let seen = cluster.client.reclaim_sweep(&mut watch, later, grace, &coded).unwrap();
+    assert!(seen.freed.is_empty());
+    let swept = cluster.client.reclaim_sweep(&mut watch, later + grace, grace, &coded).unwrap();
+    let mut freed = swept.freed.clone();
+    freed.sort();
+    assert_eq!(freed, live, "every page of the deleted object is freed: {swept:?}");
+    for page in &live {
+        for (index, endpoint) in cluster.endpoints.iter().enumerate() {
+            assert_eq!(sequence_on_member(endpoint, page, &cluster.replica), 2, "member {index} has not discarded {page:?}");
+        }
+    }
+    // and a later sweep has nothing left to do
+    let idle = cluster.client.reclaim_sweep(&mut watch, later + 10 * grace, grace, &coded).unwrap();
+    assert!(idle.freed.is_empty() && idle.unnamed_pages == 0, "{idle:?}");
+}

@@ -2208,6 +2208,35 @@ impl RemoteReplicaSet {
         crate::cluster::placement::vote_heads(answered, read_quorum)
     }
 
+    /// Free a page whose members do not hold the same bytes, such as an erasure-coded page that
+    /// keeps one stripe unit on each member, so there is no quorum head to discard against.
+    ///
+    /// Each member that still holds the page at `first_sequence` has all of its bytes discarded; a
+    /// member that does not hold it, or holds it at a later sequence (swept or rewritten since),
+    /// is left alone. A member that cannot be reached is an error and nothing is claimed about it, so
+    /// the caller tries again later. Returns whether any member discarded anything.
+    pub fn discard_first_write_on_each_member(
+        &mut self,
+        page_id: &PageId,
+        first_sequence: u64,
+    ) -> Result<bool, ObjectError> {
+        self.reconnect_failed();
+        let mut discarded = false;
+        for replica in &mut self.replicas {
+            let head = match replica.head_chunk(page_id) {
+                Ok(head) => head,
+                Err(ObjectError::NotFound(_)) => continue,
+                Err(error) => return Err(error),
+            };
+            if head.write_sequence != first_sequence || head.logical_length == 0 {
+                continue;
+            }
+            replica.discard_chunk_if_sequence(page_id, 0, head.logical_length, first_sequence)?;
+            discarded = true;
+        }
+        Ok(discarded)
+    }
+
     /// Repair one existing page from max(read_quorum, write_quorum) validated copies.
     /// Does not delete pages, retry uncertain commits, or run in the background.
     /// The report describes the selected state, not a cross-node transaction.
