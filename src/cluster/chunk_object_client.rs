@@ -139,6 +139,40 @@ fn write_group_pages(
     Ok(client)
 }
 
+/// Store whole pages on one group as stripe units across its three members.
+fn write_striped_pages(
+    route: &ChunkGroupRoute,
+    unit_bytes: usize,
+    writes: &[(crate::PageId, &[u8])],
+    options: &ReplicaClientOptions,
+) -> Result<(), ObjectError> {
+    let (endpoints, _) = route.standalone_star_route()?.ok_or_else(|| {
+        ObjectError::InvalidArgument("an erasure-coded write needs a group of three fixed members".into())
+    })?;
+    let mut set = crate::cluster::StripedReplicaSet::connect(&endpoints, 1, unit_bytes, options)?;
+    for (page, bytes) in writes {
+        let stored = set.write(page, 0, bytes, 0)?;
+        if stored != bytes.len() as u64 {
+            return Err(ObjectError::Corruption("a striped page was stored at another length".into()));
+        }
+    }
+    Ok(())
+}
+
+/// Write `writes` to one group as copies, or as stripes when the options ask for erasure coding.
+/// A striped write keeps no connection to hand back.
+fn write_group(
+    configured: &ChunkGroupRoute,
+    client: Option<RemoteGroupClient>,
+    writes: &[(crate::PageId, &[u8])],
+    options: &ObjectWriteOptions,
+) -> Result<Option<RemoteGroupClient>, ObjectError> {
+    match options.erasure_unit_bytes {
+        None => write_group_pages(configured, client, writes, options).map(Some),
+        Some(unit) => write_striped_pages(configured, unit, writes, &options.replica).map(|()| None),
+    }
+}
+
 impl RemoteMetaClient {
     /// Write `data` as stripes of fresh pages, digest pages included, and return the extents that name
     /// them, the first starting at `base_offset` of the object. Nothing is published.
@@ -166,6 +200,18 @@ impl RemoteMetaClient {
         base_offset: u64,
     ) -> Result<Vec<crate::chunk_manifest::ChunkExtent>, ObjectError> {
         let page_bytes = options.page_bytes as u64;
+        let erasure = match options.erasure_unit_bytes {
+            None => 0,
+            Some(unit) => {
+                if page_bytes % (2 * unit as u64) != 0 {
+                    return Err(ObjectError::InvalidArgument(
+                        "an erasure-coded page holds a whole number of stripe groups".into(),
+                    ));
+                }
+                crate::chunk_manifest::erasure_flags(unit as u64)
+                    .ok_or_else(|| ObjectError::InvalidArgument("invalid erasure stripe unit".into()))?
+            }
+        };
         let mut extents = Vec::with_capacity(stripes.len());
         if !stripes.is_empty() {
             let count = options.target_groups.min(stripes.len() as u32).max(1) as usize;
@@ -214,21 +260,26 @@ impl RemoteMetaClient {
                     per_group[group].push((page, bytes));
                 }
                 let placed = crate::chunk_object::Stripe { object_offset: base_offset + stripe.object_offset, length: stripe.length };
-                extents.push(crate::chunk_object::extent_for(&placement, &placed, &digests[index], page_bytes));
+                let mut extent = crate::chunk_object::extent_for(&placement, &placed, &digests[index], page_bytes);
+                extent.flags |= erasure;
+                extents.push(extent);
             }
             let mut jobs: Vec<_> = (0..count)
                 .map(|group| {
                     let name = plan.node_ids[group].clone();
-                    let client = self.take_group_connection(&name, &routes[group], &options.replica);
+                    let client = match options.erasure_unit_bytes {
+                        Some(_) => None,
+                        None => self.take_group_connection(&name, &routes[group], &options.replica),
+                    };
                     (name, routes[group].clone(), client, std::mem::take(&mut per_group[group]))
                 })
                 .collect();
             let width = options.max_parallel_groups.max(1);
             while !jobs.is_empty() {
                 let batch: Vec<_> = jobs.drain(..jobs.len().min(width)).collect();
-                let completed: Vec<(String, ChunkGroupRoute, RemoteGroupClient)> = if batch.len() == 1 {
+                let completed: Vec<(String, ChunkGroupRoute, Option<RemoteGroupClient>)> = if batch.len() == 1 {
                     let (name, route, client, writes) = batch.into_iter().next().unwrap();
-                    let client = write_group_pages(&route, client, &writes, options)?;
+                    let client = write_group(&route, client, &writes, options)?;
                     vec![(name, route, client)]
                 } else {
                     std::thread::scope(|scope| {
@@ -236,7 +287,7 @@ impl RemoteMetaClient {
                             .into_iter()
                             .map(|(name, route, client, writes)| {
                                 scope.spawn(move || {
-                                    write_group_pages(&route, client, &writes, options).map(|client| (name, route, client))
+                                    write_group(&route, client, &writes, options).map(|client| (name, route, client))
                                 })
                             })
                             .collect();
@@ -257,7 +308,9 @@ impl RemoteMetaClient {
                     ?
                 };
                 for (name, route, client) in completed {
-                    self.cache_group_connection(name, route, client);
+                    if let Some(client) = client {
+                        self.cache_group_connection(name, route, client);
+                    }
                 }
             }
         }
@@ -279,6 +332,9 @@ impl RemoteMetaClient {
         let invalid = |message: &str| before(ObjectError::InvalidArgument(message.into()));
         if expected.has_erasure_coded_extent() {
             return Err(invalid("an erasure-coded object is not overwritten as copies"));
+        }
+        if options.erasure_unit_bytes.is_some() {
+            return Err(invalid("a range overwrite does not write erasure-coded extents yet"));
         }
         if expected.deleted || expected.kind != crate::chunk_manifest::CHUNK_KIND_PAGED
             || expected.page_bytes != options.page_bytes as u64
@@ -415,6 +471,9 @@ impl RemoteMetaClient {
         }
         if expected.has_erasure_coded_extent() {
             return Err(before(ObjectError::InvalidArgument("an erasure-coded object is not appended to as copies".into())));
+        }
+        if options.erasure_unit_bytes.is_some() {
+            return Err(before(ObjectError::InvalidArgument("an append does not write erasure-coded extents yet".into())));
         }
         if data.is_empty() {
             return Err(before(ObjectError::InvalidArgument("an append needs at least one byte".into())));

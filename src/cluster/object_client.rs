@@ -164,6 +164,13 @@ pub struct ObjectWriteOptions {
     /// Set to 1 to reserve exactly the pages needed for each object.
     pub page_allocation_lease_pages: u32,
     pub update_time_ms: u64,
+    /// When set, a whole-object write stores each page as stripe units of this many bytes across
+    /// the three members of a fixed three-member group (two data units and one XOR redundancy unit),
+    /// and publishes the extents flagged erasure-coded. `None` (the default) writes copies. Needs
+    /// `page_bytes` to be a multiple of twice the unit, and the group to have raised the
+    /// erasure-stripe feature bit, or the publication is refused. Overwrite and append of an
+    /// object do not take this option yet and refuse it.
+    pub erasure_unit_bytes: Option<usize>,
     /// The replica deadline also bounds metadata work for this object operation.
     pub replica: ReplicaClientOptions,
 }
@@ -176,6 +183,7 @@ impl Default for ObjectWriteOptions {
             max_parallel_groups: 4,
             page_allocation_lease_pages: DEFAULT_OBJECT_PAGE_LEASE_PAGES,
             update_time_ms: 0,
+            erasure_unit_bytes: None,
             replica: ReplicaClientOptions::default(),
         }
     }
