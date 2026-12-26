@@ -1,0 +1,62 @@
+name: MatrixObject gateway PUT pressure
+on:
+  push:
+    branches: [bench/gateway-put-pressure]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - name: Install benchmark dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends protobuf-compiler python3-boto3
+      - name: Compare the gateway allocation paths
+        shell: bash
+        env:
+          MO_SERVER_CPUSET: '0,1'
+          MO_CLIENT_CPUSET: '2'
+          MO_PRESSURE_CPUSET: '3'
+          PUT_BASELINE: e55e1131e7be2d12ebc1e601fd7eb8df55917e0b
+          PUT_CANDIDATE: 0490c552c6d351202a26bce7f4cedb66584b1f32
+          MAX_PAGES: '1048576'
+        run: |
+          set -euo pipefail
+          bench="$GITHUB_WORKSPACE/scripts/ceph-s3-benchmark"
+          out="$RUNNER_TEMP/gateway-put-latency"
+          mkdir -p "$out"
+          {
+            printf 'baseline %s\ncandidate %s\n' "$PUT_BASELINE" "$PUT_CANDIDATE"
+            uname -sr
+            nproc
+            df -h /var/tmp
+          } > "$out/environment.txt"
+          /usr/bin/python3 -m py_compile "$bench/"*.py
+          git fetch --no-tags origin "$PUT_CANDIDATE"
+          [[ "$(git rev-parse FETCH_HEAD^1)" == "$PUT_BASELINE" ]]
+          git worktree add --detach "$RUNNER_TEMP/put-baseline-source" "$PUT_BASELINE"
+          git worktree add --detach "$RUNNER_TEMP/put-candidate-source" "$PUT_CANDIDATE"
+          (
+            cd "$RUNNER_TEMP/put-baseline-source"
+            BASE_PORT=18400 CARGO_TARGET_DIR="$RUNNER_TEMP/put-baseline-target" bash "$bench/mo-matrixobject-ceph-lab.sh"
+          ) 2>&1 | tee "$out/baseline-startup.log"
+          (
+            cd "$RUNNER_TEMP/put-candidate-source"
+            BASE_PORT=18410 CARGO_TARGET_DIR="$RUNNER_TEMP/put-candidate-target" bash "$bench/mo-matrixobject-ceph-lab.sh"
+          ) 2>&1 | tee "$out/candidate-startup.log"
+          sudo env MO_RESULTS_DIR="$out" MO_CLIENT_CPUSET="$MO_CLIENT_CPUSET" MO_PRESSURE_CPUSET="$MO_PRESSURE_CPUSET" \
+            bash "$bench/mo-run-gateway-put-ab-pressure.sh" "$bench" \
+            --corpora 128 16384 65536 --samples 2048 --repeats 2 | tee "$out/summary.txt"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: gateway-put-latency
+          path: ${{ runner.temp }}/gateway-put-latency
+          if-no-files-found: warn

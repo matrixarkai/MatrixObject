@@ -6,7 +6,7 @@ cargo build --release --locked --all-features     --bin metaserver --bin chunkse
 
 export BIN="$CARGO_TARGET_DIR/release"
 export RUN=$(mktemp -d /var/tmp/mo-matrixobject-ceph-latency.XXXXXX)
-export BASE_PORT=18400
+export BASE_PORT="${BASE_PORT:-18400}"
 export META=raft3
 export THREADS=8
 export MATRIXOBJECT_REPLICA_THREADS=12
