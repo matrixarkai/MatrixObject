@@ -151,10 +151,12 @@ Erasure coding is opt-in per write (`ObjectWriteOptions::erasure_unit_bytes`); a
 asks for it is unchanged.
 
 **Repair needs no call.** Every `object_server` runs an erasure repair loop beside its reclaim loop.
-A round lists the erasure-coded pages the catalog names, looks at the next
-`MATRIXOBJECT_EC_REPAIR_PAGES_PER_ROUND` of them (default 256, 1 to 65536; the next round carries on
-where this one stopped), and rebuilds the unit of a member whose copy is not the length it must be: a
-member that restarted empty or missed the page. The round repeats every
+A round walks the catalog's listing from where the last round stopped, reads the manifests of at most
+`MATRIXOBJECT_EC_REPAIR_OBJECTS_PER_ROUND` objects (default 512, 1 to 65536), stops reading further
+objects once `MATRIXOBJECT_EC_REPAIR_PAGES_PER_ROUND` erasure-coded pages are found (default 256,
+1 to 65536), and rebuilds the unit of a member whose copy is not the length it must be: a member that
+restarted empty or missed the page. At the end of the listing the next round starts again at the
+beginning. The round repeats every
 `MATRIXOBJECT_EC_REPAIR_INTERVAL_MS` (default 300000, 1000 to 86400000). A value out of range stops
 the door at startup. The rules it keeps:
 
@@ -166,5 +168,6 @@ the door at startup. The rules it keeps:
 - The check is the page's length on each member, one head request per member. It does not find a
   stale redundancy unit or flipped bytes inside a member; those need a scrub that reads the units,
   which does not exist yet.
-- A round reads every manifest the catalog holds, as a reclaim round does, so its cost grows with the
-  number of objects. That cost has not been measured here.
+- A round reads a bounded number of manifests, so its cost to the metadata plane does not grow with
+  the catalog; the time to visit every object does: `objects / objects_per_round` intervals. At the
+  defaults a catalog of 99,000 objects is covered in about 194 rounds, which is about 16 hours.

@@ -772,6 +772,12 @@ jobs:
           cargo test --locked --all-features --test network_metadata_consensus striped_object_writes::a_member_that_restarted_empty_is_rebuilt_by_the_door_without_a_repair_call -- --exact | tee /tmp/erasure-stripes.log
           grep -q '^running 1 test$' /tmp/erasure-stripes.log
           grep -q 'test result: ok. 1 passed' /tmp/erasure-stripes.log
+          cargo test --locked --all-features --test network_metadata_consensus striped_object_writes::two_doors_rebuilding_the_same_member_at_once_leave_it_byte_for_byte_as_it_was -- --exact | tee /tmp/erasure-stripes.log
+          grep -q '^running 1 test$' /tmp/erasure-stripes.log
+          grep -q 'test result: ok. 1 passed' /tmp/erasure-stripes.log
+          cargo test --locked --all-features --test network_metadata_consensus striped_object_writes::an_erasure_repair_round_reads_a_bounded_number_of_manifests_and_still_reaches_every_object -- --exact | tee /tmp/erasure-stripes.log
+          grep -q '^running 1 test$' /tmp/erasure-stripes.log
+          grep -q 'test result: ok. 1 passed' /tmp/erasure-stripes.log
 
       - name: minimum supported Rust
         run: |
