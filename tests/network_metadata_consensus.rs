@@ -3336,6 +3336,12 @@ fn the_s3_door_over_chunk_objects_keeps_attributes_locks_versions_quotas_and_a_c
     assert_eq!(header(&head, "content-type").as_deref(), Some("text/csv"));
     assert_eq!(header(&head, "x-amz-meta-owner").as_deref(), Some("ana"));
     assert!(header(&head, "last-modified").is_some());
+    let get = call("GET", "/docs/report", &[], &[]);
+    assert_eq!(get.status, 200);
+    assert_eq!(get.body, body);
+    assert_eq!(header(&get, "etag"), header(&head, "etag"));
+    assert_eq!(header(&get, "content-type").as_deref(), Some("text/csv"));
+    assert_eq!(header(&get, "x-amz-meta-owner").as_deref(), Some("ana"));
     let retag = "<Tagging><TagSet><Tag><Key>team</Key><Value>data</Value></Tag><Tag><Key>tier</Key><Value>hot</Value></Tag></TagSet></Tagging>";
     assert_eq!(call("PUT", "/docs/report?tagging", &[], retag.as_bytes()).status, 200);
     let tags = text(&call("GET", "/docs/report?tagging", &[], &[]));
