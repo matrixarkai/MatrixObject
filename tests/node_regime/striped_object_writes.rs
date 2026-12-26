@@ -303,7 +303,7 @@ fn the_pages_an_overwrite_replaces_are_reclaimed_on_all_three_members() {
 }
 
 #[test]
-fn a_replicated_page_is_discarded_by_quorum_with_a_member_down_and_a_partial_page_by_member() {
+fn a_replicated_page_is_discarded_by_quorum_with_a_member_down_and_a_page_a_writer_is_still_filling_is_left_alone() {
     use matrixobjectstore_rs::chunk_reclaim::{live_pages_of, Candidates};
     let mut cluster = Cluster::new();
     let copies = cluster.options(None);
@@ -330,9 +330,13 @@ fn a_replicated_page_is_discarded_by_quorum_with_a_member_down_and_a_partial_pag
         }
     }
     cluster.chunks[2] = Some(cluster.start(2));
+    // the old client still holds connections to the member that was stopped
+    cluster.client = cluster.metadata.client(cluster.metadata.leader());
 
-    // A PARTIAL PAGE: a writer put its page on two members and died. No quorum can discard it, and
-    // before this change that stopped every sweep; now it is freed where it is.
+    // A PAGE A WRITER IS STILL FILLING: it is on two members and the writer has not reached the third.
+    // The per-member fallback needs every member at its first write, so it leaves this page alone; the
+    // sweep goes on to free what follows it (on main this page stopped every sweep); and the writer then
+    // reaches the third member and finds all three as it left them.
     let id = matrixobjectstore_rs::PageId {
         chunk_id: matrixobjectstore_rs::ChunkId::new(1, 4242).unwrap(),
         page_index: 0,
@@ -348,12 +352,27 @@ fn a_replicated_page_is_discarded_by_quorum_with_a_member_down_and_a_partial_pag
         chunk_id: 4242,
         page_index: 0,
     };
+    // garbage that comes after it in the sweep: a deleted object of copies
+    let later = cluster
+        .client
+        .write_chunk_object("chunk", "later", None, &bytes(PAGE, 6), &copies, PAGE as u64)
+        .unwrap();
+    let later_pages: Vec<_> = live_pages_of([&later]).into_iter().collect();
+    cluster.client.delete_chunk_object("chunk", "later").unwrap();
     let mut watch = Candidates::new();
     let seen = cluster.client.reclaim_sweep(&mut watch, 10 * grace, grace, &copies).unwrap();
     assert!(seen.freed.is_empty());
     let swept = cluster.client.reclaim_sweep(&mut watch, 11 * grace, grace, &copies).unwrap();
-    assert_eq!(swept.freed, vec![key.clone()], "{swept:?}");
-    assert_eq!(sequence_on_member(&cluster.endpoints[0], &key, &cluster.replica), 2);
-    assert_eq!(sequence_on_member(&cluster.endpoints[1], &key, &cluster.replica), 2);
+    assert_eq!(swept.freed, later_pages, "the sweep is not stopped by the unfinished page: {swept:?}");
+    assert_eq!(sequence_on_member(&cluster.endpoints[0], &key, &cluster.replica), 1);
+    assert_eq!(sequence_on_member(&cluster.endpoints[1], &key, &cluster.replica), 1);
     assert_eq!(sequence_on_member(&cluster.endpoints[2], &key, &cluster.replica), 0);
+
+    // the writer reaches the third member: its first write is accepted, and all three are as written
+    let mut third =
+        matrixobjectstore_rs::cluster::RemoteReplicaClient::connect(&cluster.endpoints[2], &cluster.replica).unwrap();
+    third.write_chunk(id.clone(), 0, &[7u8; 64]).unwrap();
+    for endpoint in &cluster.endpoints {
+        assert_eq!(sequence_on_member(endpoint, &key, &cluster.replica), 1);
+    }
 }

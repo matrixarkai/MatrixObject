@@ -2213,10 +2213,14 @@ impl RemoteReplicaSet {
     ///
     /// Every member is asked first, and nothing is discarded unless every member answered: a member
     /// that cannot be reached is an error, so the caller tries again later and no member has lost
-    /// its copy while another has not been looked at. Then each member that holds the page at
-    /// `first_sequence` has all of its bytes discarded; a member that does not hold it, or holds it
-    /// at a later sequence (swept or rewritten since), is left alone. Returns whether any member
-    /// discarded anything.
+    /// its copy while another has not been looked at.
+    ///
+    /// Nothing is discarded either unless EVERY member holds the page at `first_sequence`, each with
+    /// bytes in it: a writer fills its members one after another, so a page that is missing from a
+    /// member, or already past its first write there, may belong to a writer that is still at work,
+    /// and it is left alone (`Ok(false)`) for a later sweep. Each member's discard is then made only
+    /// if that member is still at `first_sequence` when it arrives. Returns whether anything was
+    /// discarded.
     pub fn discard_first_write_on_each_member(
         &mut self,
         page_id: &PageId,
@@ -2231,16 +2235,17 @@ impl RemoteReplicaSet {
                 Err(error) => return Err(error),
             });
         }
-        let mut discarded = false;
+        let all_at_first_write = heads
+            .iter()
+            .all(|head| head.as_ref().is_some_and(|head| head.write_sequence == first_sequence && head.logical_length != 0));
+        if !all_at_first_write {
+            return Ok(false);
+        }
         for (replica, head) in self.replicas.iter_mut().zip(heads) {
             let Some(head) = head else { continue };
-            if head.write_sequence != first_sequence || head.logical_length == 0 {
-                continue;
-            }
             replica.discard_chunk_if_sequence(page_id, 0, head.logical_length, first_sequence)?;
-            discarded = true;
         }
-        Ok(discarded)
+        Ok(true)
     }
 
     /// Repair one existing page from max(read_quorum, write_quorum) validated copies.
