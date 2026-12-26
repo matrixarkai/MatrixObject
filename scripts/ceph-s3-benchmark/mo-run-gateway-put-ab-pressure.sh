@@ -4,7 +4,7 @@ umask 077
 script_dir=$1
 shift
 curl -fsS -o /dev/null http://127.0.0.1:18410/healthz
-curl -fsS -o /dev/null http://127.0.0.1:18420/healthz
+curl -fsS -o /dev/null http://127.0.0.1:18510/healthz
 disk=$(mktemp -d /var/tmp/mo-ceph-parity-pressure.XXXXXX)
 observations=$(mktemp -d /dev/shm/mo-ceph-parity-pressure.XXXXXX)
 log=$(mktemp "${MO_RESULTS_DIR:-/var/tmp}/put-latency.XXXXXX.jsonl")
@@ -37,7 +37,7 @@ for attempt in {1..30}; do
 done
 [[ -e "$ready" ]]
 printf 'Benchmark log %s\nPressure log %s\n' "$log" "$observations/pressure.tsv"
-taskset -c "${MO_CLIENT_CPUSET:-12,13}" python3 "$script_dir/mo-gateway-put-ab.py" --pressure-gate "$gate" --baseline http://127.0.0.1:18410 --candidate http://127.0.0.1:18420 "$@" >"$log"
+taskset -c "${MO_CLIENT_CPUSET:-12,13}" python3 "$script_dir/mo-gateway-put-ab.py" --pressure-gate "$gate" --baseline http://127.0.0.1:18410 --candidate http://127.0.0.1:18510 "$@" >"$log"
 sleep 1
 kill "$pressure_pid"
 wait "$pressure_pid" || true

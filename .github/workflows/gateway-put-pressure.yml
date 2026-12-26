@@ -54,7 +54,7 @@ jobs:
           ) 2>&1 | tee "$out/baseline-startup.log"
           (
             cd "$RUNNER_TEMP/put-candidate-source"
-            BASE_PORT=18410 CARGO_TARGET_DIR="$RUNNER_TEMP/put-candidate-target" bash "$bench/mo-matrixobject-ceph-lab.sh"
+            BASE_PORT=18500 CARGO_TARGET_DIR="$RUNNER_TEMP/put-candidate-target" bash "$bench/mo-matrixobject-ceph-lab.sh"
           ) 2>&1 | tee "$out/candidate-startup.log"
           sudo env MO_RESULTS_DIR="$out" MO_CLIENT_CPUSET="$MO_CLIENT_CPUSET" MO_PRESSURE_CPUSET="$MO_PRESSURE_CPUSET" \
             bash "$bench/mo-run-gateway-put-ab-pressure.sh" "$bench" \
