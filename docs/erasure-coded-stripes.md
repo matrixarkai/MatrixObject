@@ -22,6 +22,7 @@ This page says what exists, how the client works, and what is deliberately not d
 | Range overwrite of an erasure-coded object | In the tree |
 | Append to an erasure-coded object | In the tree |
 | Per-stripe version that closes the torn-write window | In the tree: every unit carries the version of the write that stored it |
+| Background repair of a member that restarted empty or missed a page | In the tree: the door runs it (`MATRIXOBJECT_EC_REPAIR_INTERVAL_MS`, `MATRIXOBJECT_EC_REPAIR_PAGES_PER_ROUND`) |
 
 Two things that look related are not:
 
@@ -77,7 +78,7 @@ Cost of an append is bounded by the groups the write touches, not by how many ob
   two); if no two agree, as when a data member is down and the redundancy unit is older, the read is
   refused with an error. A repeat of the interrupted write is idempotent and brings the group to one
   version. A read whose data units agree does not read redundancy, so a stale redundancy unit is only
-  noticed by a read that needs it; finding and fixing it without a read is the background repair.
+  noticed by a read that needs it. The background repair compares page lengths and does not find it.
 - **Silent corruption** on a member that still answers is not detected by XOR. The object's page
   digest in its manifest is what catches it; the read path above this client verifies it.
 - **One redundancy unit only.** Two lost members lose data; the client says so.
@@ -146,5 +147,24 @@ and the digest are those of the page, as for a replicated extent.
 
 ## Operating it
 
-Nothing in a running cluster uses this client yet. It is a library type for a writer that talks to the
-members of one Star directly; a cluster is unchanged.
+Erasure coding is opt-in per write (`ObjectWriteOptions::erasure_unit_bytes`); a cluster that never
+asks for it is unchanged.
+
+**Repair needs no call.** Every `object_server` runs an erasure repair loop beside its reclaim loop.
+A round lists the erasure-coded pages the catalog names, looks at the next
+`MATRIXOBJECT_EC_REPAIR_PAGES_PER_ROUND` of them (default 256, 1 to 65536; the next round carries on
+where this one stopped), and rebuilds the unit of a member whose copy is not the length it must be: a
+member that restarted empty or missed the page. The round repeats every
+`MATRIXOBJECT_EC_REPAIR_INTERVAL_MS` (default 300000, 1000 to 86400000). A value out of range stops
+the door at startup. The rules it keeps:
+
+- One member of a page is rebuilt at a time. A page with two members behind has nothing to rebuild
+  from and is reported as skipped.
+- Only pages a live manifest names are touched, and the object's manifest is read again just before a
+  rebuild, so the pages of an object deleted or replaced meanwhile are left alone.
+- A member that cannot be reached is not repaired: the page is skipped and tried in the next round.
+- The check is the page's length on each member, one head request per member. It does not find a
+  stale redundancy unit or flipped bytes inside a member; those need a scrub that reads the units,
+  which does not exist yet.
+- A round reads every manifest the catalog holds, as a reclaim round does, so its cost grows with the
+  number of objects. That cost has not been measured here.

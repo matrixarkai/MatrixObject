@@ -271,6 +271,7 @@ fn run_cluster_gateway(
         worker_threads,
     );
     let reclaim_write = write.clone();
+    let repair_write = write.clone();
     let options = GatewayOptions {
         write,
         replica,
@@ -306,6 +307,17 @@ fn run_cluster_gateway(
     let reclaim = match matrixobjectstore_rs::cluster::reclaim_loop::resolve_reclaim(
         std::env::var("MATRIXOBJECT_RECLAIM_GRACE_MS").ok().as_deref(),
         std::env::var("MATRIXOBJECT_RECLAIM_INTERVAL_MS").ok().as_deref(),
+    ) {
+        Ok(settings) => settings,
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::exit(2);
+        }
+    };
+    // THE REPAIR OF ERASURE-CODED PAGES always runs in this process too: a member that restarted empty is rebuilt.
+    let erasure_repair = match matrixobjectstore_rs::cluster::erasure_repair_loop::resolve_erasure_repair(
+        std::env::var("MATRIXOBJECT_EC_REPAIR_INTERVAL_MS").ok().as_deref(),
+        std::env::var("MATRIXOBJECT_EC_REPAIR_PAGES_PER_ROUND").ok().as_deref(),
     ) {
         Ok(settings) => settings,
         Err(message) => {
@@ -404,6 +416,18 @@ fn run_cluster_gateway(
         std::thread::spawn(move || {
             matrixobjectstore_rs::cluster::reclaim_loop::ReclaimLoop::new(move || (*for_reclaim)(), reclaim_write, reclaim)
                 .run(stop)
+        });
+    }
+    {
+        let stop = Arc::clone(&drain_flag);
+        let for_repair = Arc::clone(&open);
+        std::thread::spawn(move || {
+            matrixobjectstore_rs::cluster::erasure_repair_loop::ErasureRepairLoop::new(
+                move || (*for_repair)(),
+                repair_write,
+                erasure_repair,
+            )
+            .run(stop)
         });
     }
     #[cfg(unix)]
