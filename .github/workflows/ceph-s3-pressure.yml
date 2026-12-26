@@ -1,7 +1,7 @@
 name: MatrixObject and Ceph S3 latency with unsigned requests under heavier disk pressure
 on:
   push:
-    branches: [bench/ceph-s3-unsigned-heavy]
+    branches: [bench/ceph-s3-heavy-baseline-retry]
 permissions:
   contents: read
 jobs:
@@ -11,8 +11,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        order: [0, 1]
-        corpus: [128, 16384, 65536]
+        order: [0]
+        corpus: [128]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -20,9 +20,10 @@ jobs:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@1.98.0
       - name: Install benchmark dependencies
+        timeout-minutes: 5
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends ceph-common ceph-mon ceph-mgr ceph-osd radosgw python3-boto3 protobuf-compiler
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update -qq
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 install -y --no-install-recommends ceph-common ceph-mon ceph-mgr ceph-osd radosgw python3-boto3 protobuf-compiler
       - name: Run matched S3 benchmark
         shell: bash
         env:
