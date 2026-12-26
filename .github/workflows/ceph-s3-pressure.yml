@@ -12,6 +12,7 @@ jobs:
       fail-fast: false
       matrix:
         order: [0, 1]
+        corpus: [128, 16384, 65536]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -25,6 +26,7 @@ jobs:
       - name: Run matched S3 benchmark
         shell: bash
         env:
+          BENCHMARK_CORPUS: ${{ matrix.corpus }}
           BENCHMARK_ORDER: ${{ matrix.order }}
           MO_SERVER_CPUSET: '0,1'
           MO_CLIENT_CPUSET: '2'
@@ -55,10 +57,10 @@ jobs:
           [[ -n "$lab" ]]
           sudo env MO_PRESSURE_SYNC_KIB="$MO_PRESSURE_SYNC_KIB" MO_RESULTS_DIR="$out" MO_CLIENT_CPUSET="$MO_CLIENT_CPUSET" MO_PRESSURE_CPUSET="$MO_PRESSURE_CPUSET" \
             bash "$bench/mo-run-ceph-parity-pressure.sh" "$lab" "$bench" \
-            --corpora 128 16384 65536 --samples 2048 --get-samples 8192 --repeats 1 --first-repeat "$BENCHMARK_ORDER" | tee "$out/summary.txt"
+            --corpora "$BENCHMARK_CORPUS" --samples 2048 --get-samples 8192 --repeats 1 --first-repeat "$BENCHMARK_ORDER" | tee "$out/summary.txt"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: s3-unsigned-heavy-order-${{ matrix.order }}
+          name: s3-unsigned-heavy-${{ matrix.corpus }}-order-${{ matrix.order }}
           path: ${{ runner.temp }}/s3-latency
           if-no-files-found: warn
