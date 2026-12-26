@@ -176,3 +176,74 @@ fn journal_append_preserves_unread_prefix_corruption_detection_and_clean_recover
         b"tail"
     );
 }
+
+#[test]
+fn log_journal_append_full_suffix_decisions_preserve_binary_identity_and_recovery() {
+    let suffixes = [
+        vec![0x7b; 4096],
+        vec![0; 4096],
+        (0..4096).map(|i| if i % 37 == 0 { 5 } else { 0 }).collect(),
+        [vec![0; 31], vec![9; 4034], vec![0; 31]].concat(),
+        vec![0x29; 65536],
+    ];
+    for length in [1, 4095, 4096, 4097, 1024 * 1024] {
+        for suffix in &suffixes {
+            let mut service = service(&vec![0x31; length]);
+            let mut recovered = service.clone();
+            let mut previous = service
+                .prepare_journal_append(&page(), length as u64, suffix)
+                .unwrap()
+                .unwrap();
+            previous.outcome.patches = vec![crate::outcome::BytePatch {
+                offset: length as u64,
+                data: suffix.clone(),
+            }];
+            let prepared = service
+                .prepare_log_journal_append(&page(), length as u64, suffix)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                prepared.to_payload().unwrap(),
+                previous.outcome.to_payload().unwrap()
+            );
+            let counters = PageOutcome::counters(&service);
+            service.write_chunk(page(), length as u64, suffix).unwrap();
+            service.verify_journal_append(&previous).unwrap();
+            let outcome = prepared.with_counters(counters, PageOutcome::counters(&service));
+            PageOutcome::from_payload(&outcome.to_payload().unwrap())
+                .unwrap()
+                .apply(&mut recovered, 10)
+                .unwrap();
+            assert_eq!(
+                recovered.read_chunk_state(&page()).unwrap(),
+                service.read_chunk_state(&page()).unwrap()
+            );
+            assert_eq!(
+                PageOutcome::counters(&recovered),
+                PageOutcome::counters(&service)
+            );
+        }
+    }
+}
+
+#[test]
+fn log_journal_append_keeps_prefix_and_shape_validation() {
+    let mut service = service(&[3; 4096]);
+    for (offset, suffix) in [(0, b"x".as_slice()), (4097, b"x"), (4096, b"")] {
+        assert!(service
+            .prepare_log_journal_append(&page(), offset, suffix)
+            .unwrap()
+            .is_none());
+    }
+    service.corrupt_chunk_payload_for_repair(&page()).unwrap();
+    assert!(matches!(
+        service.prepare_log_journal_append(&page(), 4096, b"tail"),
+        Err(ObjectError::Corruption(_))
+    ));
+    let mut service = self::service(&[3; 4096]);
+    service.begin_mutation_batch("active").unwrap();
+    assert!(service
+        .prepare_log_journal_append(&page(), 4096, b"tail")
+        .unwrap()
+        .is_none());
+}

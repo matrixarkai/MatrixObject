@@ -336,6 +336,19 @@ impl LivePageBacking {
         let state = self.lock()?;
         Ok((state.catalog.pages.len(), state.bytes))
     }
+    pub fn chunk_has_pages(&self, chunk: &crate::ChunkId) -> io::Result<bool> {
+        let state = self.lock()?;
+        let first = PageId {
+            chunk_id: chunk.clone(),
+            page_index: 0,
+        };
+        Ok(state
+            .catalog
+            .pages
+            .range(first..)
+            .next()
+            .is_some_and(|(id, _)| &id.chunk_id == chunk))
+    }
     pub fn metadata(&self, id: &PageId) -> io::Result<Option<CatalogPageMetadata>> {
         Ok(self
             .lock()?

@@ -2,8 +2,8 @@
 // Copyright 2026 MatrixArkAI
 //! Bounded-handle rollover for immutable binary outcome segments.
 use super::outcome_log::{
-    DecidedMutation, DurableOutcomeLog, RecoveredMutation, StoredOutcomePosition,
-    StoredRecordMetadata,
+    DecidedMutation, DurableOutcomeLog, RecoveredMutation, StoredOutcomeInput,
+    StoredOutcomePosition, StoredRecordMetadata,
 };
 use super::{
     argument, directory_sync, invalid, read_at, PayloadExtent, PayloadExtentStore,
@@ -711,19 +711,60 @@ impl SegmentedOutcomeLog {
         sync: impl FnOnce(&File) -> io::Result<()>,
         publish: impl FnOnce(&Path, &ManifestAppend) -> io::Result<()>,
     ) -> io::Result<StoredRecordMetadata> {
+        let mut sync = Some(sync);
+        self.append_using(
+            |active| {
+                active.append_with_sync_metadata(mutations, metadata, |file| {
+                    sync.take().unwrap()(file)
+                })
+            },
+            |statistics, record| statistics.observe(record),
+            publish,
+        )
+    }
+    /// Append separately validated recovery frames with one data sync. Capacity
+    /// admission covers the complete group before writing; rollover therefore
+    /// never seals a segment containing an unsynchronized prefix of this group.
+    pub fn append_record_group(
+        &self,
+        records: &[StoredOutcomeInput<'_>],
+    ) -> io::Result<Vec<StoredRecordMetadata>> {
+        self.append_record_group_with(records, File::sync_data, publish_rollover)
+    }
+    fn append_record_group_with(
+        &self,
+        records: &[StoredOutcomeInput<'_>],
+        sync: impl FnOnce(&File) -> io::Result<()>,
+        publish: impl FnOnce(&Path, &ManifestAppend) -> io::Result<()>,
+    ) -> io::Result<Vec<StoredRecordMetadata>> {
+        let mut sync = Some(sync);
+        self.append_using(
+            |active| {
+                active.append_record_group_with_sync(records, |file| sync.take().unwrap()(file))
+            },
+            |statistics, records| {
+                for record in records {
+                    statistics.observe(record);
+                }
+            },
+            publish,
+        )
+    }
+    fn append_using<T>(
+        &self,
+        mut append: impl FnMut(&DurableOutcomeLog) -> io::Result<T>,
+        observe: impl Fn(&mut OutcomeWriteStatistics, &T),
+        publish: impl FnOnce(&Path, &ManifestAppend) -> io::Result<()>,
+    ) -> io::Result<T> {
         self.healthy()?;
         let mut writer = self
             .writer
             .lock()
             .map_err(|_| invalid("segment writer is poisoned"))?;
         self.healthy()?;
-        let mut sync = Some(sync);
-        match writer
-            .active
-            .append_with_sync_metadata(mutations, metadata, |f| sync.take().unwrap()(f))
-        {
+        match append(&writer.active) {
             Ok(record) => {
-                writer.write_statistics.observe(&record);
+                observe(&mut writer.write_statistics, &record);
                 return Ok(record);
             }
             Err(error)
@@ -803,12 +844,10 @@ impl SegmentedOutcomeLog {
             writer.manifest_length += LINK_BYTES as u64;
             writer.tail_hash = hash.as_ref().try_into().unwrap();
             drop(index);
-            writer
-                .active
-                .append_with_sync_metadata(mutations, metadata, |f| sync.take().unwrap()(f))
+            append(&writer.active)
         })();
         if let Ok(record) = &rollover {
-            writer.write_statistics.observe(record);
+            observe(&mut writer.write_statistics, record);
         } else {
             self.failed.store(true, Ordering::Release);
         }
@@ -1136,3 +1175,7 @@ mod tests;
 mod retention;
 #[cfg(feature = "replica-server")]
 pub(crate) use retention::CompactionSegment;
+
+#[cfg(all(test, unix))]
+#[path = "stored_outcome_segment_group_tests.rs"]
+mod group_tests;

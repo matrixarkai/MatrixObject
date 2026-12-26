@@ -35,6 +35,7 @@ impl Fixture {
                 max_pages: 10,
                 health,
                 log_chunks: None,
+            page_log_storage: false,
             })),
             directory,
             path,

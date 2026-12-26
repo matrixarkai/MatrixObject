@@ -168,13 +168,15 @@ impl PageOutcome {
     }
 
     /// The service must validate prefix identity before calling this constructor.
-    /// Suffix patches and the fingerprints match `between` on the same valid states.
+    /// Sparse patches match `between`; log decisions retain the full suffix.
+    /// Both modes use the same validated state fingerprints.
     #[cfg(feature = "replica-server")]
     pub(crate) fn after_validated_append(
         page: &PageId,
         before: &PageState,
         suffix: &[u8],
-    ) -> Result<PreparedPageAppend, ObjectError> {
+        full_suffix: bool,
+    ) -> Result<Self, ObjectError> {
         let offset = before.data.len();
         let length = offset
             .checked_add(suffix.len())
@@ -194,7 +196,14 @@ impl PageOutcome {
             logical_length: length as u64,
             write_sequence: sequence,
             data_checksum: checksum,
-            patches: Self::byte_patches(&[], suffix, offset as u64),
+            patches: if full_suffix {
+                vec![BytePatch {
+                    offset: offset as u64,
+                    data: suffix.to_vec(),
+                }]
+            } else {
+                Self::byte_patches(&[], suffix, offset as u64)
+            },
             discarded_ranges: Vec::new(),
             after_checksum: crate::chunk_local_state_checksum_from_parts(
                 length as u64,
@@ -207,13 +216,7 @@ impl PageOutcome {
             physical_deltas: vec![0; 4],
         };
         result.checked_encoded_len()?;
-        let mut suffix_sha256 = [0; 32];
-        suffix_sha256.copy_from_slice(ring::digest::digest(&ring::digest::SHA256, suffix).as_ref());
-        Ok(PreparedPageAppend {
-            outcome: result,
-            offset,
-            suffix_sha256,
-        })
+        Ok(result)
     }
     pub fn counters(service: &MatrixReplicaService) -> [u64; 4] {
         [

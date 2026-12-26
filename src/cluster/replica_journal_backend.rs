@@ -13,6 +13,36 @@ pub(super) trait ReplicaJournalBackend: Send {
         Ok(())
     }
 
+    fn log_page_entry(
+        &self,
+        _chunk: &crate::ChunkId,
+    ) -> Option<super::log_page_catalog::LogPageEntry> {
+        None
+    }
+    fn commit_log_pages(
+        &mut self,
+        _pages: Vec<PageOutcome>,
+        _outcome: crate::log_page_outcome::LogPageOutcome,
+        _context: Option<ReplicaServiceSnapshot>,
+    ) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "log page transitions need a segmented journal",
+        ))
+    }
+
+    fn queue_log_pages(
+        &mut self,
+        pages: Vec<PageOutcome>,
+        outcome: crate::log_page_outcome::LogPageOutcome,
+        context: Option<ReplicaServiceSnapshot>,
+    ) -> io::Result<()> {
+        self.commit_log_pages(pages, outcome, context)
+    }
+    fn has_pending_log_pages(&self) -> bool {
+        false
+    }
+
     fn maintenance_status(&self) -> io::Result<ReplicaJournalStatus> {
         let mut status = self.status()?;
         status.version = 2;

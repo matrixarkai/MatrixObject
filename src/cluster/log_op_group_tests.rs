@@ -35,6 +35,7 @@ fn node(dir: &Path) -> NodeReplica {
         journal_checkpoint_after_bytes: 0,
         staged: None,
         max_pages: 65_536,
+        page_log_storage: false,
         health,
         log_chunks: Some(LogChunkStore::open(dir).unwrap()),
     }

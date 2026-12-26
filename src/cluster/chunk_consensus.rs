@@ -1217,6 +1217,7 @@ mod checkpoint_tests {
             used_bytes,
             health,
             log_chunks: None,
+            page_log_storage: false,
         }
     }
     #[test]

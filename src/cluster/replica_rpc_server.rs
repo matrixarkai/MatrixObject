@@ -92,6 +92,7 @@ struct NodeReplica {
     health: Arc<ReplicaHealth>,
     /// Log chunk files, beside the journal. None for a node without durable storage.
     log_chunks: Option<super::log_chunk_store::LogChunkStore>,
+    page_log_storage: bool,
 }
 
 /// How a replica node is sized and bounded.
@@ -112,6 +113,9 @@ pub struct ReplicaNodeOptions {
     /// Explicit opt-in for publication wire v4 integration. Does not authorize metadata
     /// allocation or membership. Production activation requires the cluster protocol.
     pub publication_writes: bool,
+    /// Development opt-in for page-backed log execution. Defaults to false.
+    /// Requires segmented storage with bounded residency and peer recovery.
+    pub page_log_storage: bool,
     /// Largest payload this node will read from a frame.
     ///
     /// A length field arrives before the bytes it describes, so this is the bound on what
@@ -123,7 +127,8 @@ pub struct ReplicaNodeOptions {
     pub capacity_bytes: u64,
     /// Resident page-vector allocation budget. Zero keeps full residency.
     /// Requires segmented standalone storage and peer recovery. Excludes bounded
-    /// request, repair, response-cache and one-page mutation working buffers.
+    /// request, repair and response-cache buffers. A log record may temporarily
+    /// retain one record plus one page through its atomic durable transition.
     pub resident_payload_bytes: u64,
     /// Resident identities, including empty pages. Must be positive.
     pub resident_page_entries: usize,
@@ -148,6 +153,7 @@ impl Default for ReplicaNodeOptions {
             local_recovery_sidecar: true,
             journal_deferred_completion: true,
             publication_writes: false,
+            page_log_storage: false,
             max_payload_bytes: MAX_PAYLOAD_BYTES,
             capacity_bytes: 256 * 1024 * 1024,
             resident_payload_bytes: 0,
@@ -312,6 +318,14 @@ impl ReplicaNodeServer {
                 "publication wire writes require durable standalone storage",
             ));
         }
+        if options.page_log_storage
+            && (segmented.is_none()
+                || options.resident_payload_bytes == 0
+                || options.local_recovery_sidecar)
+        {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
+                "page log storage requires segmented storage, bounded page residency and peer recovery"));
+        }
         if options.capacity_bytes == 0 || options.max_pages == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -416,6 +430,7 @@ impl ReplicaNodeServer {
                 journal_checkpoint_after_bytes: 0,
                 staged: None,
                 max_pages: options.max_pages,
+                page_log_storage: options.page_log_storage,
                 health: Arc::clone(&health),
                 log_chunks: match path {
                     Some(path) => {
@@ -1090,7 +1105,9 @@ fn apply_batch_digests_locked(
     Ok(ReplicaReply::Digests(digests))
 }
 
-fn finish_deferred_journal(guard: &mut NodeReplica) -> Result<(), ObjectError> {
+/// Synchronize pending writes without starting a checkpoint of their current cut.
+/// Shrinking lifecycle mutations schedule maintenance after their durable transition.
+fn sync_deferred_journal(guard: &mut NodeReplica) -> Result<(), ObjectError> {
     if guard.health.failed() {
         return Err(ObjectError::Corruption(
             "replica failed before journal synchronization; restart required".into(),
@@ -1105,6 +1122,14 @@ fn finish_deferred_journal(guard: &mut NodeReplica) -> Result<(), ObjectError> {
             "replica outcome persistence failed: {error}"
         )));
     }
+    Ok(())
+}
+
+fn finish_deferred_journal(guard: &mut NodeReplica) -> Result<(), ObjectError> {
+    sync_deferred_journal(guard)?;
+    let Some(journal) = guard.journal.as_mut() else {
+        return Ok(());
+    };
     if journal.checkpoint_due(guard.journal_checkpoint_after_bytes) {
         let NodeReplica {
             service, journal, ..
@@ -1269,6 +1294,36 @@ fn apply_locked(
     sync_journal: bool,
 ) -> Result<ReplicaReply, ObjectError> {
     check_replica_health(guard)?;
+    if let ReplicaRequest::LogOp(op) = &request {
+        op.validate()?;
+        if guard.page_log_storage && op.op == super::log_op::OP_STORAGE && op.flags != 0 {
+            return Err(ObjectError::PreconditionFailed(
+                "page log combined write probes are not enabled".into(),
+            ));
+        }
+        if op.op != super::log_op::OP_STORAGE {
+            let chunk = crate::ChunkId::new(op.volume, op.chunk)?;
+            let owned = guard
+                .journal
+                .as_ref()
+                .and_then(|journal| journal.log_page_entry(&chunk))
+                .is_some();
+            let new_page_log = guard.page_log_storage
+                && (op.op == super::log_op::OP_INITIALIZE
+                    || (op.op == super::log_op::OP_APPEND
+                        && op.flags == super::log_op::FLAG_CREATE_SEALED))
+                && !guard
+                    .log_chunks
+                    .as_ref()
+                    .map(|store| store.has_flat_log(op.volume, op.chunk))
+                    .transpose()?
+                    .unwrap_or(false);
+            if owned || new_page_log {
+                let reply = guard.apply_page_log(op, max_payload_bytes, sync_journal)?;
+                return Ok(ReplicaReply::LogOp(reply));
+            }
+        }
+    }
     check_page_api_request(guard, &request)?;
     if let ReplicaRequest::JournalControl(command) = request {
         use super::replica_journal_control::{ReplicaJournalControl, ReplicaJournalStatus};
@@ -2277,6 +2332,7 @@ mod journal_failure_tests {
             max_pages: 65_536,
             health,
             log_chunks: None,
+            page_log_storage: false,
         }));
         let make_page = |index| PageId {
             chunk_id: ChunkId::new(7, 9).unwrap(),
@@ -2365,6 +2421,7 @@ mod journal_failure_tests {
             max_pages: 65_536,
             health,
             log_chunks: None,
+            page_log_storage: false,
         }));
         let page = PageId {
             chunk_id: ChunkId::new(7, 10).unwrap(),
@@ -2429,6 +2486,7 @@ mod journal_failure_tests {
             max_pages: 65_536,
             health,
             log_chunks: None,
+            page_log_storage: false,
         }));
         let page = PageId {
             chunk_id: ChunkId::new(1, 2).unwrap(),
@@ -2540,3 +2598,15 @@ mod io_configuration_tests {
 #[cfg(all(test, unix))]
 #[path = "replica_log_page_ownership_tests.rs"]
 mod log_page_ownership_tests;
+
+#[path = "replica_log_page_rpc.rs"]
+mod log_page_rpc;
+
+#[path = "replica_log_page_append.rs"]
+mod log_page_append;
+#[path = "replica_log_page_fence.rs"]
+mod log_page_fence;
+#[path = "replica_log_page_reads.rs"]
+mod log_page_reads;
+#[path = "replica_log_page_seal.rs"]
+mod log_page_seal;

@@ -46,6 +46,18 @@ jobs:
         env:
           RUSTFLAGS: "-D warnings"
 
+      - name: Page log recovery and native client guards
+        run: |
+          set -euo pipefail
+          cargo test --locked --all-features --lib cluster::server::log_page_rpc::tests::page_log_rpc_refuses_combined_writes_before_ownership_or_payload_mutation -- --exact --test-threads=1 | tee /tmp/page-log-capabilities.log
+          grep -q '^test result: ok. 1 passed; 0 failed;' /tmp/page-log-capabilities.log
+          cargo test --locked --all-features --lib cluster::replica_segmented_journal::log_page_commit::tests::log_page_journal_full_chunk_fence_is_atomic_and_preserves_captured_read -- --exact --test-threads=1 | tee /tmp/page-log-fence.log
+          grep -q '^test result: ok. 1 passed; 0 failed;' /tmp/page-log-fence.log
+          cargo test --locked --all-features --lib cluster::meta_server::native_object_path_tests::native_page_log_data_only_appends_cross_pages_and_survive_six_process_restarts -- --exact --nocapture --test-threads=1 | tee /tmp/page-log-native-client.log
+          grep -q '^test result: ok. 1 passed; 0 failed;' /tmp/page-log-native-client.log
+        env:
+          RUSTFLAGS: "-D warnings"
+
       - name: Docs
         run: cargo doc --no-deps --locked
         env:

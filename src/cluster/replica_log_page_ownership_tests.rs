@@ -106,6 +106,7 @@ impl Fixture {
             used_bytes,
             health,
             log_chunks: None,
+            page_log_storage: false,
         }));
         Self {
             replica,
