@@ -335,7 +335,9 @@ mod object_client;
 #[cfg(all(feature = "meta-server", feature = "replica-server"))]
 pub mod reclaim_loop;
 #[cfg(all(feature = "meta-server", feature = "replica-server"))]
-pub use object_client::{ChunkAppendReceipt, ChunkWriteFailure, ObjectWriteFailure, ObjectWriteOptions, ReclaimPlan, ReclaimReport};
+pub mod erasure_repair_loop;
+#[cfg(all(feature = "meta-server", feature = "replica-server"))]
+pub use object_client::{ChunkAppendReceipt, ChunkWriteFailure, ErasureRepairCursor, ErasureRepairReport, ObjectWriteFailure, ObjectWriteOptions, ReclaimPlan, ReclaimReport};
 #[cfg(all(feature = "meta-server", feature = "replica-server"))]
 pub use object_client::OriginalAppendRange;
 

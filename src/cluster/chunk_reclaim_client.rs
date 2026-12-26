@@ -144,6 +144,11 @@ impl RemoteMetaClient {
 
     /// The pages the catalog names now, from the manifests it holds (a page of the listing at a time).
     fn reclaim_live_pages(&mut self) -> Result<std::collections::BTreeSet<PageKey>, ObjectError> {
+        Ok(live_pages_of(self.live_manifests()?.iter()))
+    }
+
+    /// Every manifest of an object the catalog holds now, a page of the listing at a time.
+    fn live_manifests(&mut self) -> Result<Vec<crate::chunk_manifest::ChunkManifest>, ObjectError> {
         let mut manifests = Vec::new();
         let mut after = String::new();
         let mut buckets = Vec::new();
@@ -179,7 +184,7 @@ impl RemoteMetaClient {
                 Err(error) => return Err(error),
             }
         }
-        Ok(live_pages_of(manifests.iter()))
+        Ok(manifests)
     }
 
     /// The first half of a sweep: the inventory first, then the catalog, then which pages have been
