@@ -376,3 +376,86 @@ fn a_replicated_page_is_discarded_by_quorum_with_a_member_down_and_a_page_a_writ
         assert_eq!(sequence_on_member(endpoint, &key, &cluster.replica), 1);
     }
 }
+
+/// The length of every page of the object's first extent (its data pages and the digest page) on
+/// one member, `0` where the member holds nothing.
+fn member_page_lengths(endpoint: &str, extent: &matrixobjectstore_rs::chunk_manifest::ChunkExtent, replica: &ReplicaClientOptions) -> Vec<u64> {
+    let mut member = matrixobjectstore_rs::cluster::RemoteReplicaClient::connect(endpoint, replica).unwrap();
+    let chunk = matrixobjectstore_rs::ChunkId::new(extent.volume_id, extent.chunk_id).unwrap();
+    (0..4)
+        .map(|page| {
+            member
+                .head_chunk(&matrixobjectstore_rs::PageId { chunk_id: chunk.clone(), page_index: page })
+                .map(|head| head.logical_length)
+                .unwrap_or(0)
+        })
+        .collect()
+}
+
+/// A member that comes back EMPTY is rebuilt by the door's own repair loop: nothing calls repair.
+#[test]
+fn a_member_that_restarted_empty_is_rebuilt_by_the_door_without_a_repair_call() {
+    let mut cluster = Cluster::new();
+    let coded = cluster.options(Some(UNIT));
+    let stripe = 4 * PAGE as u64;
+    let object = bytes(2 * PAGE + 777, 9);
+    let manifest = cluster.client.write_chunk_object("chunk", "coded", None, &object, &coded, stripe).unwrap();
+    let extent = manifest.extents[0].clone();
+    let healthy = member_page_lengths(&cluster.endpoints[2], &extent, &cluster.replica);
+    assert!(healthy.iter().filter(|length| **length > 0).count() >= 3, "the member holds the object's pages: {healthy:?}");
+
+    // Member 2 loses its disk: the same address comes back with a journal that has nothing in it.
+    drop(cluster.chunks[2].take());
+    let empty_journal = cluster.metadata.root.join("stripe-2-empty.log");
+    cluster.chunks[2] = Some(processes::start(
+        env!("CARGO_BIN_EXE_chunkserver"),
+        &[
+            ("MATRIXOBJECT_REPLICA_ADDR", &cluster.endpoints[2]),
+            ("MATRIXOBJECT_REPLICA_JOURNAL", empty_journal.to_str().unwrap()),
+        ],
+    ));
+    let before = member_page_lengths(&cluster.endpoints[2], &extent, &cluster.replica);
+    assert!(before.iter().all(|length| *length == 0), "the replacement member is empty: {before:?}");
+
+    // A door runs, as one does in front of any cluster. Nothing is told about the member.
+    let meta: Vec<String> = cluster.metadata.nodes.iter().map(|node| node.as_ref().unwrap().endpoint.clone()).collect();
+    let group_id = cluster.metadata.client(cluster.metadata.leader()).metadata_group_identity().unwrap().group_id;
+    let _door = processes::start(
+        env!("CARGO_BIN_EXE_object_server"),
+        &[
+            ("MATRIXOBJECT_HTTP_ADDR", "127.0.0.1:0"),
+            ("MATRIXOBJECT_BUCKET", "gateway"),
+            ("MATRIXOBJECT_THREADS", "2"),
+            ("MATRIXOBJECT_CLUSTER_META", &meta.join(",")),
+            ("MATRIXOBJECT_CLUSTER_META_GROUP", &group_id.to_string()),
+            ("MATRIXOBJECT_CLUSTER_TIMEOUT_MS", "20000"),
+            ("MATRIXOBJECT_EC_REPAIR_INTERVAL_MS", "1000"),
+        ],
+    );
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let now = member_page_lengths(&cluster.endpoints[2], &extent, &cluster.replica);
+        if now == healthy {
+            break;
+        }
+        assert!(Instant::now() < deadline, "member 2 still holds {now:?}, it should hold {healthy:?}");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+
+    // The rebuilt unit is the right bytes: lose a different member and the object still reads.
+    let options = cluster.options(None);
+    drop(cluster.chunks[0].take());
+    assert_eq!(cluster.client.read_chunk_object("chunk", "coded", &options).unwrap().1, object, "member 0 down");
+    // and every member restarts from its journal
+    drop(cluster.chunks[2].take());
+    cluster.chunks[0] = Some(cluster.start(0));
+    cluster.chunks[2] = Some(processes::start(
+        env!("CARGO_BIN_EXE_chunkserver"),
+        &[
+            ("MATRIXOBJECT_REPLICA_ADDR", &cluster.endpoints[2]),
+            ("MATRIXOBJECT_REPLICA_JOURNAL", empty_journal.to_str().unwrap()),
+        ],
+    ));
+    assert_eq!(cluster.client.read_chunk_object("chunk", "coded", &options).unwrap().1, object, "after a restart");
+    assert_eq!(member_page_lengths(&cluster.endpoints[2], &extent, &cluster.replica), healthy);
+}
