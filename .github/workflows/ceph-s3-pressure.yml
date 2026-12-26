@@ -1,7 +1,7 @@
-name: MatrixObject and Ceph S3 latency
+name: MatrixObject and Ceph S3 latency at higher write pressure
 on:
   push:
-    branches: [bench/ceph-s3-pressure]
+    branches: [bench/ceph-s3-higher-pressure]
 permissions:
   contents: read
 jobs:
@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        order: [0, 1]
+        order: [1]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -28,6 +28,7 @@ jobs:
           MO_SERVER_CPUSET: '0,1'
           MO_CLIENT_CPUSET: '2'
           MO_PRESSURE_CPUSET: '3'
+          MO_PRESSURE_SYNC_KIB: '512'
           MAX_PAGES: '1048576'
         run: |
           set -euo pipefail
@@ -36,6 +37,7 @@ jobs:
           mkdir -p "$out"
           {
             git rev-parse HEAD
+            printf 'pressure_sync_kib=%s\n' "$MO_PRESSURE_SYNC_KIB"
             ceph --version
             uname -sr
             nproc
@@ -48,12 +50,12 @@ jobs:
           sudo env MO_SERVER_CPUSET="$MO_SERVER_CPUSET" bash "$bench/mo-ceph-latency-lab.sh" 2>&1 | tee "$out/ceph-startup.log"
           lab=$(sed -n 's/^Ceph lab \(\/var\/tmp\/mo-ceph-latency\.[[:alnum:]]\+\)$/\1/p' "$out/ceph-startup.log")
           [[ -n "$lab" ]]
-          sudo env MO_RESULTS_DIR="$out" MO_CLIENT_CPUSET="$MO_CLIENT_CPUSET" MO_PRESSURE_CPUSET="$MO_PRESSURE_CPUSET" \
+          sudo env MO_RESULTS_DIR="$out" MO_CLIENT_CPUSET="$MO_CLIENT_CPUSET" MO_PRESSURE_CPUSET="$MO_PRESSURE_CPUSET" MO_PRESSURE_SYNC_KIB="$MO_PRESSURE_SYNC_KIB" \
             bash "$bench/mo-run-ceph-parity-pressure.sh" "$lab" "$bench" \
             --corpora 128 16384 65536 --samples 2048 --get-samples 8192 --repeats 1 --first-repeat "$BENCHMARK_ORDER" | tee "$out/summary.txt"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: s3-latency-order-${{ matrix.order }}
+          name: s3-latency-higher-pressure-order-${{ matrix.order }}
           path: ${{ runner.temp }}/s3-latency
           if-no-files-found: warn

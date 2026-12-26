@@ -9,13 +9,13 @@ import threading
 import time
 
 
-def run(root, rate, workers, gate, ready):
+def run(root, rate, workers, gate, ready, sync_size_kib=128):
     barrier = threading.Barrier(workers, action=ready.touch, timeout=30)
     output = threading.Lock()
     interval = workers / rate
 
     def work(index):
-        payload = os.urandom(128 * 1024)
+        payload = os.urandom(sync_size_kib * 1024)
         with (root / f"load-{index}").open("xb") as stream:
             descriptor = stream.fileno()
             os.posix_fallocate(descriptor, 0, 64 * len(payload))
@@ -59,7 +59,8 @@ if __name__ == "__main__":
     parser.add_argument("--ready", type=Path, required=True)
     parser.add_argument("--syncs", type=int, default=200)
     parser.add_argument("--workers", type=int, default=12)
+    parser.add_argument('--sync-size-kib', type=int, default=128)
     args = parser.parse_args()
-    if min(args.syncs, args.workers) <= 0:
-        parser.error("target rate and worker count must be positive")
-    run(args.directory, args.syncs, args.workers, args.gate, args.ready)
+    if min(args.syncs, args.workers, args.sync_size_kib) <= 0:
+        parser.error("target rate, worker count and write size must be positive")
+    run(args.directory, args.syncs, args.workers, args.gate, args.ready, args.sync_size_kib)
