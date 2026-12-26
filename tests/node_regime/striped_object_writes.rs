@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 //! Objects written erasure-coded across the three members of their group: a new object, then range
-//! overwrites of it. Each is published with the erasure-stripe bit raised, read whole, read with a
-//! member down, and read after every member restarts. Append of such an object stays refused.
+//! overwrites of it, and appends to it. Each is published with the erasure-stripe bit raised, read
+//! whole, read with a member down, and read after every member restarts.
 use super::*;
 use matrixobjectstore_rs::cluster::{
     ChunkGroupCatalog, ChunkGroupConfig, ChunkGroupIdentity, ObjectWriteOptions, ReplicaClientOptions,
@@ -149,13 +149,50 @@ fn a_new_object_is_written_erasure_coded_published_and_read_back_degraded() {
     assert!(stored < 2 * (object.len() as u64 + 128), "members hold {stored} bytes for {} object bytes", object.len());
     cluster.assert_reads("coded", &object);
 
-    // append stays refused, with and without the option, and the object is untouched
+}
+
+#[test]
+fn an_append_to_an_erasure_coded_object_keeps_its_coding_and_reads_back_degraded() {
+    let mut cluster = Cluster::new();
+    let coded = cluster.options(Some(UNIT));
     let copies = cluster.options(None);
-    assert!(cluster.client.append_chunk_object(&manifest, b"more", &copies, stripe).is_err());
-    assert!(cluster.client.append_chunk_object(&manifest, b"more", &coded, stripe).is_err());
-    let refused = cluster.client.append_chunk_object(&manifest, b"more", &coded, stripe).unwrap_err();
+    let stripe = PAGE as u64;
+    let mut model = bytes(2 * PAGE + 777, 5);
+    let first = cluster.client.write_chunk_object("chunk", "app", None, &model, &coded, stripe).unwrap();
+    assert_eq!(first.extents.len(), 3);
+
+    // appended with the default (no) option: the coding is the object's
+    let more = bytes(5000, 8);
+    let second = cluster.client.append_chunk_object(&first, &more, &copies, stripe).unwrap();
+    model.extend_from_slice(&more);
+    assert_eq!(second.generation, first.generation + 1);
+    assert_eq!(second.length, model.len() as u64);
+    assert_eq!(second.extents[..3], first.extents[..], "the extents already there are reused");
+    assert!(second.extents.len() > 3);
+    assert!(second.extents.iter().all(|extent| extent.erasure_unit_bytes() == Some(UNIT as u64)));
+
+    // appended with the matching option, a few bytes: the last extent is short and still coded
+    let tail = bytes(100, 2);
+    let third = cluster.client.append_chunk_object(&second, &tail, &coded, stripe).unwrap();
+    model.extend_from_slice(&tail);
+    assert_eq!(third.length, model.len() as u64);
+    assert!(third.extents.iter().all(|extent| extent.erasure_unit_bytes() == Some(UNIT as u64)));
+    cluster.assert_reads("app", &model);
+
+    // another coding is refused and the object is untouched
+    let other = cluster.options(Some(2 * UNIT));
+    let refused = cluster.client.append_chunk_object(&third, b"x", &other, stripe).unwrap_err();
     assert!(matches!(refused.into_error(), ObjectError::InvalidArgument(_)));
-    assert_eq!(cluster.client.read_chunk_object("chunk", "coded", &copies).unwrap().1, object);
+
+    // an object of copies is not turned into stripes by an append, and stays readable
+    let plain = bytes(2 * PAGE, 4);
+    let stored = cluster.client.write_chunk_object("chunk", "plain", None, &plain, &copies, stripe).unwrap();
+    assert!(cluster.client.append_chunk_object(&stored, b"more", &coded, stripe).is_err());
+    let kept = cluster.client.append_chunk_object(&stored, b"more", &copies, stripe).unwrap();
+    assert!(!kept.has_erasure_coded_extent());
+    let mut expected = plain;
+    expected.extend_from_slice(b"more");
+    assert_eq!(cluster.client.read_chunk_object("chunk", "plain", &copies).unwrap().1, expected);
 }
 
 #[test]
