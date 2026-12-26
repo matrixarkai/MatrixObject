@@ -301,3 +301,59 @@ fn the_pages_an_overwrite_replaces_are_reclaimed_on_all_three_members() {
     let idle = cluster.client.reclaim_sweep(&mut watch, later + 10 * grace, grace, &coded).unwrap();
     assert!(idle.freed.is_empty() && idle.unnamed_pages == 0, "{idle:?}");
 }
+
+#[test]
+fn a_replicated_page_is_discarded_by_quorum_with_a_member_down_and_a_partial_page_by_member() {
+    use matrixobjectstore_rs::chunk_reclaim::{live_pages_of, Candidates};
+    let mut cluster = Cluster::new();
+    let copies = cluster.options(None);
+    let grace = 1_000;
+
+    // A REPLICATED object (copies on all three members), deleted, with a member down at the discard.
+    // The quorum discard still succeeds there, so the per-member fallback is not what runs.
+    let plain = bytes(2 * PAGE, 4);
+    let stored = cluster.client.write_chunk_object("chunk", "plain", None, &plain, &copies, PAGE as u64).unwrap();
+    assert!(!stored.has_erasure_coded_extent());
+    let pages: Vec<_> = live_pages_of([&stored]).into_iter().collect();
+    assert_eq!(pages.len(), 2);
+    cluster.client.delete_chunk_object("chunk", "plain").unwrap();
+    let mut candidates = Candidates::new();
+    cluster.client.reclaim_scan(&mut candidates, 0, grace, &copies).unwrap();
+    let plan = cluster.client.reclaim_scan(&mut candidates, grace, grace, &copies).unwrap();
+    assert_eq!(plan.due_pages().len(), 2);
+    drop(cluster.chunks[2].take());
+    let applied = cluster.client.reclaim_apply(plan).unwrap();
+    assert_eq!(applied.freed.len(), 2, "{applied:?}");
+    for page in &pages {
+        for endpoint in &cluster.endpoints[..2] {
+            assert_eq!(sequence_on_member(endpoint, page, &cluster.replica), 2, "a reachable member discarded {page:?}");
+        }
+    }
+    cluster.chunks[2] = Some(cluster.start(2));
+
+    // A PARTIAL PAGE: a writer put its page on two members and died. No quorum can discard it, and
+    // before this change that stopped every sweep; now it is freed where it is.
+    let id = matrixobjectstore_rs::PageId {
+        chunk_id: matrixobjectstore_rs::ChunkId::new(1, 4242).unwrap(),
+        page_index: 0,
+    };
+    for endpoint in &cluster.endpoints[..2] {
+        let mut member =
+            matrixobjectstore_rs::cluster::RemoteReplicaClient::connect(endpoint, &cluster.replica).unwrap();
+        member.write_chunk(id.clone(), 0, &[7u8; 64]).unwrap();
+    }
+    let key = matrixobjectstore_rs::chunk_reclaim::PageKey {
+        group: "stripe-group".into(),
+        volume_id: 1,
+        chunk_id: 4242,
+        page_index: 0,
+    };
+    let mut watch = Candidates::new();
+    let seen = cluster.client.reclaim_sweep(&mut watch, 10 * grace, grace, &copies).unwrap();
+    assert!(seen.freed.is_empty());
+    let swept = cluster.client.reclaim_sweep(&mut watch, 11 * grace, grace, &copies).unwrap();
+    assert_eq!(swept.freed, vec![key.clone()], "{swept:?}");
+    assert_eq!(sequence_on_member(&cluster.endpoints[0], &key, &cluster.replica), 2);
+    assert_eq!(sequence_on_member(&cluster.endpoints[1], &key, &cluster.replica), 2);
+    assert_eq!(sequence_on_member(&cluster.endpoints[2], &key, &cluster.replica), 0);
+}

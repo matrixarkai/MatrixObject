@@ -2211,23 +2211,29 @@ impl RemoteReplicaSet {
     /// Free a page whose members do not hold the same bytes, such as an erasure-coded page that
     /// keeps one stripe unit on each member, so there is no quorum head to discard against.
     ///
-    /// Each member that still holds the page at `first_sequence` has all of its bytes discarded; a
-    /// member that does not hold it, or holds it at a later sequence (swept or rewritten since),
-    /// is left alone. A member that cannot be reached is an error and nothing is claimed about it, so
-    /// the caller tries again later. Returns whether any member discarded anything.
+    /// Every member is asked first, and nothing is discarded unless every member answered: a member
+    /// that cannot be reached is an error, so the caller tries again later and no member has lost
+    /// its copy while another has not been looked at. Then each member that holds the page at
+    /// `first_sequence` has all of its bytes discarded; a member that does not hold it, or holds it
+    /// at a later sequence (swept or rewritten since), is left alone. Returns whether any member
+    /// discarded anything.
     pub fn discard_first_write_on_each_member(
         &mut self,
         page_id: &PageId,
         first_sequence: u64,
     ) -> Result<bool, ObjectError> {
         self.reconnect_failed();
-        let mut discarded = false;
+        let mut heads = Vec::with_capacity(self.replicas.len());
         for replica in &mut self.replicas {
-            let head = match replica.head_chunk(page_id) {
-                Ok(head) => head,
-                Err(ObjectError::NotFound(_)) => continue,
+            heads.push(match replica.head_chunk(page_id) {
+                Ok(head) => Some(head),
+                Err(ObjectError::NotFound(_)) => None,
                 Err(error) => return Err(error),
-            };
+            });
+        }
+        let mut discarded = false;
+        for (replica, head) in self.replicas.iter_mut().zip(heads) {
+            let Some(head) = head else { continue };
             if head.write_sequence != first_sequence || head.logical_length == 0 {
                 continue;
             }

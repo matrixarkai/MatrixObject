@@ -754,6 +754,9 @@ jobs:
           cargo test --locked --all-features --test network_metadata_consensus striped_object_writes::the_pages_an_overwrite_replaces_are_reclaimed_on_all_three_members -- --exact | tee /tmp/erasure-stripes.log
           grep -q '^running 1 test$' /tmp/erasure-stripes.log
           grep -q 'test result: ok. 1 passed' /tmp/erasure-stripes.log
+          cargo test --locked --all-features --test network_metadata_consensus striped_object_writes::a_replicated_page_is_discarded_by_quorum_with_a_member_down_and_a_partial_page_by_member -- --exact | tee /tmp/erasure-stripes.log
+          grep -q '^running 1 test$' /tmp/erasure-stripes.log
+          grep -q 'test result: ok. 1 passed' /tmp/erasure-stripes.log
 
       - name: minimum supported Rust
         run: |
