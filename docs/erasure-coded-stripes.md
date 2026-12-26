@@ -15,8 +15,8 @@ This page says what exists, how the client works, and what is deliberately not d
 | Client-side encode and decode over chunk server processes (`cluster::StripedReplicaSet`) | **In the tree with this page** |
 | Degraded read (a member down, restarted empty, or short) | With this page |
 | Repair of a member from the others | With this page |
-| Manifest marker for an erasure-coded extent | Not done. Designed below |
-| Capability bit for that marker | Not defined, not raised. A deliberate decision |
+| Manifest marker for an erasure-coded extent (`CHUNK_FLAG_ERASURE_CODED`, stripe unit in the flags) | In the tree. See "Manifest marker and capability" |
+| Capability bit for that marker (`FEATURE_ERASURE_STRIPES`, `1 << 20`) | In the tree, raised by the metadata leader by default |
 | Wiring into the object write and read path | Not done |
 | Per-stripe version that closes the torn-write window | Not done |
 
@@ -76,14 +76,38 @@ Cost of an append is bounded by the groups the write touches, not by how many ob
 - **Writes need every member.** There is no degraded write.
 - **Pages only grow** through this client: no truncate, no write past the end.
 
-## Manifest marker and capability (designed, not built)
+## Manifest marker and capability
 
-A paged extent is valid today only with `flags == CHUNK_FLAG_SEALED`, and every existing reader
-refuses any other flag. So an erasure-coded extent needs a new flag (`CHUNK_FLAG_ERASURE_CODED`)
-plus the layout carried on the extent (data units, unit bytes; one redundancy unit), and a new
-cluster feature bit that metadata admission checks before it will publish a flagged manifest. The bit
-must not be added to the supported set, or raised, until the cluster's owner decides to: raising a
-feature cannot be undone. The existing bits `1 << 2`, `1 << 4` and `1 << 5` are not touched.
+A paged extent used to be valid only with `flags == CHUNK_FLAG_SEALED`. It may now also carry
+`CHUNK_FLAG_ERASURE_CODED` (8), which says the extent's pages are not copied to every member of its
+group: each member holds a different unit of every stripe group, two data units and one XOR
+redundancy unit. Everything else about the extent is the logical page's: `length`, `chunk_offset`
+and the digest are those of the page, as for a replicated extent.
+
+- **The layout is in the flags.** Bits 8 to 15 hold the base-2 logarithm of the stripe unit (9 to 19,
+  that is 512 B to 512 KiB); `erasure_flags(unit_bytes)` builds the flags and
+  `ChunkExtent::erasure_unit_bytes()` reads them back. The group is always three members, two data
+  units and one redundancy unit, so nothing else needs recording. A flag without a valid unit, a unit
+  without the flag, an extent that is not sealed, and a log extent with the flag are all refused.
+- **A page holds a whole number of stripe groups.** `page_bytes` must be a multiple of
+  `2 * unit_bytes`, so no group straddles two pages.
+- **Admission.** A publication that names an erasure-coded extent is refused when it is decided, on
+  the leader, unless the group has raised `FEATURE_ERASURE_STRIPES` (`1 << 20`). An entry already
+  committed is applied whatever the bit says, so a restart replays what the group committed.
+- **Raising the bit.** Nothing in the metadata group raised a feature bit by itself before; an
+  operator declared and raised each one. This is a default-raise mechanism scoped to this one bit.
+  The leader declares the bit for itself (adding it to what it had declared) and, once every journal
+  reader (voters, outgoing voters, learners, incoming learners) has declared it, proposes the
+  ordinary raise through the log. A follower declares through the metadata API when it is given
+  `MATRIXOBJECT_METASERVER_API_ENDPOINTS`; without it a voter declares only while it leads, so a group
+  with a stable leader would not raise the bit until the operator declares for the others.
+  `MATRIXOBJECT_METASERVER_ERASURE_AUTO_RAISE=0` leaves the bit to an operator. The state machine is
+  unchanged: it still refuses a raise that names a reader that has not declared, and a voter or
+  learner that has not declared a raised bit cannot join.
+- **Bits `1 << 2`, `1 << 4` and `1 << 5` are not touched.** This mechanism never raises them.
+- **Readers refuse what they cannot read.** Reading, overwriting or appending to an object that holds
+  an erasure-coded extent as if it were copies is refused until the object path reads and writes
+  through `StripedReplicaSet`.
 
 ## Operating it
 

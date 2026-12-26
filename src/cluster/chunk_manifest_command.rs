@@ -39,6 +39,15 @@ pub(super) fn prepare<'a>(
     reject_initialized(outcome)?;
     crate::native_object_outcome::reject_legacy_write(service, &outcome.object_id()?)?;
     let after = outcome.after()?.clone();
+    // Decided here and never at apply: an entry already committed is always applied, so a group
+    // that raised the bit and later restarts replays what it committed.
+    if after.extents.iter().any(|extent| extent.is_erasure_coded())
+        && !service.cluster_features.has(crate::cluster_features::FEATURE_ERASURE_STRIPES)
+    {
+        return Err(ObjectError::PreconditionFailed(
+            "erasure-coded extents are not enabled for this cluster".into(),
+        ));
+    }
     if service.chunk_catalog.check(outcome, Some(crate::object_manifest::admission_cap()))? {
         Ok(Decision::Change(outcome, after))
     } else {
@@ -129,3 +138,7 @@ impl Drop for ChunkDraft<'_> {
 #[cfg(test)]
 #[path = "initialized_manifest_admission_tests.rs"]
 mod initialized_admission_tests;
+
+#[cfg(test)]
+#[path = "erasure_publication_admission_tests.rs"]
+mod erasure_admission_tests;

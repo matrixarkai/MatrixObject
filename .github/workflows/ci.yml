@@ -685,6 +685,58 @@ jobs:
           grep -q '^running 1 test$' /tmp/feature-raise.log
           grep -q 'test result: ok. 1 passed' /tmp/feature-raise.log
 
+      - name: the leader raises the erasure-stripe bit by default, and only that bit, and erasure-coded extents wait for it
+        run: |
+          set -o pipefail
+          cargo test --locked --all-features --lib chunk_manifest::tests::an_erasure_coded_extent_records_its_stripe_unit_and_survives_a_round_trip -- --exact | tee /tmp/erasure-stripes.log
+          grep -q '^running 1 test$' /tmp/erasure-stripes.log
+          grep -q 'test result: ok. 1 passed' /tmp/erasure-stripes.log
+          cargo test --locked --all-features --lib chunk_manifest::tests::a_stripe_unit_is_a_power_of_two_from_512_bytes_to_512_kib -- --exact | tee /tmp/erasure-stripes.log
+          grep -q '^running 1 test$' /tmp/erasure-stripes.log
+          grep -q 'test result: ok. 1 passed' /tmp/erasure-stripes.log
+          cargo test --locked --all-features --lib chunk_manifest::tests::an_erasure_flag_without_a_valid_unit_or_without_the_seal_is_refused -- --exact | tee /tmp/erasure-stripes.log
+          grep -q '^running 1 test$' /tmp/erasure-stripes.log
+          grep -q 'test result: ok. 1 passed' /tmp/erasure-stripes.log
+          cargo test --locked --all-features --lib chunk_manifest::tests::a_page_holds_a_whole_number_of_stripe_groups -- --exact | tee /tmp/erasure-stripes.log
+          grep -q '^running 1 test$' /tmp/erasure-stripes.log
+          grep -q 'test result: ok. 1 passed' /tmp/erasure-stripes.log
+          cargo test --locked --all-features --lib chunk_manifest::tests::only_a_paged_extent_may_be_erasure_coded -- --exact | tee /tmp/erasure-stripes.log
+          grep -q '^running 1 test$' /tmp/erasure-stripes.log
+          grep -q 'test result: ok. 1 passed' /tmp/erasure-stripes.log
+          cargo test --locked --all-features --lib chunk_object::tests::an_erasure_coded_extent_is_not_planned_as_copies -- --exact | tee /tmp/erasure-stripes.log
+          grep -q '^running 1 test$' /tmp/erasure-stripes.log
+          grep -q 'test result: ok. 1 passed' /tmp/erasure-stripes.log
+          cargo test --locked --all-features --lib cluster::chunk_manifest_command::erasure_admission_tests::an_erasure_coded_publication_is_refused_until_the_group_raises_the_bit -- --exact | tee /tmp/erasure-stripes.log
+          grep -q '^running 1 test$' /tmp/erasure-stripes.log
+          grep -q 'test result: ok. 1 passed' /tmp/erasure-stripes.log
+          cargo test --locked --all-features --lib cluster::chunk_manifest_command::erasure_admission_tests::an_entry_that_was_committed_is_applied_whatever_the_bit_says_now -- --exact | tee /tmp/erasure-stripes.log
+          grep -q '^running 1 test$' /tmp/erasure-stripes.log
+          grep -q 'test result: ok. 1 passed' /tmp/erasure-stripes.log
+          cargo test --locked --all-features --lib cluster::meta_consensus::erasure_feature::tests::a_leader_declares_for_itself_then_raises_only_once_every_reader_has_declared -- --exact | tee /tmp/erasure-stripes.log
+          grep -q '^running 1 test$' /tmp/erasure-stripes.log
+          grep -q 'test result: ok. 1 passed' /tmp/erasure-stripes.log
+          cargo test --locked --all-features --lib cluster::meta_consensus::erasure_feature::tests::only_this_bit_is_ever_raised -- --exact | tee /tmp/erasure-stripes.log
+          grep -q '^running 1 test$' /tmp/erasure-stripes.log
+          grep -q 'test result: ok. 1 passed' /tmp/erasure-stripes.log
+          cargo test --locked --all-features --lib cluster::meta_consensus::erasure_feature::tests::a_learner_that_has_not_declared_holds_the_raise_back -- --exact | tee /tmp/erasure-stripes.log
+          grep -q '^running 1 test$' /tmp/erasure-stripes.log
+          grep -q 'test result: ok. 1 passed' /tmp/erasure-stripes.log
+          cargo test --locked --all-features --lib cluster::meta_consensus::erasure_feature::tests::a_node_outside_the_membership_proposes_nothing -- --exact | tee /tmp/erasure-stripes.log
+          grep -q '^running 1 test$' /tmp/erasure-stripes.log
+          grep -q 'test result: ok. 1 passed' /tmp/erasure-stripes.log
+          cargo test --locked --all-features --lib cluster::meta_consensus::erasure_feature::tests::a_stale_raise_from_a_leader_that_lost_the_term_changes_nothing_twice -- --exact | tee /tmp/erasure-stripes.log
+          grep -q '^running 1 test$' /tmp/erasure-stripes.log
+          grep -q 'test result: ok. 1 passed' /tmp/erasure-stripes.log
+          cargo test --locked --all-features --test network_metadata_consensus the_leader_raises_the_erasure_stripe_bit_by_default_and_no_other_bit -- --exact | tee /tmp/erasure-stripes.log
+          grep -q '^running 1 test$' /tmp/erasure-stripes.log
+          grep -q 'test result: ok. 1 passed' /tmp/erasure-stripes.log
+          cargo test --locked --all-features --test network_metadata_consensus an_erasure_coded_publication_is_refused_until_every_voter_has_declared_the_bit -- --exact | tee /tmp/erasure-stripes.log
+          grep -q '^running 1 test$' /tmp/erasure-stripes.log
+          grep -q 'test result: ok. 1 passed' /tmp/erasure-stripes.log
+          cargo test --locked --all-features --test network_metadata_consensus a_joining_voter_that_has_not_declared_the_raised_bit_is_refused -- --exact | tee /tmp/erasure-stripes.log
+          grep -q '^running 1 test$' /tmp/erasure-stripes.log
+          grep -q 'test result: ok. 1 passed' /tmp/erasure-stripes.log
+
       - name: minimum supported Rust
         run: |
           rustup toolchain install 1.89.0 --profile minimal --no-self-update

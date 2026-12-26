@@ -303,6 +303,9 @@ pub struct MetaNodeServer {
     /// Decide expiry from what the leader has heard (see `LeaderLiveness`); implies report suppression.
     #[cfg(feature = "metadata-consensus")]
     leader_liveness: bool,
+    /// The leader declares and raises `FEATURE_ERASURE_STRIPES` itself (see `erasure_feature`).
+    #[cfg(feature = "metadata-consensus")]
+    erasure_auto_raise: bool,
 }
 
 impl MetaNodeServer {
@@ -368,6 +371,8 @@ impl MetaNodeServer {
             suppress_unchanged_reports: true,
             #[cfg(feature = "metadata-consensus")]
             leader_liveness: true,
+            #[cfg(feature = "metadata-consensus")]
+            erasure_auto_raise: true,
         })
     }
 
@@ -400,6 +405,14 @@ impl MetaNodeServer {
         self.leader_liveness = on;
     }
 
+    /// With consensus, let the leader declare and raise the erasure-stripe feature bit (and no
+    /// other bit) once every journal reader has declared it. On by default; `false` is the
+    /// opt-out, which leaves the bit for an operator to declare and raise. Call before `enable_raft`.
+    #[cfg(feature = "metadata-consensus")]
+    pub fn erasure_auto_raise(&mut self, on: bool) {
+        self.erasure_auto_raise = on;
+    }
+
     /// Enable network consensus after seeding and before serving. Local snapshot
     /// storage and replicated storage must use separate directories.
     #[cfg(feature = "metadata-consensus")]
@@ -427,6 +440,7 @@ impl MetaNodeServer {
             self.options.max_payload_bytes,
             suppress_ms,
             self.leader_liveness,
+            self.erasure_auto_raise,
         )?;
         super::api_tls::pin_file(&directory.join("api.transport"), self.options.tls.is_some())?;
         let node_count = consensus.node_count;

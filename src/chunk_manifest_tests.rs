@@ -431,3 +431,68 @@ fn a_manifest_that_is_not_in_canonical_form_is_refused() {
     canonical.extend_from_slice(&hash.to_le_bytes());
     assert_eq!(ChunkManifest::from_bytes(&canonical).unwrap(), manifest);
 }
+
+fn coded(unit: u64) -> ChunkExtent {
+    let mut extent = paged("group-a", 1, 0, 0, PAGE);
+    extent.flags = erasure_flags(unit).unwrap();
+    extent
+}
+
+#[test]
+fn an_erasure_coded_extent_records_its_stripe_unit_and_survives_a_round_trip() {
+    for unit in [512u64, 4096, 1 << 18, 1 << 19] {
+        let manifest = paged_manifest(vec![coded(unit)]);
+        manifest.validate().unwrap();
+        let again = ChunkManifest::from_bytes(&manifest.to_bytes().unwrap()).unwrap();
+        assert_eq!(again.extents[0].erasure_unit_bytes(), Some(unit));
+        assert!(again.extents[0].is_erasure_coded());
+    }
+    assert_eq!(paged("group-a", 1, 0, 0, PAGE).erasure_unit_bytes(), None);
+    assert!(!paged("group-a", 1, 0, 0, PAGE).is_erasure_coded());
+}
+
+#[test]
+fn a_stripe_unit_is_a_power_of_two_from_512_bytes_to_512_kib() {
+    for bad in [0u64, 1, 256, 3000, 4097, 1 << 20, 1 << 25] {
+        assert_eq!(erasure_flags(bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn an_erasure_flag_without_a_valid_unit_or_without_the_seal_is_refused() {
+    let flagged = |flags: u32| {
+        let mut extent = paged("group-a", 1, 0, 0, PAGE);
+        extent.flags = flags;
+        paged_manifest(vec![extent]).validate().is_err()
+    };
+    assert!(flagged(CHUNK_FLAG_SEALED | CHUNK_FLAG_ERASURE_CODED), "no unit recorded");
+    assert!(flagged(CHUNK_FLAG_SEALED | (12 << 8)), "a unit without the erasure flag");
+    assert!(flagged(CHUNK_FLAG_ERASURE_CODED | (12 << 8)), "not sealed");
+    assert!(flagged(CHUNK_FLAG_SEALED | CHUNK_FLAG_ERASURE_CODED | (8 << 8)), "unit below 512 bytes");
+    assert!(flagged(CHUNK_FLAG_SEALED | CHUNK_FLAG_ERASURE_CODED | (20 << 8)), "unit above 512 KiB");
+    assert!(flagged(erasure_flags(4096).unwrap() | CHUNK_FLAG_TAIL), "a tail flag has no place on a paged extent");
+    assert!(flagged(erasure_flags(4096).unwrap() | (1 << 16)), "an unknown high flag");
+    assert!(!flagged(erasure_flags(4096).unwrap()));
+}
+
+#[test]
+fn a_page_holds_a_whole_number_of_stripe_groups() {
+    // a group is two data units: 3 * 2^18 bytes is not a whole number of 2^20-byte groups
+    let mut manifest = paged_manifest(vec![coded(1 << 19)]);
+    manifest.page_bytes = 3 << 18;
+    manifest.extents[0].length = 3 << 18;
+    manifest.length = 3 << 18;
+    assert!(manifest.validate().is_err());
+    manifest.extents[0].flags = erasure_flags(1 << 17).unwrap();
+    assert!(manifest.validate().is_ok(), "2^18 divides 3 * 2^18");
+}
+
+#[test]
+fn only_a_paged_extent_may_be_erasure_coded() {
+    let mut tail = log(1, 0, 10, CHUNK_FLAG_TAIL);
+    tail.flags |= CHUNK_FLAG_ERASURE_CODED;
+    assert!(log_manifest(vec![tail]).validate().is_err());
+    let mut sealed = log(1, 0, 10, CHUNK_FLAG_SEALED);
+    sealed.flags = erasure_flags(4096).unwrap();
+    assert!(log_manifest(vec![sealed]).validate().is_err());
+}

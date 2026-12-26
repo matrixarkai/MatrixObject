@@ -80,6 +80,16 @@ impl Drop for Voter {
         let _ = std::fs::remove_dir_all(&self.state);
     }
 }
+/// Wait until the leader has committed its own feature entries (it declares the erasure-stripe bit
+/// and then raises it), so that a count of log entries taken afterwards counts only what a test
+/// itself writes. The wait is on the entry's kind, not on a number of entries.
+fn wait_for_group_features(client: &mut RemoteMetaClient) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !client.read_cluster_features().map(|features| features.has(1 << 20)).unwrap_or(false) {
+        assert!(Instant::now() < deadline, "the leader never raised the erasure-stripe bit");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
 /// Report until the one voter is leader and answers.
 fn first_report(client: &mut RemoteMetaClient, used: u64) -> matrixobjectstore_rs::cluster::PlacementNodeSummary {
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -100,6 +110,7 @@ fn a_node_that_reports_on_time_costs_no_raft_entry_and_a_silent_one_expires_with
     let mut client = voter.client();
     let first = first_report(&mut client, 100);
     assert!(first.online);
+    wait_for_group_features(&mut client);
     let steady = voter.committed();
     let started = Instant::now();
     while started.elapsed() < Duration::from_secs(9) {

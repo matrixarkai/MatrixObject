@@ -21,6 +21,10 @@ thread_local! {
     /// Whether the voters of the next `Group` built on this thread decide expiry from the replicated stamp
     /// (`MATRIXOBJECT_METASERVER_LEADER_LIVENESS=0`), for tests of what the replicated stamp means.
     static REPLICATED_STAMPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// 0: the leader never declares or raises the erasure-stripe bit (the tests that read exact
+    /// feature and log state). 1: it does, and every voter is told the API endpoints so a follower
+    /// declares too. 2: it does, with no endpoints, so only a voter that has led has declared.
+    static ERASURE_AUTO_RAISE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     // MATRIXOBJECT_METASERVER_FORGET_PREFIXES for the voters of the next Group built on this thread.
     static FORGET_PREFIXES: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }
@@ -217,6 +221,12 @@ impl Group {
         }
         if REPLICATED_STAMPS.with(|flag| flag.get()) {
             environment.push(("MATRIXOBJECT_METASERVER_LEADER_LIVENESS", "0"));
+        }
+        let api_endpoints = self.api_addresses.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(",");
+        match ERASURE_AUTO_RAISE.with(|flag| flag.get()) {
+            0 => environment.push(("MATRIXOBJECT_METASERVER_ERASURE_AUTO_RAISE", "0")),
+            1 => environment.push(("MATRIXOBJECT_METASERVER_API_ENDPOINTS", api_endpoints.as_str())),
+            _ => {}
         }
         drop(self.reservations[i].take());
         let node = processes::start(env!("CARGO_BIN_EXE_metaserver"), &environment);
@@ -3423,3 +3433,159 @@ fn the_s3_door_over_chunk_objects_keeps_attributes_locks_versions_quotas_and_a_c
     let _ = std::fs::remove_dir_all(&root);
 }
 
+
+const ERASURE_BIT: u64 = 1 << 20;
+
+/// A one-page paged object. `coded` marks its extent erasure-coded with a 4 KiB stripe unit:
+/// `SEALED (1) | ERASURE_CODED (8) | unit shift 12 << 8`. The page holds two 4 KiB data units.
+fn erasure_manifest(key: &str, generation: u64, coded: bool) -> matrixobjectstore_rs::chunk_manifest::ChunkManifest {
+    use matrixobjectstore_rs::chunk_manifest::{ChunkExtent, ChunkManifest, CHUNK_KIND_PAGED, CHUNK_MANIFEST_FORMAT};
+    ChunkManifest {
+        format_version: CHUNK_MANIFEST_FORMAT,
+        bucket: "bucket".into(),
+        key: key.into(),
+        generation,
+        length: 8192,
+        extents: vec![ChunkExtent {
+            group: "group-a".into(),
+            volume_id: 1,
+            chunk_id: 1,
+            kind: CHUNK_KIND_PAGED,
+            object_offset: 0,
+            chunk_offset: 0,
+            length: 8192,
+            flags: if coded { 1 | 8 | (12 << 8) } else { 1 },
+            digest: vec![7; 32],
+            ..Default::default()
+        }],
+        kind: CHUNK_KIND_PAGED,
+        page_bytes: 8192,
+        ..Default::default()
+    }
+}
+
+fn publish_manifest(
+    client: &mut RemoteMetaClient,
+    before: Option<matrixobjectstore_rs::chunk_manifest::ChunkManifest>,
+    after: matrixobjectstore_rs::chunk_manifest::ChunkManifest,
+) -> Result<matrixobjectstore_rs::chunk_manifest::ChunkManifest, matrixobjectstore_rs::ObjectError> {
+    client.publish_chunk_manifest(matrixobjectstore_rs::chunk_catalog::ChunkOutcome::decide(before, after)?)
+}
+
+/// The feature set the leader reports once `bit` is raised; fails the test if it never is.
+#[track_caller]
+fn wait_for_bit(group: &Group, bit: u64, within: Duration) -> matrixobjectstore_rs::cluster_features::ClusterFeatures {
+    let until = Instant::now() + within;
+    loop {
+        let leader = group.leader();
+        if let Ok(features) = group.client(leader).read_cluster_features() {
+            if features.has(bit) {
+                return features;
+            }
+        }
+        assert!(Instant::now() < until, "bit {bit:#x} was never raised within {within:?}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// With no setting at all the metadata leader declares for itself, every voter declares through the
+/// API, and the leader raises the erasure-stripe bit AND NO OTHER; a publication that names an
+/// erasure-coded extent is then admitted. The raise survives losing the leader and restarting every
+/// voter, and nothing keeps being proposed once it is committed.
+#[test]
+fn the_leader_raises_the_erasure_stripe_bit_by_default_and_no_other_bit() {
+    ERASURE_AUTO_RAISE.with(|flag| flag.set(1));
+    let mut group = Group::new();
+    ERASURE_AUTO_RAISE.with(|flag| flag.set(0));
+    let features = wait_for_bit(&group, ERASURE_BIT, Duration::from_secs(40));
+    assert_eq!(features.raised, ERASURE_BIT, "raised {:#x}", features.raised);
+    for voter in 1..=3u64 {
+        assert!(features.declared.get(&voter).is_some_and(|bits| bits & ERASURE_BIT != 0), "voter {voter} did not declare it");
+    }
+    for bit in [1u64 << 2, 1 << 4, 1 << 5] {
+        assert!(!features.has(bit), "bit {bit:#x} must stay unraised");
+    }
+    let mut client = group.client(group.leader());
+    let first = publish_manifest(&mut client, None, erasure_manifest("coded", 1, true)).unwrap();
+    assert_eq!(first.extents[0].flags, 1 | 8 | (12 << 8));
+    // lose the leader: the next one serves the same raised set and admits the next generation
+    let lost = group.leader();
+    group.kill(lost);
+    let next = group.leader();
+    let mut client = group.client(next);
+    assert_eq!(client.read_cluster_features().unwrap().raised, ERASURE_BIT);
+    let second = publish_manifest(&mut client, Some(first), erasure_manifest("coded", 2, true)).unwrap();
+    group.start(lost);
+    for index in 0..3 {
+        group.kill(index);
+    }
+    for index in 0..3 {
+        group.start(index);
+    }
+    let leader = group.leader();
+    let mut client = group.client(leader);
+    assert_eq!(client.read_cluster_features().unwrap().raised, ERASURE_BIT);
+    assert_eq!(client.read_chunk_manifest("bucket", "coded").unwrap(), second);
+    // once committed the raise is never proposed again: the log does not move while nothing writes
+    let wal = group.root.join(leader.to_string()).join("metadata.peer.wal");
+    std::thread::sleep(Duration::from_millis(1500));
+    let steady = node_regime::checkpoints::committed_index(&wal);
+    std::thread::sleep(Duration::from_secs(4));
+    assert_eq!(node_regime::checkpoints::committed_index(&wal), steady, "the log kept growing with nothing to write");
+}
+
+/// The raise needs every journal reader. Voters that are never told the API endpoints declare only
+/// while they lead, so with a stable leader the bit stays low, and an erasure-coded publication is
+/// refused (a replicated one is not) until the missing voters declare.
+#[test]
+fn an_erasure_coded_publication_is_refused_until_every_voter_has_declared_the_bit() {
+    use matrixobjectstore_rs::cluster_features::SUPPORTED_FEATURES;
+    ERASURE_AUTO_RAISE.with(|flag| flag.set(2));
+    let group = Group::new();
+    ERASURE_AUTO_RAISE.with(|flag| flag.set(0));
+    let leader = group.leader();
+    let until = Instant::now() + Duration::from_secs(20);
+    let features = loop {
+        let features = group.client(leader).read_cluster_features().unwrap();
+        if features.declared.get(&(leader as u64 + 1)).is_some_and(|bits| bits & ERASURE_BIT != 0) {
+            break features;
+        }
+        assert!(Instant::now() < until, "the leader never declared for itself");
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    std::thread::sleep(Duration::from_secs(4));
+    let mut client = group.client(group.leader());
+    let now = client.read_cluster_features().unwrap();
+    assert_eq!(now.raised, 0, "raised with a voter that never declared: {features:?}");
+    assert!(now.declared.len() < 3);
+    let error = publish_manifest(&mut client, None, erasure_manifest("coded", 1, true)).unwrap_err().to_string();
+    assert!(error.contains("erasure-coded"), "{error}");
+    publish_manifest(&mut client, None, erasure_manifest("plain", 1, false)).expect("a replicated object does not need the bit");
+    // the missing voters declare; the leader raises by itself and the same publication is admitted
+    for voter in 1..=3u64 {
+        client.declare_voter_features(voter, SUPPORTED_FEATURES).unwrap();
+    }
+    wait_for_bit(&group, ERASURE_BIT, Duration::from_secs(30));
+    let mut client = group.client(group.leader());
+    publish_manifest(&mut client, None, erasure_manifest("coded", 1, true)).unwrap();
+    assert!(!client.read_cluster_features().unwrap().has(1 << 2), "the chunk-manifest bit is never raised by this");
+}
+
+/// A voter that has not declared the raised bit cannot join: it would fail on the first entry that
+/// names an erasure-coded extent.
+#[test]
+fn a_joining_voter_that_has_not_declared_the_raised_bit_is_refused() {
+    use matrixobjectstore_rs::cluster::{MembershipOperation as Op, MembershipRequest};
+    use matrixobjectstore_rs::cluster_features::SUPPORTED_FEATURES;
+    ERASURE_AUTO_RAISE.with(|flag| flag.set(1));
+    let group = Group::with_membership_options(None, None, None, 0, true);
+    ERASURE_AUTO_RAISE.with(|flag| flag.set(0));
+    wait_for_bit(&group, ERASURE_BIT, Duration::from_secs(40));
+    let mut client = group.client(group.leader());
+    let identity = client.metadata_group_identity().unwrap();
+    let add = MembershipRequest { version: 1, bootstrap_id: identity.bootstrap_id, operation: Op::AddLearner as i32, node_id: 4 };
+    let error = client.metadata_membership(add.clone()).unwrap_err().to_string();
+    assert!(error.contains("must declare every raised feature"), "{error}");
+    client.declare_voter_features(4, SUPPORTED_FEATURES).unwrap();
+    assert_eq!(client.metadata_membership(add).unwrap().learners, vec![4]);
+}

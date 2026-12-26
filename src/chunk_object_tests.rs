@@ -227,3 +227,13 @@ fn a_page_cut_short_or_the_wrong_number_of_pages_is_refused() {
     assert!(verify_and_cut_into(extent, 8, &partial[0], digest_page, &[page(1), page(0), page(2)], &mut output).is_err());
     assert_eq!(output, before);
 }
+
+#[test]
+fn an_erasure_coded_extent_is_not_planned_as_copies() {
+    let mut stored = store(&pseudo_random(100), 8, 30);
+    assert!(plan_read(&stored.manifest, 0, 10).is_ok());
+    stored.manifest.extents[0].flags |= crate::chunk_manifest::CHUNK_FLAG_ERASURE_CODED;
+    assert!(stored.manifest.has_erasure_coded_extent());
+    let error = plan_read(&stored.manifest, 0, 10).unwrap_err().to_string();
+    assert!(error.contains("erasure-coded"), "{error}");
+}

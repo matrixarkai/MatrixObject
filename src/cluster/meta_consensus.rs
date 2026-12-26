@@ -35,6 +35,8 @@ use std::{
 };
 #[path = "metadata_feature_admission.rs"]
 mod feature_admission;
+#[path = "metadata_erasure_feature.rs"]
+mod erasure_feature;
 
 const PACKET_LIMIT: usize = 8 * 1024 * 1024;
 const PROPOSALS_PER_BATCH: usize = 8;
@@ -198,6 +200,7 @@ impl MetaConsensus {
         limit: usize,
         suppress_ms: u64,
         liveness_enabled: bool,
+        erasure_auto_raise: bool,
     ) -> io::Result<Self> {
         if options.group_id == 0
             || options.node_id == 0
@@ -411,6 +414,7 @@ impl MetaConsensus {
                 checkpoint,
                 suppress_ms,
                 liveness_enabled,
+                erasure_auto_raise,
             ) {
                 worker_failed.store(true, Ordering::SeqCst);
                 eprintln!("metadata consensus stopped: {error}");
@@ -543,6 +547,7 @@ fn run(
     mut checkpoint: Policy,
     suppress_ms: u64,
     liveness_enabled: bool,
+    erasure_auto_raise: bool,
 ) -> Result<(), RaftError> {
     let ConsensusChannels {
         progress,
@@ -568,6 +573,7 @@ fn run(
     }
     let mut tick = Instant::now();
     let mut lease_sweep = Instant::now();
+    let mut feature_check = Instant::now();
     let mut checkpoint_wait_started = Instant::now();
     let mut pending: VecDeque<Pending> = VecDeque::new();
     let mut queued = VecDeque::new();
@@ -801,6 +807,24 @@ fn run(
                         })
                     });
                     expiry.truncate(PROPOSALS_PER_BATCH - queued.len());
+                }
+            }
+            // The leader declares and raises the erasure-stripe bit (and no other) through the
+            // log, like the sweeper's commands: only on the leader of the applied term, at most
+            // once a second, never beside a feature command already waiting, and only into a
+            // free slot. See `erasure_feature`.
+            if erasure_auto_raise
+                && peer.is_leader()
+                && applied_term.get() == peer.term()
+                && feature_check.elapsed() >= erasure_feature::INTERVAL
+                && queued.len() + expiry.len() < PROPOSALS_PER_BATCH
+                && !queued
+                    .iter()
+                    .any(|request| matches!(&request.request, MetaRequest::Features(command) if !command.is_read()))
+            {
+                feature_check = Instant::now();
+                if let Some(command) = erasure_feature::next_command(service, &peer.membership(), peer.node_id()) {
+                    expiry.push(command);
                 }
             }
             // Cleanup reserves at most half a batch; foreground work keeps the
