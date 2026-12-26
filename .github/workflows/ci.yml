@@ -730,6 +730,9 @@ jobs:
           cargo test --locked --all-features --test network_metadata_consensus the_leader_raises_the_erasure_stripe_bit_by_default_and_no_other_bit -- --exact | tee /tmp/erasure-stripes.log
           grep -q '^running 1 test$' /tmp/erasure-stripes.log
           grep -q 'test result: ok. 1 passed' /tmp/erasure-stripes.log
+          cargo test --locked --all-features --test network_metadata_consensus a_group_with_a_stable_leader_raises_the_erasure_stripe_bit_when_its_peer_list_names_the_api_addresses -- --exact | tee /tmp/erasure-stripes.log
+          grep -q '^running 1 test$' /tmp/erasure-stripes.log
+          grep -q 'test result: ok. 1 passed' /tmp/erasure-stripes.log
           cargo test --locked --all-features --test network_metadata_consensus an_erasure_coded_publication_is_refused_until_every_voter_has_declared_the_bit -- --exact | tee /tmp/erasure-stripes.log
           grep -q '^running 1 test$' /tmp/erasure-stripes.log
           grep -q 'test result: ok. 1 passed' /tmp/erasure-stripes.log

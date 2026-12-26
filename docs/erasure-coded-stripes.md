@@ -98,9 +98,13 @@ and the digest are those of the page, as for a replicated extent.
   operator declared and raised each one. This is a default-raise mechanism scoped to this one bit.
   The leader declares the bit for itself (adding it to what it had declared) and, once every journal
   reader (voters, outgoing voters, learners, incoming learners) has declared it, proposes the
-  ordinary raise through the log. A follower declares through the metadata API when it is given
-  `MATRIXOBJECT_METASERVER_API_ENDPOINTS`; without it a voter declares only while it leads, so a group
-  with a stable leader would not raise the bit until the operator declares for the others.
+  ordinary raise through the log. A follower cannot propose, so it declares through the metadata API,
+  and it finds the other voters' API addresses in the peer list it already has:
+  `MATRIXOBJECT_METASERVER_RAFT_PEERS=1@raft1@api1,2@raft2@api2,3@raft3@api3`. A peer list written
+  the old way (`id@raft_address`, no API address) still works, but then a voter declares only while
+  it leads, so a group whose leader never changes would not raise the bit until the operator declares
+  for the others. The API address rides in the peer list because the Raft peer wire is a separate
+  protocol that carries no client frames and has no way to forward a proposal to the leader.
   `MATRIXOBJECT_METASERVER_ERASURE_AUTO_RAISE=0` leaves the bit to an operator. The state machine is
   unchanged: it still refuses a raise that names a reader that has not declared, and a voter or
   learner that has not declared a raised bit cannot join.
