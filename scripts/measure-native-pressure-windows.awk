@@ -129,7 +129,7 @@ END {
             partner = label
             sub(/-baseline-/, "-candidate-", partner)
             report_pair(label, partner)
-        } else if (label ~ /^wal-[0-9]+-off-[0-9]+$/) {
+        } else if (label ~ /^(wal|ownership)-[0-9]+-off-[0-9]+$/) {
             partner = label
             sub(/-off-/, "-on-", partner)
             report_pair(label, partner)
@@ -143,9 +143,9 @@ END {
             sub(/^revision-128-/, "revision-16384-", partner)
             report_pair(label, partner)
         }
-        if (label ~ /^wal-128-(off|on)-[0-9]+$/) {
+        if (label ~ /^(wal|ownership)-128-(off|on)-[0-9]+$/) {
             partner = label
-            sub(/^wal-128-/, "wal-16384-", partner)
+            sub(/-128-/, "-16384-", partner)
             report_pair(label, partner)
         }
         if (label ~ /^last-file-128-(false|true)-[0-9]+$/) {
