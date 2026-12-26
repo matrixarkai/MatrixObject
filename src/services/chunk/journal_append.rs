@@ -44,6 +44,34 @@ impl MatrixReplicaService {
         offset: u64,
         suffix: &[u8],
     ) -> Result<Option<crate::outcome::PreparedPageAppend>, ObjectError> {
+        let Some(outcome) = self.prepare_journal_append_inner(page, offset, suffix, false)? else {
+            return Ok(None);
+        };
+        let mut suffix_sha256 = [0; 32];
+        suffix_sha256.copy_from_slice(ring::digest::digest(&ring::digest::SHA256, suffix).as_ref());
+        Ok(Some(crate::outcome::PreparedPageAppend {
+            outcome,
+            offset: offset as usize,
+            suffix_sha256,
+        }))
+    }
+
+    pub(crate) fn prepare_log_journal_append(
+        &self,
+        page: &PageId,
+        offset: u64,
+        suffix: &[u8],
+    ) -> Result<Option<crate::outcome::PageOutcome>, ObjectError> {
+        self.prepare_journal_append_inner(page, offset, suffix, true)
+    }
+
+    fn prepare_journal_append_inner(
+        &self,
+        page: &PageId,
+        offset: u64,
+        suffix: &[u8],
+        full_suffix: bool,
+    ) -> Result<Option<crate::outcome::PageOutcome>, ObjectError> {
         if self.keep_ec_sidecar
             || self.active_mutation_batch.is_some()
             || self.writable_admission_error().is_some()
@@ -85,7 +113,8 @@ impl MatrixReplicaService {
                 "journal append prefix checksum mismatch".into(),
             ));
         }
-        crate::outcome::PageOutcome::after_validated_append(page, state, suffix).map(Some)
+        crate::outcome::PageOutcome::after_validated_append(page, state, suffix, full_suffix)
+            .map(Some)
     }
 
     pub(crate) fn verify_journal_append(

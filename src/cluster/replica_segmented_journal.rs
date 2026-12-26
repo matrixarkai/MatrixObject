@@ -41,18 +41,21 @@ fn cancelled() -> io::Error {
 enum Pending {
     Page(PageOutcome),
     Namespace(NamespaceFenceOutcome),
+    Log(crate::log_page_outcome::LogPageOutcome),
 }
 impl Pending {
     fn decided(&self) -> DecidedMutation<'_> {
         match self {
             Self::Page(p) => DecidedMutation::Page(p),
             Self::Namespace(n) => DecidedMutation::NamespaceFence(n),
+            Self::Log(log) => DecidedMutation::LogPage(log),
         }
     }
     fn length(&self) -> usize {
         12 + match self {
             Self::Page(p) => p.encoded_len(),
             Self::Namespace(n) => n.encoded_len(),
+            Self::Log(log) => log.encoded_len(),
         }
     }
 }
@@ -79,6 +82,10 @@ pub(super) struct SegmentedReplicaJournal {
     backing: Option<Arc<LivePageBacking>>,
     metadata_only: bool,
     log_authority: super::log_page_catalog::LogPageCatalog,
+    log_pending: Vec<log_page_commit::LogPacket>,
+    log_pending_bytes: usize,
+    log_pending_heads: std::collections::BTreeMap<crate::PageId, (String, u64)>,
+    log_pending_authority: Option<super::log_page_catalog::LogPageCatalog>,
     empty: ReplicaServiceSnapshot,
     state: Option<CheckpointState>,
     cut: Option<StoredOutcomePosition>,
@@ -217,6 +224,10 @@ impl SegmentedReplicaJournal {
             empty: replica_checkpoint_recovery::scalar_template(),
             state,
             cut,
+            log_pending: Vec::new(),
+            log_pending_bytes: 0,
+            log_pending_heads: std::collections::BTreeMap::new(),
+            log_pending_authority: None,
             pending: Vec::with_capacity(MAX_BATCH_EXTENTS),
             pending_bytes: 0,
             context: None,
@@ -325,7 +336,13 @@ impl SegmentedReplicaJournal {
         Ok(())
     }
     fn page_namespace_available(&self, chunk: &crate::ChunkId) -> Result<(), crate::ObjectError> {
-        if self.log_authority.chunks.contains_key(chunk) {
+        if self
+            .log_pending_authority
+            .as_ref()
+            .unwrap_or(&self.log_authority)
+            .chunks
+            .contains_key(chunk)
+        {
             return Err(crate::ObjectError::PreconditionFailed(
                 "page-backed log chunks require log-aware operations".into(),
             ));
@@ -351,12 +368,16 @@ impl SegmentedReplicaJournal {
                     .map_err(invalid)?;
                 }
             }
+            Pending::Log(_) => {
+                return Err(invalid("log transitions require atomic page admission"))
+            }
         }
         let context = context.ok_or_else(|| invalid("replica outcome has no scalar context"))?;
         let length = pending.length();
         if length > MAX_BATCH_BYTES {
             return Err(invalid("replica outcome exceeds group byte limit"));
         }
+        self.flush_log_packets()?;
         if self.pending.len() == MAX_BATCH_EXTENTS || self.pending_bytes + length > MAX_BATCH_BYTES
         {
             self.flush()?;
@@ -375,6 +396,7 @@ impl SegmentedReplicaJournal {
     }
     fn flush(&mut self) -> io::Result<()> {
         self.health()?;
+        self.flush_log_packets()?;
         if self.pending.is_empty() {
             return Ok(());
         }
@@ -383,9 +405,15 @@ impl SegmentedReplicaJournal {
             .take()
             .ok_or_else(|| invalid("replica group has no scalar context"))?;
         let metadata = replica_checkpoint_recovery::encode_scalars(context)?;
-        // Enqueue caps each group at MAX_BATCH_EXTENTS. Pass only the queued
-        // mutations to the writer.
-        let mut mutations = [self.pending[0].decided(); MAX_BATCH_EXTENTS];
+        // Ordinary groups remain capped at MAX_BATCH_EXTENTS. Atomic log
+        // transitions may also carry a full page set plus the log decision.
+        // Reuse the existing admitted log bound without allocating a vector.
+        const SCRATCH_DECISIONS: usize =
+            crate::durable_payload::outcome_log::MAX_LOG_BATCH_DECISIONS;
+        if self.pending.len() > SCRATCH_DECISIONS {
+            return Err(invalid("replica group exceeds its admitted decision bound"));
+        }
+        let mut mutations = [self.pending[0].decided(); SCRATCH_DECISIONS];
         let mutations = &mut mutations[..self.pending.len()];
         for (mutation, pending) in mutations.iter_mut().zip(&self.pending) {
             *mutation = pending.decided();
@@ -407,6 +435,18 @@ impl SegmentedReplicaJournal {
             .bytes_since_checkpoint
             .checked_add(record.position.length)
             .ok_or_else(|| invalid("checkpoint accounting overflow"))?;
+        for pending in &self.pending {
+            if let Pending::Log(outcome) = pending {
+                if let Err(error) = self.log_authority.fold(outcome) {
+                    *self
+                        .failure
+                        .lock()
+                        .map_err(|_| invalid("journal failure state is poisoned"))? =
+                        Some(error.to_string());
+                    return Err(error);
+                }
+            }
+        }
         self.cut = Some(record.position);
         self.pending.clear();
         self.pending_bytes = 0;
@@ -861,6 +901,36 @@ impl SegmentedReplicaJournal {
     }
 }
 impl ReplicaJournalBackend for SegmentedReplicaJournal {
+    fn log_page_entry(
+        &self,
+        chunk: &crate::ChunkId,
+    ) -> Option<super::log_page_catalog::LogPageEntry> {
+        self.log_pending_authority
+            .as_ref()
+            .unwrap_or(&self.log_authority)
+            .chunks
+            .get(chunk)
+            .cloned()
+    }
+    fn commit_log_pages(
+        &mut self,
+        pages: Vec<PageOutcome>,
+        outcome: crate::log_page_outcome::LogPageOutcome,
+        context: Option<ReplicaServiceSnapshot>,
+    ) -> io::Result<()> {
+        self.commit_page_transition(pages, outcome, context)
+    }
+    fn queue_log_pages(
+        &mut self,
+        pages: Vec<PageOutcome>,
+        outcome: crate::log_page_outcome::LogPageOutcome,
+        context: Option<ReplicaServiceSnapshot>,
+    ) -> io::Result<()> {
+        self.stage_page_transition(pages, outcome, context, false)
+    }
+    fn has_pending_log_pages(&self) -> bool {
+        !self.log_pending.is_empty()
+    }
     fn check_page_namespace(&self, chunk: &crate::ChunkId) -> Result<(), crate::ObjectError> {
         self.page_namespace_available(chunk)
     }
@@ -909,7 +979,12 @@ impl ReplicaJournalBackend for SegmentedReplicaJournal {
             started_epoch,
             published_epoch: self.published_epoch,
             checkpoint_in_flight: started_epoch > self.published_epoch,
-            pending_records: self.pending.len() as u32,
+            pending_records: (self.pending.len()
+                + self
+                    .log_pending
+                    .iter()
+                    .map(log_page_commit::LogPacket::decision_count)
+                    .sum::<usize>()) as u32,
             bytes_since_checkpoint: self.bytes_since_checkpoint,
             journal_bytes: self.log.logical_length()?,
             segments: self.log.segment_count()? as u64,
@@ -1109,3 +1184,6 @@ mod tests;
 
 #[path = "replica_checkpoint_retention.rs"]
 mod retention;
+
+#[path = "replica_log_page_commit.rs"]
+mod log_page_commit;

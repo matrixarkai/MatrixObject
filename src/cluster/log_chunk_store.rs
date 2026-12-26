@@ -290,6 +290,40 @@ impl LogChunkStore {
         }
         Ok(self.native_authority.as_mut().unwrap())
     }
+    pub(super) fn has_flat_log(&self, volume: u64, chunk: u64) -> Result<bool, ObjectError> {
+        self.path(volume, chunk).try_exists().map_err(|e| ObjectError::Corruption(e.to_string()))
+    }
+    pub(super) fn authorize_page_log(
+        &mut self,
+        request: &LogOpRequest,
+        present: bool,
+    ) -> Result<(), ObjectError> {
+        request.validate()?;
+        if request.version != 5 || request.op == OP_STORAGE {
+            return Err(ObjectError::PreconditionFailed("page logs require physical storage qualification".into()));
+        }
+        if request.is_mutation() && !self.publication_writes {
+            return Err(ObjectError::PreconditionFailed("publication wire writes are disabled".into()));
+        }
+        if request.op == OP_INITIALIZE && self.path(request.volume, request.chunk).try_exists().map_err(|e| ObjectError::Corruption(e.to_string()))? {
+            return Err(ObjectError::PreconditionFailed("page log cannot replace an existing flat log file".into()));
+        }
+        let authority = self.native_authority()?;
+        authority.verify_incarnation(request.storage_incarnation().unwrap()).map_err(|e| ObjectError::PreconditionFailed(e.to_string()))?;
+        let initialization = request.initialization_tag().ok_or_else(|| ObjectError::InvalidArgument("native request lacks initialization".into()))?;
+        if request.op == OP_INITIALIZE {
+            authority.reserve(
+                (request.volume, request.chunk), request.generation,
+                request.epoch, initialization, present,
+            ).map_err(|e| ObjectError::PreconditionFailed(e.to_string()))?;
+        } else {
+            authority.authorize(request.volume, request.chunk, request.generation, initialization).map_err(|e| ObjectError::PreconditionFailed(e.to_string()))?;
+        }
+        Ok(())
+    }
+    pub(super) fn complete_page_log(&mut self, volume: u64, chunk: u64) -> Result<(), ObjectError> {
+        self.native_authority()?.complete(volume, chunk).map_err(|e| ObjectError::Corruption(e.to_string()))
+    }
     /// Chunks open now.
     #[cfg(test)]
     pub fn open_chunks(&self) -> usize {

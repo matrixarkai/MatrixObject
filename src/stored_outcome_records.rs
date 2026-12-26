@@ -46,6 +46,25 @@ impl std::error::Error for CapacityExhausted {}
 
 pub use crate::checkpoint_fragment::CheckpointFragment;
 
+/// One independently validated recovery frame in a bounded synchronization group.
+/// Frames keep their existing on-disk versions and original decision identities.
+pub struct StoredOutcomeInput<'a> {
+    pub mutations: &'a [DecidedMutation<'a>],
+    pub metadata: Option<&'a [u8]>,
+}
+const MAX_RECORD_GROUP: usize = 64;
+struct PreparedRecord<'a> {
+    batch: StoredOutcomeBatch,
+    data: Cow<'a, [u8]>,
+    logical_bytes: usize,
+}
+struct PreparedFrame<'a> {
+    record: StoredRecordMetadata,
+    header: Vec<u8>,
+    meaningful_header: usize,
+    data: Cow<'a, [u8]>,
+}
+
 /// An already decided mutation. Persistence does not re-execute a client request.
 #[derive(Clone, Copy)]
 pub enum DecidedMutation<'a> {
@@ -512,6 +531,66 @@ impl DurableOutcomeLog {
         metadata: Option<&[u8]>,
         sync: impl FnOnce(&File) -> io::Result<()>,
     ) -> io::Result<StoredRecordMetadata> {
+        let prepared = self.prepare_record(mutations, metadata)?;
+        let _writer = self.lock_writer()?;
+        let frame = self.prepare_frame(prepared, self.length())?;
+        self.commit_frames(std::slice::from_ref(&frame), sync)?;
+        Ok(frame.record)
+    }
+    /// Synchronize complete independent recovery frames together. The aggregate
+    /// logical decision/context bytes are bounded by the normal batch limit.
+    /// No new tail position is readable until synchronization succeeds.
+    pub fn append_record_group(
+        &self,
+        records: &[StoredOutcomeInput<'_>],
+    ) -> io::Result<Vec<StoredRecordMetadata>> {
+        self.append_record_group_with_sync(records, File::sync_data)
+    }
+    pub(super) fn append_record_group_with_sync(
+        &self,
+        records: &[StoredOutcomeInput<'_>],
+        sync: impl FnOnce(&File) -> io::Result<()>,
+    ) -> io::Result<Vec<StoredRecordMetadata>> {
+        self.store.healthy()?;
+        if records.is_empty() || records.len() > MAX_RECORD_GROUP {
+            return Err(argument("stored record group exceeds its record bound"));
+        }
+        let mut prepared = Vec::with_capacity(records.len());
+        let mut logical_bytes = 0usize;
+        for record in records {
+            let value = self.prepare_record(record.mutations, record.metadata)?;
+            logical_bytes = logical_bytes
+                .checked_add(value.logical_bytes)
+                .ok_or_else(|| argument("stored record group length overflow"))?;
+            if logical_bytes > MAX_BATCH_BYTES {
+                return Err(argument("stored record group exceeds its byte bound"));
+            }
+            prepared.push(value);
+        }
+        let _writer = self.lock_writer()?;
+        let mut at = self.length();
+        let mut frames = Vec::with_capacity(prepared.len());
+        for record in prepared {
+            let frame = self.prepare_frame(record, at)?;
+            at = frame.record.position.offset + frame.record.position.length;
+            frames.push(frame);
+        }
+        self.commit_frames(&frames, sync)?;
+        Ok(frames.into_iter().map(|frame| frame.record).collect())
+    }
+    fn lock_writer(&self) -> io::Result<std::sync::MutexGuard<'_, ()>> {
+        let writer = self.store.writer.lock().map_err(|_| {
+            self.store.failed.store(true, Ordering::Release);
+            invalid("stored outcome writer is poisoned")
+        })?;
+        self.store.healthy()?;
+        Ok(writer)
+    }
+    fn prepare_record<'a>(
+        &self,
+        mutations: &[DecidedMutation<'a>],
+        metadata: Option<&[u8]>,
+    ) -> io::Result<PreparedRecord<'a>> {
         if metadata
             .is_some_and(|bytes| bytes.is_empty() || bytes.len() > MAX_REPLICA_METADATA_BYTES)
         {
@@ -543,7 +622,7 @@ impl DurableOutcomeLog {
         let mut logical = 0usize;
         let mut data_length = 0u64;
         let mut patches = Vec::new();
-        for mutation in mutations {
+        for &mutation in mutations {
             let (original_length, original_sha256) = match mutation {
                 DecidedMutation::Page(page) => page.payload_identity().map_err(object)?,
                 other => {
@@ -596,7 +675,7 @@ impl DurableOutcomeLog {
             }
             decisions.push(decision);
         }
-        let data: Cow<'_, [u8]> = match patches.as_slice() {
+        let data: Cow<'a, [u8]> = match patches.as_slice() {
             [] => Cow::Borrowed(&[]),
             [one] => Cow::Borrowed(one),
             _ => {
@@ -610,7 +689,7 @@ impl DurableOutcomeLog {
         if data.len() > MAX_BATCH_BYTES {
             return Err(argument("stored payload stream exceeds byte limit"));
         }
-        let mut batch = StoredOutcomeBatch {
+        let batch = StoredOutcomeBatch {
             version: if checkpoint_batch {
                 2
             } else if log_batch {
@@ -647,12 +726,20 @@ impl DurableOutcomeLog {
                 &pages,
             )?;
         }
-        let _writer = self.store.writer.lock().map_err(|_| {
-            self.store.failed.store(true, Ordering::Release);
-            invalid("stored outcome writer is poisoned")
-        })?;
-        self.store.healthy()?;
-        let start = self.length();
+        Ok(PreparedRecord {
+            batch,
+            data,
+            logical_bytes: logical + metadata.map_or(0, <[u8]>::len),
+        })
+    }
+    fn prepare_frame<'a>(
+        &self,
+        prepared: PreparedRecord<'a>,
+        start: u64,
+    ) -> io::Result<PreparedFrame<'a>> {
+        let PreparedRecord {
+            mut batch, data, ..
+        } = prepared;
         let mut header = SECTOR_BYTES;
         let mut encoded = Vec::new();
         let mut converged = false;
@@ -685,29 +772,52 @@ impl DurableOutcomeLog {
             return Err(io::Error::other(CapacityExhausted));
         }
         let header = envelope(&encoded, header, span, start, self.store_id());
-        let result = write_frame(
-            &self.store.file,
-            &header,
-            ENVELOPE + encoded.len(),
-            &data,
-            start,
-            end,
-        )
-        .and_then(|()| sync(&self.store.file));
+        Ok(PreparedFrame {
+            record: StoredRecordMetadata {
+                position: StoredOutcomePosition {
+                    version: 1,
+                    store_id: self.store.id.clone(),
+                    offset: start,
+                    length: span,
+                },
+                batch,
+            },
+            header,
+            meaningful_header: ENVELOPE + encoded.len(),
+            data,
+        })
+    }
+    fn commit_frames(
+        &self,
+        frames: &[PreparedFrame<'_>],
+        sync: impl FnOnce(&File) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let result = (|| {
+            for frame in frames {
+                self.write_frame(frame)?;
+            }
+            sync(&self.store.file)
+        })();
         if let Err(error) = result {
             self.store.failed.store(true, Ordering::Release);
             return Err(error);
         }
-        self.store.end.store(end, Ordering::Release);
-        Ok(StoredRecordMetadata {
-            position: StoredOutcomePosition {
-                version: 1,
-                store_id: self.store.id.clone(),
-                offset: start,
-                length: span,
-            },
-            batch,
-        })
+        let last = &frames.last().unwrap().record.position;
+        self.store
+            .end
+            .store(last.offset + last.length, Ordering::Release);
+        Ok(())
+    }
+    fn write_frame(&self, frame: &PreparedFrame<'_>) -> io::Result<()> {
+        let start = frame.record.position.offset;
+        write_frame(
+            &self.store.file,
+            &frame.header,
+            frame.meaningful_header,
+            &frame.data,
+            start,
+            start + frame.record.position.length,
+        )
     }
     fn validate_batch(
         &self,
@@ -1130,3 +1240,7 @@ mod checkpoint_fragment_tests;
 #[cfg(all(test, unix))]
 #[path = "stored_log_page_outcome_tests.rs"]
 mod log_page_tests;
+
+#[cfg(all(test, unix))]
+#[path = "stored_outcome_sync_group_tests.rs"]
+mod sync_group_tests;

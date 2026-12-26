@@ -80,7 +80,8 @@ fn native_object_process_node() {
     let root = PathBuf::from(std::env::var("MATRIXOBJECT_NATIVE_PROCESS_ROOT").unwrap());
     std::fs::create_dir_all(&root).unwrap();
     let address = std::env::var("MATRIXOBJECT_NATIVE_PROCESS_ADDRESS").unwrap();
-    if role == "data" {
+    if role == "data" || role == "data-page" {
+        let page_backed = role == "data-page";
         let mut options = ReplicaNodeOptions {
             publication_writes: true,
             journal_deferred_completion: std::env::var("MATRIXOBJECT_REPLICA_DEFERRED_COMPLETION")
@@ -88,6 +89,12 @@ fn native_object_process_node() {
             max_payload_bytes: 64 * 1024,
             ..Default::default()
         };
+        if page_backed {
+            options.page_log_storage = true;
+            options.local_recovery_sidecar = false;
+            options.resident_payload_bytes = 1024 * 1024;
+            options.resident_page_entries = 2;
+        }
         if std::env::var_os("MATRIXOBJECT_NATIVE_EXTENDED_REPAIR_PAIRS").is_some() {
             // Allow the larger repair fixture to seed 256 KiB pages before timing.
             options.capacity_bytes = 1 << 30;
@@ -103,7 +110,7 @@ fn native_object_process_node() {
                 io_threads
             });
         let journal = root.join("journal");
-        let mut server = if std::env::var_os("MATRIXOBJECT_NATIVE_SEGMENTED_JOURNAL").is_some() {
+        let mut server = if page_backed || std::env::var_os("MATRIXOBJECT_NATIVE_SEGMENTED_JOURNAL").is_some() {
             ReplicaNodeServer::bind_with_segmented_journal(&address, options, &journal)
         } else {
             ReplicaNodeServer::bind_with_journal(&address, options, &journal)
@@ -434,10 +441,26 @@ impl Cluster {
         Self::start_with_groups(2, None, None)
     }
 
+    fn with_backend(
+        gate: Option<std::sync::Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>>,
+        page_backed: bool,
+    ) -> Self {
+        Self::start_with_groups_backend(
+            1, gate.map(|gate| (crate::cluster::log_op::OP_APPEND, gate)), None, page_backed,
+        )
+    }
     fn start_with_groups(
         groups: usize,
         gate: Option<(u32, std::sync::Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>)>,
         drop_reply_for: Option<u32>,
+    ) -> Self {
+        Self::start_with_groups_backend(groups, gate, drop_reply_for, false)
+    }
+    fn start_with_groups_backend(
+        groups: usize,
+        gate: Option<(u32, std::sync::Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>)>,
+        drop_reply_for: Option<u32>,
+        page_backed: bool,
     ) -> Self {
         let root = Self::fixture_root();
         std::fs::create_dir(&root).unwrap();
@@ -450,7 +473,7 @@ impl Cluster {
         for i in 1..=groups * 3 {
             result.data.push(ServerProcess::start(
                 &result.root.join(format!("data-{i}")),
-                "data",
+                if page_backed { "data-page" } else { "data" },
                 i,
                 "127.0.0.1:0",
                 "",
@@ -1849,7 +1872,16 @@ fn native_placement_publishes_to_the_healthy_group_during_drain() {
 
 #[test]
 fn native_object_stages_pins_and_data_only_appends_survive_six_process_restarts() {
-    let mut cluster = Cluster::new();
+    native_object_process_recovery(false, 64);
+}
+
+#[test]
+fn native_page_log_data_only_appends_cross_pages_and_survive_six_process_restarts() {
+    native_object_process_recovery(true, 320);
+}
+
+fn native_object_process_recovery(page_backed: bool, steady_appends: u64) {
+    let mut cluster = Cluster::with_backend(None, page_backed);
     let mut client = cluster.client();
     let mut stage = client
         .begin(
@@ -1890,11 +1922,11 @@ fn native_object_stages_pins_and_data_only_appends_survive_six_process_restarts(
         .unwrap();
     let mut writer = client.writer(&published).unwrap();
     let before = client.metadata_position().unwrap();
-    for index in 1..=64 {
+    for index in 1..=steady_appends {
         let body = vec![index as u8; 4096];
         let identity = AppendIdentity {
             object_incarnation: incarnation,
-            attempt_id: [index as u8; 16],
+            attempt_id: u128::from(index).to_le_bytes(),
             request_offset: writer.length(),
             request_length: body.len() as u64,
         };
@@ -1946,6 +1978,9 @@ fn native_object_stages_pins_and_data_only_appends_survive_six_process_restarts(
         .physical_binding(&published.manifest, published.manifest.extents.len() - 1)
         .unwrap();
     let physical = writer.length() - last.object_offset;
+    if page_backed {
+        assert!(physical > 1024 * 1024, "page-backed tail did not cross a page");
+    }
     let foreign = vec![81; 4096];
     for (member, node) in cluster.data.iter().enumerate() {
         let mut direct = crate::cluster::RemoteReplicaClient::connect(
@@ -2022,7 +2057,7 @@ fn native_object_stages_pins_and_data_only_appends_survive_six_process_restarts(
         "restarted native object bytes differed"
     );
     client.close_pin(&pin).unwrap();
-    println!("NATIVE_OBJECT_PROCESS_EVIDENCE metadata=3 data=3 restarts=6 steady_appends=64 steady_metadata_commits=0 exact_bytes={} original_pending_retry=passed released_pin=refused",expected.len());
+    println!("NATIVE_OBJECT_PROCESS_EVIDENCE metadata=3 data=3 restarts=6 page_backed={page_backed} steady_appends={steady_appends} steady_metadata_commits=0 exact_bytes={} original_pending_retry=passed released_pin=refused",expected.len());
     verify_native_drain(&cluster, &mut client);
 }
 

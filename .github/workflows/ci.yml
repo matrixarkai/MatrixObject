@@ -46,6 +46,18 @@ jobs:
         env:
           RUSTFLAGS: "-D warnings"
 
+      - name: Page log recovery and native client guards
+        run: |
+          set -euo pipefail
+          cargo test --locked --all-features --lib cluster::server::log_page_rpc::tests::page_log_rpc_refuses_combined_writes_before_ownership_or_payload_mutation -- --exact --test-threads=1 | tee /tmp/page-log-capabilities.log
+          grep -q '^test result: ok. 1 passed; 0 failed;' /tmp/page-log-capabilities.log
+          cargo test --locked --all-features --lib cluster::replica_segmented_journal::log_page_commit::tests::log_page_journal_full_chunk_fence_is_atomic_and_preserves_captured_read -- --exact --test-threads=1 | tee /tmp/page-log-fence.log
+          grep -q '^test result: ok. 1 passed; 0 failed;' /tmp/page-log-fence.log
+          cargo test --locked --all-features --lib cluster::meta_server::native_object_path_tests::native_page_log_data_only_appends_cross_pages_and_survive_six_process_restarts -- --exact --nocapture --test-threads=1 | tee /tmp/page-log-native-client.log
+          grep -q '^test result: ok. 1 passed; 0 failed;' /tmp/page-log-native-client.log
+        env:
+          RUSTFLAGS: "-D warnings"
+
       - name: Docs
         run: cargo doc --no-deps --locked
         env:
@@ -2675,13 +2687,14 @@ jobs:
           unset RUST_TEST_NOCAPTURE
           cargo test --locked --features metadata-consensus --lib native_object_path_tests -- --test-threads=1 --color never 2>&1 | tee /tmp/native-object-processes.log
           log=/tmp/native-object-processes.log
-          [ "$(grep -Fxc 'running 20 tests' "$log" || true)" = 1 ]
-          [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 20 ]
+          [ "$(grep -Fxc 'running 21 tests' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 21 ]
           for name in \
             native_allocation_and_publication_fan_out_before_waiting_for_replies \
             native_chunk_recovers_after_durable_write_replies_are_lost \
             native_first_write_reconnects_after_a_probed_replica_restarts \
             native_object_stages_pins_and_data_only_appends_survive_six_process_restarts \
+            native_page_log_data_only_appends_cross_pages_and_survive_six_process_restarts \
             native_placement_publishes_to_the_healthy_group_during_drain \
             native_publication_reconnects_after_a_lost_probe_reply \
             native_publication_reconnects_after_a_sealed_write_replica_restarts \
@@ -2706,7 +2719,7 @@ jobs:
             [ "$(grep -Fc "test cluster::meta_server::native_object_path_tests::$name ... ignored" "$log" || true)" = 1 ]
           done
           [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
-          [ "$(grep -Ec '^test result: ok\. 11 passed; 0 failed; 9 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test result: ok\. 12 passed; 0 failed; 9 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
       - name: initialized objects survive restarts with metadata peer streams
         env:
           MATRIXOBJECT_RAFT_STREAMS: '1'

@@ -29,10 +29,28 @@ pub(super) enum Captured {
     Reads(Vec<ReadPart>),
     Digest(Vec<ReadPart>, bool),
     State(PageReadPlan, u64, String),
+    LogPage(super::super::log_op::LogOpReply, Vec<ReadPart>, usize),
 }
 impl Captured {
     pub fn finish(self) -> Result<ReplicaReply, ObjectError> {
         Ok(match self {
+            Self::LogPage(mut reply, parts, wanted) => {
+                let mut parts = parts.into_iter();
+                reply.data = match parts.next() {
+                    Some(part) => part.finish()?.data,
+                    None => Vec::new(),
+                };
+                if reply.data.len() < wanted {
+                    reply.data.reserve_exact(wanted - reply.data.len());
+                }
+                for part in parts {
+                    reply.data.extend_from_slice(&part.finish()?.data);
+                }
+                if reply.data.len() != wanted {
+                    return Err(corrupt("captured page log read length differs"));
+                }
+                ReplicaReply::LogOp(reply)
+            }
             Self::Ready(reply) => reply,
             Self::Read(part) => ReplicaReply::Read(part.finish()?),
             Self::Reads(parts) => ReplicaReply::Reads(
@@ -74,7 +92,7 @@ impl Captured {
         })
     }
 }
-fn part(
+pub(super) fn part(
     node: &mut NodeReplica,
     id: &PageId,
     offset: u64,
@@ -126,6 +144,20 @@ pub(super) fn capture(
     request: &ReplicaRequest,
     max_payload: usize,
 ) -> Result<Option<Captured>, ObjectError> {
+    if let ReplicaRequest::LogOp(op) = request {
+        if op.op == super::super::log_op::OP_READ {
+            op.validate()?;
+            let chunk = crate::ChunkId::new(op.volume, op.chunk)?;
+            if node
+                .journal
+                .as_ref()
+                .and_then(|journal| journal.log_page_entry(&chunk))
+                .is_some()
+            {
+                return node.capture_page_log_read(op, max_payload).map(Some);
+            }
+        }
+    }
     if !matches!(
         request,
         ReplicaRequest::ReadChunk { .. }

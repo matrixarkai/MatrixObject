@@ -1167,3 +1167,7 @@ fn finish_mutations(
 #[cfg(all(test, unix))]
 #[path = "star_group_commit_tests.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+#[path = "star_page_log_group_tests.rs"]
+mod page_log_tests;
