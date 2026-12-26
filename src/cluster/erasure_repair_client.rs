@@ -7,9 +7,13 @@
 /// What one repair round saw and did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ErasureRepairReport {
-    /// Erasure-coded pages the catalog names now.
+    /// Listing calls this round made to the catalog (32 objects each).
+    pub listing_calls: usize,
+    /// Manifests this round read: the round's whole cost to the metadata plane besides the listing.
+    pub manifests_read: usize,
+    /// Erasure-coded pages the manifests read name.
     pub pages_named: usize,
-    /// Pages this round looked at: at most the round's budget.
+    /// Pages this round looked at.
     pub pages_checked: usize,
     /// Pages that had a member rebuilt, with the member's index in the group.
     pub repaired: Vec<(PageKey, usize)>,
@@ -17,10 +21,12 @@ pub struct ErasureRepairReport {
     pub skipped: Vec<(PageKey, String)>,
 }
 
-/// Where the next round starts, so a budget smaller than the catalog still visits every page.
+/// Where the next round starts in the catalog's listing, so a round that reads only a few objects
+/// still visits every object over enough rounds. Empty means the start of the catalog.
 #[derive(Debug, Default)]
 pub struct ErasureRepairCursor {
-    next: usize,
+    after_bucket: String,
+    after_key: String,
 }
 
 struct ErasureRepairTask {
@@ -32,8 +38,14 @@ struct ErasureRepairTask {
 }
 
 impl RemoteMetaClient {
-    /// One repair round: list the erasure-coded pages the catalog names, look at the next `budget`
-    /// of them, and rebuild the unit of a member that lacks its page.
+    /// One repair round: walk the catalog's listing from the cursor, read the manifests of at most
+    /// `max_objects` objects (stopping early once `max_pages` erasure-coded pages are found), and
+    /// rebuild the unit of a member that lacks its page.
+    ///
+    /// The cost of a round to the metadata plane is bounded by `max_objects` manifest reads and the
+    /// listing calls that cover them, whatever the size of the catalog: a larger catalog takes more
+    /// rounds to cover, never a dearer round. The cursor moves on by what the round read and starts
+    /// again at the beginning once the listing ends.
     ///
     /// A published erasure-coded page is written whole and never changed, so a member whose copy is
     /// not the length it must be has lost it. Only one member of a page is rebuilt at a time: with
@@ -43,53 +55,90 @@ impl RemoteMetaClient {
     pub fn erasure_repair_round(
         &mut self,
         cursor: &mut ErasureRepairCursor,
-        budget: usize,
+        max_objects: usize,
+        max_pages: usize,
         options: &ObjectWriteOptions,
     ) -> Result<ErasureRepairReport, ObjectError> {
-        let manifests = self.live_manifests()?;
-        let mut tasks = Vec::new();
-        for (index, manifest) in manifests.iter().enumerate() {
-            if manifest.deleted || manifest.kind != crate::chunk_manifest::CHUNK_KIND_PAGED || manifest.page_bytes == 0 {
-                continue;
+        let mut report = ErasureRepairReport::default();
+        let mut manifests: Vec<crate::chunk_manifest::ChunkManifest> = Vec::new();
+        let mut tasks: Vec<ErasureRepairTask> = Vec::new();
+        let (mut after, mut after_bucket) = (cursor.after_key.clone(), cursor.after_bucket.clone());
+        'walk: loop {
+            let page = self.list_chunk_manifests(crate::object_manifest::ManifestListRequest {
+                version: 3,
+                bucket: String::new(),
+                after: after.clone(),
+                limit: 32,
+                expected_revision: Vec::new(),
+                after_bucket: after_bucket.clone(),
+            })?;
+            report.listing_calls += 1;
+            for entry in &page.entries {
+                if report.manifests_read >= max_objects || tasks.len() >= max_pages {
+                    break 'walk;
+                }
+                cursor.after_bucket = entry.bucket.clone();
+                cursor.after_key = entry.key.clone();
+                if entry.deleted {
+                    continue;
+                }
+                let manifest = match self.read_chunk_manifest(&entry.bucket, &entry.key) {
+                    Ok(manifest) => manifest,
+                    // deleted between the listing and the read
+                    Err(ObjectError::NotFound(_)) => continue,
+                    Err(error) => return Err(error),
+                };
+                report.manifests_read += 1;
+                if manifest.deleted || manifest.kind != crate::chunk_manifest::CHUNK_KIND_PAGED || manifest.page_bytes == 0 {
+                    continue;
+                }
+                let page_bytes = manifest.page_bytes;
+                let index = manifests.len();
+                let before = tasks.len();
+                for extent in &manifest.extents {
+                    let Some(unit) = extent.erasure_unit_bytes() else { continue };
+                    let chunk = crate::ChunkId::new(extent.volume_id, extent.chunk_id)?;
+                    let first = extent.chunk_offset / page_bytes;
+                    let data = crate::chunk_integrity::data_pages(extent.length, page_bytes);
+                    for local in 0..crate::chunk_integrity::stored_pages(extent.length, page_bytes) {
+                        // the data pages, then the digest page, which holds one digest per data page
+                        let length = if local == data {
+                            data * crate::chunk_integrity::DIGEST_BYTES as u64
+                        } else if local + 1 == data {
+                            extent.length - local * page_bytes
+                        } else {
+                            page_bytes
+                        };
+                        tasks.push(ErasureRepairTask {
+                            manifest: index,
+                            group: extent.group.clone(),
+                            unit: unit as usize,
+                            page: crate::PageId { chunk_id: chunk.clone(), page_index: first + local },
+                            length,
+                        });
+                    }
+                }
+                if tasks.len() > before {
+                    manifests.push(manifest);
+                }
             }
-            let page_bytes = manifest.page_bytes;
-            for extent in &manifest.extents {
-                let Some(unit) = extent.erasure_unit_bytes() else { continue };
-                let chunk = crate::ChunkId::new(extent.volume_id, extent.chunk_id)?;
-                let first = extent.chunk_offset / page_bytes;
-                let data = crate::chunk_integrity::data_pages(extent.length, page_bytes);
-                for local in 0..crate::chunk_integrity::stored_pages(extent.length, page_bytes) {
-                    // the data pages, then the digest page, which holds one digest per data page
-                    let length = if local == data {
-                        data * crate::chunk_integrity::DIGEST_BYTES as u64
-                    } else if local + 1 == data {
-                        extent.length - local * page_bytes
-                    } else {
-                        page_bytes
-                    };
-                    tasks.push(ErasureRepairTask {
-                        manifest: index,
-                        group: extent.group.clone(),
-                        unit: unit as usize,
-                        page: crate::PageId { chunk_id: chunk.clone(), page_index: first + local },
-                        length,
-                    });
+            match (page.has_more, page.entries.last()) {
+                (true, Some(last)) => {
+                    after = last.key.clone();
+                    after_bucket = last.bucket.clone();
+                }
+                _ => {
+                    // the end of the catalog: the next round starts again at the beginning
+                    *cursor = ErasureRepairCursor::default();
+                    break;
                 }
             }
         }
-        let mut report = ErasureRepairReport { pages_named: tasks.len(), ..Default::default() };
-        if tasks.is_empty() {
-            cursor.next = 0;
-            return Ok(report);
-        }
-        let start = cursor.next % tasks.len();
-        let count = budget.min(tasks.len());
-        cursor.next = (start + count) % tasks.len();
+        report.pages_named = tasks.len();
         let mut sets: std::collections::BTreeMap<(String, usize), crate::cluster::StripedReplicaSet> =
             std::collections::BTreeMap::new();
         let mut current: std::collections::BTreeMap<usize, bool> = std::collections::BTreeMap::new();
-        for offset in 0..count {
-            let task = &tasks[(start + offset) % tasks.len()];
+        for task in &tasks {
             let key = PageKey {
                 group: task.group.clone(),
                 volume_id: task.page.chunk_id.volume_id(),

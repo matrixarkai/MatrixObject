@@ -317,6 +317,7 @@ fn run_cluster_gateway(
     // THE REPAIR OF ERASURE-CODED PAGES always runs in this process too: a member that restarted empty is rebuilt.
     let erasure_repair = match matrixobjectstore_rs::cluster::erasure_repair_loop::resolve_erasure_repair(
         std::env::var("MATRIXOBJECT_EC_REPAIR_INTERVAL_MS").ok().as_deref(),
+        std::env::var("MATRIXOBJECT_EC_REPAIR_OBJECTS_PER_ROUND").ok().as_deref(),
         std::env::var("MATRIXOBJECT_EC_REPAIR_PAGES_PER_ROUND").ok().as_deref(),
     ) {
         Ok(settings) => settings,

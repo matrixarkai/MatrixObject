@@ -28,6 +28,11 @@ struct Cluster {
 
 impl Cluster {
     fn new() -> Self {
+        Self::sized(4096, 1 << 28)
+    }
+
+    /// A cluster whose chunk group admits `max_pages` pages and `capacity_bytes` bytes.
+    fn sized(max_pages: u64, capacity_bytes: u64) -> Self {
         // the leader raises the bit by itself once every voter declares it
         ERASURE_AUTO_RAISE.with(|flag| flag.set(1));
         let reservations: Vec<_> = (0..3).map(|_| TcpListener::bind("127.0.0.1:0").unwrap()).collect();
@@ -41,8 +46,8 @@ impl Cluster {
                 version: 3,
                 group_id: 1,
                 node_id: 1,
-                capacity_bytes: 1 << 28,
-                max_pages: 4096,
+                capacity_bytes,
+                max_pages,
                 voters: vec![1, 2, 3],
                 peer_endpoints: Vec::new(),
                 bootstrap_voters: Vec::new(),
@@ -71,7 +76,7 @@ impl Cluster {
         };
         cluster.chunks = (0..3).map(|index| Some(cluster.start(index))).collect();
         for member in &members {
-            cluster.client.heartbeat_placement_node(member, 0, 1 << 28, false, true, wall_ms()).unwrap();
+            cluster.client.heartbeat_placement_node(member, 0, capacity_bytes, false, true, wall_ms()).unwrap();
         }
         wait_for_bit(&cluster.metadata, 1 << 20, Duration::from_secs(40));
         cluster
@@ -420,7 +425,7 @@ fn a_member_that_restarted_empty_is_rebuilt_by_the_door_without_a_repair_call() 
     // A door runs, as one does in front of any cluster. Nothing is told about the member.
     let meta: Vec<String> = cluster.metadata.nodes.iter().map(|node| node.as_ref().unwrap().endpoint.clone()).collect();
     let group_id = cluster.metadata.client(cluster.metadata.leader()).metadata_group_identity().unwrap().group_id;
-    let _door = processes::start(
+    let mut door = processes::start(
         env!("CARGO_BIN_EXE_object_server"),
         &[
             ("MATRIXOBJECT_HTTP_ADDR", "127.0.0.1:0"),
@@ -432,13 +437,27 @@ fn a_member_that_restarted_empty_is_rebuilt_by_the_door_without_a_repair_call() 
             ("MATRIXOBJECT_EC_REPAIR_INTERVAL_MS", "1000"),
         ],
     );
+    // What the door says is read as it goes: nothing else drains its stderr, and a failure should show it.
+    let door_says = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    {
+        let (lines, stderr) = (std::sync::Arc::clone(&door_says), door.child.stderr.take().unwrap());
+        std::thread::spawn(move || {
+            for line in std::io::BufRead::lines(std::io::BufReader::new(stderr)).map_while(Result::ok) {
+                lines.lock().unwrap().push(line);
+            }
+        });
+    }
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
         let now = member_page_lengths(&cluster.endpoints[2], &extent, &cluster.replica);
         if now == healthy {
             break;
         }
-        assert!(Instant::now() < deadline, "member 2 still holds {now:?}, it should hold {healthy:?}");
+        if Instant::now() >= deadline {
+            let said = door_says.lock().unwrap();
+            let tail: Vec<_> = said.iter().rev().take(30).rev().cloned().collect();
+            panic!("member 2 still holds {now:?}, it should hold {healthy:?}; the door said: {tail:#?}");
+        }
         std::thread::sleep(Duration::from_millis(500));
     }
 
@@ -458,4 +477,217 @@ fn a_member_that_restarted_empty_is_rebuilt_by_the_door_without_a_repair_call() 
     ));
     assert_eq!(cluster.client.read_chunk_object("chunk", "coded", &options).unwrap().1, object, "after a restart");
     assert_eq!(member_page_lengths(&cluster.endpoints[2], &extent, &cluster.replica), healthy);
+}
+
+/// Member `index` comes back at its address with a journal that has nothing in it.
+fn replace_with_an_empty_member(cluster: &mut Cluster, index: usize, journal: &str) {
+    drop(cluster.chunks[index].take());
+    let journal = cluster.metadata.root.join(journal);
+    cluster.chunks[index] = Some(processes::start(
+        env!("CARGO_BIN_EXE_chunkserver"),
+        &[
+            ("MATRIXOBJECT_REPLICA_ADDR", &cluster.endpoints[index]),
+            ("MATRIXOBJECT_REPLICA_JOURNAL", journal.to_str().unwrap()),
+        ],
+    ));
+}
+
+/// The bytes a member stores for each of the first four pages of an extent, headers and all.
+fn member_page_bytes(
+    endpoint: &str,
+    extent: &matrixobjectstore_rs::chunk_manifest::ChunkExtent,
+    replica: &ReplicaClientOptions,
+) -> Vec<Vec<u8>> {
+    let mut member = matrixobjectstore_rs::cluster::RemoteReplicaClient::connect(endpoint, replica).unwrap();
+    let chunk = matrixobjectstore_rs::ChunkId::new(extent.volume_id, extent.chunk_id).unwrap();
+    (0..4)
+        .map(|page| {
+            let id = matrixobjectstore_rs::PageId { chunk_id: chunk.clone(), page_index: page };
+            match member.head_chunk(&id) {
+                Ok(head) if head.logical_length > 0 => member.read_chunk(&id, 0, head.logical_length).unwrap().data,
+                _ => Vec::new(),
+            }
+        })
+        .collect()
+}
+
+/// Several doors run this loop over the same pages. Two that rebuild the same member of the same
+/// page at the same moment write the same bytes, because a published page never changes and a
+/// rebuild writes the version the other two members agree on.
+#[test]
+fn two_doors_rebuilding_the_same_member_at_once_leave_it_byte_for_byte_as_it_was() {
+    let mut cluster = Cluster::new();
+    let coded = cluster.options(Some(UNIT));
+    let object = bytes(2 * PAGE + 777, 11);
+    let manifest = cluster.client.write_chunk_object("chunk", "coded", None, &object, &coded, 4 * PAGE as u64).unwrap();
+    let extent = manifest.extents[0].clone();
+    let original = member_page_bytes(&cluster.endpoints[2], &extent, &cluster.replica);
+    assert!(original.iter().filter(|page| !page.is_empty()).count() >= 3);
+
+    let mut both_rebuilt = 0;
+    for trial in 0..3 {
+        replace_with_an_empty_member(&mut cluster, 2, &format!("stripe-2-concurrent-{trial}.log"));
+        assert!(member_page_bytes(&cluster.endpoints[2], &extent, &cluster.replica).iter().all(Vec::is_empty));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let mut door = cluster.metadata.client(cluster.metadata.leader());
+                let options = cluster.options(None);
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    door.erasure_repair_round(&mut Default::default(), 512, 256, &options).unwrap()
+                })
+            })
+            .collect();
+        let reports: Vec<_> = handles.into_iter().map(|handle| handle.join().unwrap()).collect();
+        assert!(reports.iter().all(|report| report.skipped.is_empty()), "{reports:?}");
+        assert!(reports.iter().map(|report| report.repaired.len()).sum::<usize>() >= 1, "{reports:?}");
+        if reports.iter().all(|report| !report.repaired.is_empty()) {
+            both_rebuilt += 1;
+        }
+        assert_eq!(
+            member_page_bytes(&cluster.endpoints[2], &extent, &cluster.replica),
+            original,
+            "trial {trial}: the member holds what it held before it was lost, versions included"
+        );
+        // nothing is left to rebuild
+        let mut door = cluster.metadata.client(cluster.metadata.leader());
+        let again = door.erasure_repair_round(&mut Default::default(), 512, 256, &cluster.options(None)).unwrap();
+        assert!(again.repaired.is_empty() && again.skipped.is_empty(), "{again:?}");
+    }
+    eprintln!("trials in which both doors rebuilt the member: {both_rebuilt} of 3");
+    let options = cluster.options(None);
+    drop(cluster.chunks[0].take());
+    assert_eq!(cluster.client.read_chunk_object("chunk", "coded", &options).unwrap().1, object, "member 0 down");
+}
+
+/// A round reads a bounded number of manifests whatever the catalog holds, and the cursor still
+/// brings it to every object.
+#[test]
+fn an_erasure_repair_round_reads_a_bounded_number_of_manifests_and_still_reaches_every_object() {
+    let mut cluster = Cluster::new();
+    let coded = cluster.options(Some(UNIT));
+    let plain = cluster.options(None);
+    let stripe = 4 * PAGE as u64;
+    let object = bytes(2 * PAGE + 777, 13);
+    // "zz" sorts after every plain object: the round has to walk past them to reach it
+    let manifest = cluster.client.write_chunk_object("chunk", "zz-coded", None, &object, &coded, stripe).unwrap();
+    let extent = manifest.extents[0].clone();
+    let healthy = member_page_lengths(&cluster.endpoints[2], &extent, &cluster.replica);
+    let mut written = 0;
+    let mut grow = |cluster: &mut Cluster, to: usize| {
+        while written < to {
+            cluster.client.write_chunk_object("chunk", &format!("plain-{written:05}"), None, &bytes(100, written), &plain, stripe).unwrap();
+            written += 1;
+        }
+    };
+    let mut door = cluster.metadata.client(cluster.metadata.leader());
+    let options = cluster.options(None);
+    for catalog in [40usize, 200] {
+        grow(&mut cluster, catalog);
+        let mut cursor = matrixobjectstore_rs::cluster::ErasureRepairCursor::default();
+        let report = door.erasure_repair_round(&mut cursor, 16, 256, &options).unwrap();
+        assert_eq!(report.manifests_read, 16, "a catalog of {catalog}: {report:?}");
+        assert!(report.listing_calls <= 2, "a catalog of {catalog}: {report:?}");
+    }
+    // member 2 loses everything; rounds of 16 objects over 201 reach the coded object at the end
+    replace_with_an_empty_member(&mut cluster, 2, "stripe-2-bounded.log");
+    let mut cursor = matrixobjectstore_rs::cluster::ErasureRepairCursor::default();
+    let mut rounds = 0;
+    loop {
+        rounds += 1;
+        let report = door.erasure_repair_round(&mut cursor, 16, 256, &options).unwrap();
+        assert!(report.manifests_read <= 16 && report.listing_calls <= 2, "{report:?}");
+        if !report.repaired.is_empty() {
+            break;
+        }
+        assert!(rounds <= 14, "201 objects at 16 per round take 13 rounds, and the member is still empty");
+    }
+    assert_eq!(member_page_lengths(&cluster.endpoints[2], &extent, &cluster.replica), healthy);
+    assert!(rounds >= 12, "the coded object is last of 201, so {rounds} rounds of 16 is too few");
+}
+
+/// `MEASURE_CORPORA=1000,10000 cargo test --all-features --test network_metadata_consensus
+/// measure_erasure_repair_round -- --ignored --exact --nocapture` (the full path of the test)
+///
+/// What one repair round costs, and what it does to a foreground write, per catalog size.
+#[test]
+#[ignore = "measurement"]
+fn measure_erasure_repair_round_by_catalog_size() {
+    let sizes: Vec<usize> = std::env::var("MEASURE_CORPORA")
+        .unwrap_or_else(|_| "1000,10000".into())
+        .split(',')
+        .map(|size| size.trim().parse().unwrap())
+        .collect();
+    let mut cluster = Cluster::sized(1 << 20, 1 << 36);
+    let coded = cluster.options(Some(UNIT));
+    let plain = cluster.options(None);
+    let stripe = 4 * PAGE as u64;
+    cluster.client.write_chunk_object("chunk", "zz-coded", None, &bytes(2 * PAGE + 777, 1), &coded, stripe).unwrap();
+    let mut door = cluster.metadata.client(cluster.metadata.leader());
+    let options = cluster.options(None);
+    let mut written = 0usize;
+    let percentile = |mut samples: Vec<f64>, at: f64| {
+        samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        samples[((samples.len() - 1) as f64 * at) as usize]
+    };
+    let foreground = |cluster: &mut Cluster, salt: usize| -> Vec<f64> {
+        (0..200)
+            .map(|index| {
+                let started = Instant::now();
+                cluster
+                    .client
+                    .write_chunk_object("chunk", &format!("fg-{salt}-{index}"), None, &bytes(4096, index), &plain, stripe)
+                    .unwrap();
+                started.elapsed().as_secs_f64() * 1000.0
+            })
+            .collect()
+    };
+    for (salt, size) in sizes.into_iter().enumerate() {
+        let started = Instant::now();
+        while written < size {
+            cluster.client.write_chunk_object("chunk", &format!("plain-{written:06}"), None, &bytes(100, written), &plain, stripe).unwrap();
+            written += 1;
+        }
+        eprintln!("catalog {size}: filled in {:.1}s", started.elapsed().as_secs_f64());
+        // a round at the default bounds, from the start of the catalog, three times
+        for round in 0..3 {
+            let mut cursor = matrixobjectstore_rs::cluster::ErasureRepairCursor::default();
+            let started = Instant::now();
+            let report = door.erasure_repair_round(&mut cursor, 512, 256, &options).unwrap();
+            eprintln!(
+                "catalog {size} round {round}: {:.0} ms, {} manifests read, {} listing calls",
+                started.elapsed().as_secs_f64() * 1000.0,
+                report.manifests_read,
+                report.listing_calls
+            );
+        }
+        // foreground 4 KiB writes with the metadata plane idle, then with rounds running back to back
+        let idle = foreground(&mut cluster, salt * 2);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let rounds = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let background = {
+            let mut door = cluster.metadata.client(cluster.metadata.leader());
+            let (stop, rounds, options) = (std::sync::Arc::clone(&stop), std::sync::Arc::clone(&rounds), options.clone());
+            std::thread::spawn(move || {
+                let mut cursor = matrixobjectstore_rs::cluster::ErasureRepairCursor::default();
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    door.erasure_repair_round(&mut cursor, 512, 256, &options).unwrap();
+                    rounds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            })
+        };
+        let busy = foreground(&mut cluster, salt * 2 + 1);
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        background.join().unwrap();
+        eprintln!(
+            "catalog {size}: foreground write p50 {:.1} ms p99 {:.1} ms idle; p50 {:.1} ms p99 {:.1} ms with {} back-to-back rounds running",
+            percentile(idle.clone(), 0.5),
+            percentile(idle, 0.99),
+            percentile(busy.clone(), 0.5),
+            percentile(busy, 0.99),
+            rounds.load(std::sync::atomic::Ordering::SeqCst)
+        );
+    }
 }
