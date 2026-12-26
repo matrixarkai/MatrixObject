@@ -21,7 +21,7 @@ This page says what exists, how the client works, and what is deliberately not d
 | New-object write through `StripedReplicaSet` (opt in with `ObjectWriteOptions::erasure_unit_bytes`) | In the tree. Not the default yet |
 | Range overwrite of an erasure-coded object | In the tree |
 | Append to an erasure-coded object | In the tree |
-| Per-stripe version that closes the torn-write window | Not done |
+| Per-stripe version that closes the torn-write window | In the tree: every unit carries the version of the write that stored it |
 
 Two things that look related are not:
 
@@ -35,7 +35,8 @@ Two things that look related are not:
 ## Addressing
 
 Every member holds exactly one unit of every stripe group, so member `r` stores group `g`'s unit at
-its own page offset `g * unit_bytes`. A member's page is dense: one unit per group, no holes. Which
+its own page offset `g * (unit_bytes + 8)`. A member's page is dense: one slot per group, no holes.
+A slot is an 8-byte little-endian version followed by the unit, stored in one member call. Which
 unit of the group a member holds rotates with `g`, so the redundancy unit is not always on the same
 member and no member carries every write.
 
@@ -68,11 +69,15 @@ Cost of an append is bounded by the groups the write touches, not by how many ob
 
 ## Limits, stated
 
-- **A torn write.** Within a group, data is written before redundancy. A writer that dies between
-  leaves that group's redundancy stale until the same write is repeated (a repeat is idempotent, since
-  it recomputes the group from its data units). Reads that lose no unit never read redundancy and are
-  unaffected, but a degraded read of that group in that window would rebuild wrong bytes. Closing it
-  needs a per-stripe version on the members.
+- **A torn write.** Within a group, data is written before redundancy, and every unit carries the
+  version of the write that stored it (one version per write call, later than any version the write
+  read). A writer that dies in between leaves units of a group at two versions. A read never mixes
+  them: if two of the three units share a version, those are the group's state and the third is
+  rebuilt from them (the old write if the writer died after one unit, the new write if it died after
+  two); if no two agree, as when a data member is down and the redundancy unit is older, the read is
+  refused with an error. A repeat of the interrupted write is idempotent and brings the group to one
+  version. A read whose data units agree does not read redundancy, so a stale redundancy unit is only
+  noticed by a read that needs it; finding and fixing it without a read is the background repair.
 - **Silent corruption** on a member that still answers is not detected by XOR. The object's page
   digest in its manifest is what catches it; the read path above this client verifies it.
 - **One redundancy unit only.** Two lost members lose data; the client says so.
@@ -122,8 +127,8 @@ and the digest are those of the page, as for a replicated extent.
   (`page_bytes` a multiple of twice the unit), flag the extents erasure-coded, and publish. The
   publication is refused unless the group has raised `FEATURE_ERASURE_STRIPES`. The default is `None`
   (copies); nothing turns erasure coding on by itself yet. A striped page write reaches all three
-  members before the publication, but a writer that dies between the data units and the redundancy
-  unit can still leave stale redundancy; that is the torn-write window above.
+  members before the publication. A writer that dies between the data units and the redundancy unit
+  leaves a group at two versions, which reads handle as described under the torn write above.
 - **Overwriting a range.** An overwrite rewrites the extents it touches whole, onto fresh pages, and
   publishes the new stripe map one generation later; untouched extents are reused as they are. The
   rewritten extents keep the coding of the ones they replace, whatever `erasure_unit_bytes` says,

@@ -173,6 +173,77 @@ fn an_erasure_coded_page_survives_a_killed_member_is_repaired_and_survives_a_res
     assert_eq!(fresh.reconstructed_units(), 0, "a full restart loses nothing");
 }
 
+/// A writer that dies part way through a stripe write must never make a degraded read return
+/// bytes that were never written.
+///
+/// A real death is staged with real processes: the write goes to the data members and to a SPARE
+/// server standing in for the redundancy member, so the real redundancy member keeps the old
+/// unit, exactly as if the writer had died before reaching it. A member that is down is one whose
+/// endpoint nothing listens on.
+#[test]
+fn a_write_that_died_before_the_redundancy_unit_never_decodes_to_wrong_bytes() {
+    const DEAD: &str = "127.0.0.1:1";
+    let dir = Dir::new();
+    let nodes: Vec<NodeProcess> = (0..5)
+        .map(|i| start("127.0.0.1:0", &dir.0.join(format!("member-{i}.log")), i, &[]))
+        .collect();
+    let endpoints: Vec<String> = nodes.iter().map(|node| node.endpoint.clone()).collect();
+    let real = endpoints[..3].to_vec();
+    let id = page(21);
+    let group_bytes = 2 * UNIT;
+    let connect = |members: &[&str]| {
+        let members: Vec<String> = members.iter().map(|member| member.to_string()).collect();
+        StripedReplicaSet::connect(&members, 1, UNIT, &options()).unwrap()
+    };
+    let old = bytes(1, group_bytes);
+    let new = bytes(2, group_bytes);
+    let newer = bytes(3, group_bytes);
+
+    let mut healthy = connect(&[&real[0], &real[1], &real[2]]);
+    healthy.write(&id, 0, &old, 0).unwrap();
+    let len = group_bytes as u64;
+    assert_eq!(healthy.read(&id, 0, len, len).unwrap(), old);
+
+    // The writer reaches both data members and dies before the redundancy member: the spare takes
+    // the redundancy unit the real one never receives.
+    let mut dying = connect(&[&real[0], &real[1], &endpoints[3]]);
+    dying.write(&id, 0, &new, len).unwrap();
+    let mut all_up = connect(&[&real[0], &real[1], &real[2]]);
+    assert_eq!(all_up.read(&id, 0, len, len).unwrap(), new, "both data units are the new write");
+    // With a data member down the lost unit would be rebuilt from a stale redundancy unit and the
+    // new unit of the other: bytes nobody wrote. It must be refused.
+    for down in [0usize, 1] {
+        let mut members = [real[0].as_str(), real[1].as_str(), real[2].as_str()];
+        members[down] = DEAD;
+        let result = connect(&members).read(&id, 0, len, len);
+        assert!(
+            matches!(result, Err(ObjectError::Corruption(_))),
+            "member {down} down, redundancy from an older write: {:?}",
+            result.map(|read| read == old || read == new)
+        );
+    }
+    // Repeating the interrupted write brings the group to one version, so every single loss reads.
+    healthy.write(&id, 0, &new, len).unwrap();
+    for down in 0..3usize {
+        let mut members = [real[0].as_str(), real[1].as_str(), real[2].as_str()];
+        members[down] = DEAD;
+        assert_eq!(connect(&members).read(&id, 0, len, len).unwrap(), new, "member {down} down after the repeat");
+    }
+
+    // A writer that dies after ONE data unit leaves the other data unit and the redundancy unit at
+    // the old version: the page is the old write, never the new unit joined to the old one.
+    let mut dying = connect(&[&real[0], &endpoints[3], &endpoints[4]]);
+    dying.write(&id, 0, &newer, len).unwrap();
+    assert_eq!(connect(&[&real[0], &real[1], &real[2]]).read(&id, 0, len, len).unwrap(), new);
+    assert_eq!(connect(&[DEAD, &real[1], &real[2]]).read(&id, 0, len, len).unwrap(), new);
+    // With the other data member down only the redundancy unit remains of the old version, and one
+    // unit cannot rebuild a group: refused, not a mix.
+    assert!(matches!(
+        connect(&[&real[0], DEAD, &real[2]]).read(&id, 0, len, len),
+        Err(ObjectError::Corruption(_))
+    ));
+}
+
 /// `cargo test --all-features --test striped_pages_across_members -- --ignored --nocapture`
 ///
 /// Time 4 KiB writes of NEW pages and 4 KiB appends to them, over three members, per corpus size
