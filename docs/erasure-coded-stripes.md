@@ -17,7 +17,8 @@ This page says what exists, how the client works, and what is deliberately not d
 | Repair of a member from the others | With this page |
 | Manifest marker for an erasure-coded extent (`CHUNK_FLAG_ERASURE_CODED`, stripe unit in the flags) | In the tree. See "Manifest marker and capability" |
 | Capability bit for that marker (`FEATURE_ERASURE_STRIPES`, `1 << 20`) | In the tree, raised by the metadata leader by default |
-| Wiring into the object write and read path | Not done |
+| Object read path (`read_chunk_object_range`, `verify_chunk_object_range`) through `StripedReplicaSet`, degraded reads included | In the tree |
+| Object write, overwrite and append through `StripedReplicaSet` | Not done |
 | Per-stripe version that closes the torn-write window | Not done |
 
 Two things that look related are not:
@@ -109,9 +110,13 @@ and the digest are those of the page, as for a replicated extent.
   unchanged: it still refuses a raise that names a reader that has not declared, and a voter or
   learner that has not declared a raised bit cannot join.
 - **Bits `1 << 2`, `1 << 4` and `1 << 5` are not touched.** This mechanism never raises them.
-- **Readers refuse what they cannot read.** Reading, overwriting or appending to an object that holds
-  an erasure-coded extent as if it were copies is refused until the object path reads and writes
-  through `StripedReplicaSet`.
+- **Reading.** An object read or integrity check fetches each page of an erasure-coded extent from the
+  three members of the extent's group through `StripedReplicaSet` (the group must be a fixed
+  three-member group) and checks the pages against the manifest's digests like any other extent. A
+  member that is down is rebuilt from the other two; two down is an error, never other bytes. Each
+  read connects to the members for that extent; connections are not cached yet.
+- **Writing is refused.** Overwriting or appending to an object that holds an erasure-coded extent as
+  if it were copies is refused until the write path goes through `StripedReplicaSet`.
 
 ## Operating it
 

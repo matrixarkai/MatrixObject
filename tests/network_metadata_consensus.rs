@@ -2294,6 +2294,10 @@ mod star_repair_metadata_scale;
 mod star_auto_repair;
 
 #[cfg(feature = "replica-server")]
+#[path = "node_regime/striped_object_reads.rs"]
+mod striped_object_reads;
+
+#[cfg(feature = "replica-server")]
 
 
 #[test]

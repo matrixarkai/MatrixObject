@@ -703,7 +703,7 @@ jobs:
           cargo test --locked --all-features --lib chunk_manifest::tests::only_a_paged_extent_may_be_erasure_coded -- --exact | tee /tmp/erasure-stripes.log
           grep -q '^running 1 test$' /tmp/erasure-stripes.log
           grep -q 'test result: ok. 1 passed' /tmp/erasure-stripes.log
-          cargo test --locked --all-features --lib chunk_object::tests::an_erasure_coded_extent_is_not_planned_as_copies -- --exact | tee /tmp/erasure-stripes.log
+          cargo test --locked --all-features --lib chunk_object::tests::an_erasure_coded_extent_is_planned_page_by_page_like_any_paged_extent -- --exact | tee /tmp/erasure-stripes.log
           grep -q '^running 1 test$' /tmp/erasure-stripes.log
           grep -q 'test result: ok. 1 passed' /tmp/erasure-stripes.log
           cargo test --locked --all-features --lib cluster::chunk_manifest_command::erasure_admission_tests::an_erasure_coded_publication_is_refused_until_the_group_raises_the_bit -- --exact | tee /tmp/erasure-stripes.log
@@ -737,6 +737,9 @@ jobs:
           grep -q '^running 1 test$' /tmp/erasure-stripes.log
           grep -q 'test result: ok. 1 passed' /tmp/erasure-stripes.log
           cargo test --locked --all-features --test network_metadata_consensus a_joining_voter_that_has_not_declared_the_raised_bit_is_refused -- --exact | tee /tmp/erasure-stripes.log
+          grep -q '^running 1 test$' /tmp/erasure-stripes.log
+          grep -q 'test result: ok. 1 passed' /tmp/erasure-stripes.log
+          cargo test --locked --all-features --test network_metadata_consensus striped_object_reads::an_erasure_coded_object_is_read_whole_with_a_member_down_and_after_a_restart -- --exact | tee /tmp/erasure-stripes.log
           grep -q '^running 1 test$' /tmp/erasure-stripes.log
           grep -q 'test result: ok. 1 passed' /tmp/erasure-stripes.log
 
