@@ -478,12 +478,21 @@ impl RemoteMetaClient {
         if expected.deleted || expected.kind != crate::chunk_manifest::CHUNK_KIND_PAGED {
             return Err(before(ObjectError::InvalidArgument("only a live paged chunk object is appended to".into())));
         }
-        if expected.has_erasure_coded_extent() {
-            return Err(before(ObjectError::InvalidArgument("an erasure-coded object is not appended to as copies".into())));
+        // An append keeps the coding of the object: the stripe unit its extents share, or copies. An
+        // object whose extents differ in coding, or an `erasure_unit_bytes` that names another coding,
+        // is refused.
+        let unit = expected.extents.first().and_then(|extent| extent.erasure_unit_bytes());
+        if expected.extents.iter().any(|extent| extent.erasure_unit_bytes() != unit) {
+            return Err(before(ObjectError::InvalidArgument("an object whose extents differ in coding is not appended to".into())));
         }
-        if options.erasure_unit_bytes.is_some() {
-            return Err(before(ObjectError::InvalidArgument("an append does not write erasure-coded extents yet".into())));
+        if expected.has_erasure_coded_extent() != unit.is_some() {
+            return Err(before(ObjectError::Corruption("an erasure-coded extent has no valid stripe unit".into())));
         }
+        if options.erasure_unit_bytes.is_some() && options.erasure_unit_bytes != unit.map(|unit| unit as usize) {
+            return Err(before(ObjectError::InvalidArgument("an append writes the coding of the object it extends".into())));
+        }
+        let kept = ObjectWriteOptions { erasure_unit_bytes: unit.map(|unit| unit as usize), ..options.clone() };
+        let options = &kept;
         if data.is_empty() {
             return Err(before(ObjectError::InvalidArgument("an append needs at least one byte".into())));
         }
