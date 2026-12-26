@@ -229,11 +229,15 @@ fn a_page_cut_short_or_the_wrong_number_of_pages_is_refused() {
 }
 
 #[test]
-fn an_erasure_coded_extent_is_not_planned_as_copies() {
+fn an_erasure_coded_extent_is_planned_page_by_page_like_any_paged_extent() {
     let mut stored = store(&pseudo_random(100), 8, 30);
-    assert!(plan_read(&stored.manifest, 0, 10).is_ok());
+    let copies = plan_read(&stored.manifest, 5, 40).unwrap();
     stored.manifest.extents[0].flags |= crate::chunk_manifest::CHUNK_FLAG_ERASURE_CODED;
     assert!(stored.manifest.has_erasure_coded_extent());
-    let error = plan_read(&stored.manifest, 0, 10).unwrap_err().to_string();
-    assert!(error.contains("erasure-coded"), "{error}");
+    // the plan names logical pages; which members hold their units is the reader's business
+    let coded = plan_read(&stored.manifest, 5, 40).unwrap();
+    assert_eq!(coded.len(), copies.len());
+    for (coded, copy) in coded.iter().zip(&copies) {
+        assert_eq!((coded.first_page, coded.pages, coded.skip, coded.take), (copy.first_page, copy.pages, copy.skip, copy.take));
+    }
 }

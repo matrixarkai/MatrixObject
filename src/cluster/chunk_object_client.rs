@@ -607,9 +607,14 @@ impl RemoteMetaClient {
                 .read_chunk_routes(std::slice::from_ref(&extent.group))?
                 .pop()
                 .ok_or_else(|| ObjectError::Corruption("group route missing".into()))?;
-            let mut client = match self.take_group_connection(&extent.group, &route, &options.replica) {
-                Some(client) => client,
-                None => connect_group(&route, &options.replica)?,
+            // An erasure-coded extent is read through the striped set, never as copies.
+            let client = if extent.is_erasure_coded() {
+                None
+            } else {
+                Some(match self.take_group_connection(&extent.group, &route, &options.replica) {
+                    Some(client) => client,
+                    None => connect_group(&route, &options.replica)?,
+                })
             };
             let data_pages = crate::chunk_integrity::data_pages(extent.length, page_bytes);
             let wanted = crate::chunk_object::pages_to_fetch(extent, &read, page_bytes);
@@ -632,12 +637,17 @@ impl RemoteMetaClient {
                 })
                 .collect();
             let mut fetched: Vec<Vec<u8>> = Vec::with_capacity(requests.len());
-            for batch in requests.chunks(client.read_batch_limit()) {
-                for result in client.read_pages(batch)? {
-                    fetched.push(result.data);
+            match client {
+                Some(mut client) => {
+                    for batch in requests.chunks(client.read_batch_limit()) {
+                        for result in client.read_pages(batch)? {
+                            fetched.push(result.data);
+                        }
+                    }
+                    self.cache_group_connection(extent.group.clone(), route, client);
                 }
+                None => fetched = read_striped_pages(&route, extent, &requests, &options.replica)?,
             }
-            self.cache_group_connection(extent.group.clone(), route, client);
             let digest_page = if read.digest_page { fetched.pop() } else { None };
             let slices: Vec<&[u8]> = fetched.iter().map(|page| page.as_slice()).collect();
             crate::chunk_object::verify_and_cut_into(
@@ -716,35 +726,59 @@ impl RemoteMetaClient {
             let extent = &manifest.extents[read.extent];
             let route = self.read_chunk_routes(std::slice::from_ref(&extent.group))?
                 .pop().ok_or_else(|| ObjectError::Corruption("group route missing".into()))?;
-            let mut client = match self.take_group_connection(&extent.group, &route, &options.replica) {
-                Some(client) => client,
-                None => connect_group(&route, &options.replica)?,
+            let striped = extent.is_erasure_coded();
+            let mut client = if striped {
+                None
+            } else {
+                Some(match self.take_group_connection(&extent.group, &route, &options.replica) {
+                    Some(client) => client,
+                    None => connect_group(&route, &options.replica)?,
+                })
             };
             let total = crate::chunk_integrity::data_pages(extent.length, page_bytes);
             let chunk = crate::ChunkId::new(extent.volume_id, extent.chunk_id)?;
             let base = extent.chunk_offset / page_bytes;
             let page_id = |local| crate::PageId { chunk_id: chunk.clone(), page_index: base + local };
+            let digest_request = (page_id(total), 0, total * crate::chunk_integrity::DIGEST_BYTES as u64);
             let digest_page = if read.digest_page {
-                let mut result = client.read_pages(&[(page_id(total), 0,
-                    total * crate::chunk_integrity::DIGEST_BYTES as u64)])?;
-                Some(result.pop().ok_or_else(|| ObjectError::Corruption("digest page missing".into()))?.data)
+                Some(match client.as_mut() {
+                    Some(client) => client.read_pages(&[digest_request])?
+                        .pop().ok_or_else(|| ObjectError::Corruption("digest page missing".into()))?.data,
+                    None => read_striped_pages(&route, extent, &[digest_request], &options.replica)?
+                        .pop().ok_or_else(|| ObjectError::Corruption("digest page missing".into()))?,
+                })
             } else { None };
             let mut observed = Vec::with_capacity(read.pages as usize);
-            // Digest RPCs accept at most eight pages; byte-read fallbacks may be narrower.
-            let limit = client.read_batch_limit().min(8).max(1);
             let requests: Vec<_> = (read.first_page..read.first_page + read.pages).map(|local| {
                 let length = if local + 1 == total { extent.length - local * page_bytes } else { page_bytes };
                 (page_id(local), 0, length)
             }).collect();
-            for batch in requests.chunks(limit) {
-                self.check_operation_deadline()?;
-                observed.extend(client.digest_pages(batch)?);
+            match client.as_mut() {
+                Some(client) => {
+                    // Digest RPCs accept at most eight pages; byte-read fallbacks may be narrower.
+                    let limit = client.read_batch_limit().min(8).max(1);
+                    for batch in requests.chunks(limit) {
+                        self.check_operation_deadline()?;
+                        observed.extend(client.digest_pages(batch)?);
+                    }
+                }
+                None => {
+                    // Units are rebuilt on the client, so the bytes are hashed here.
+                    for page in read_striped_pages(&route, extent, &requests, &options.replica)? {
+                        observed.push(crate::chunk_integrity::PageRangeDigest {
+                            length: page.len() as u64,
+                            sha256: crate::chunk_integrity::sha256(&page),
+                        });
+                    }
+                }
             }
             crate::chunk_integrity::verify_range_digests(
                 &extent.digest, digest_page.as_deref(), extent.length, page_bytes,
                 read.first_page, &observed,
             ).map_err(|error| error.into_object_error())?;
-            self.cache_group_connection(extent.group.clone(), route, client);
+            if let Some(client) = client {
+                self.cache_group_connection(extent.group.clone(), route, client);
+            }
         }
         Ok(())
     }
@@ -764,6 +798,28 @@ impl RemoteMetaClient {
         let bytes = self.read_chunk_object_range(&manifest, 0, manifest.length, options)?;
         Ok((manifest, bytes))
     }
+}
+
+/// Read whole pages of an erasure-coded extent from the three members of its group. Each request
+/// is `(page, 0, length)` with `length` the page's logical length, which the manifest determines;
+/// a member that is down is rebuilt from the other two, and two down is an error, never wrong bytes.
+fn read_striped_pages(
+    route: &ChunkGroupRoute,
+    extent: &crate::chunk_manifest::ChunkExtent,
+    requests: &[(crate::PageId, u64, u64)],
+    options: &ReplicaClientOptions,
+) -> Result<Vec<Vec<u8>>, ObjectError> {
+    let unit = extent
+        .erasure_unit_bytes()
+        .ok_or_else(|| ObjectError::Corruption("an erasure-coded extent has no valid stripe unit".into()))?;
+    let (endpoints, _) = route.standalone_star_route()?.ok_or_else(|| {
+        ObjectError::InvalidArgument("an erasure-coded extent needs a group of three fixed members".into())
+    })?;
+    let mut set = crate::cluster::StripedReplicaSet::connect(&endpoints, 1, unit as usize, options)?;
+    requests
+        .iter()
+        .map(|(page, offset, length)| set.read(page, *offset, *length, offset + length))
+        .collect()
 }
 
 /// Now, in milliseconds since the epoch: the time a write stamps on the generation it publishes.

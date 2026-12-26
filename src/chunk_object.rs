@@ -150,10 +150,8 @@ pub fn plan_read(manifest: &ChunkManifest, offset: u64, length: u64) -> Result<V
     if manifest.deleted || manifest.kind != CHUNK_KIND_PAGED {
         return Err(invalid("only a live paged object is read page by page"));
     }
-    if manifest.has_erasure_coded_extent() {
-        // Reading it as copies would return one member's units as if they were the page.
-        return Err(invalid("an erasure-coded extent is not read as copies"));
-    }
+    // An erasure-coded extent plans the same logical pages; the reader that fetches them rebuilds
+    // each page from the members' units (see `read_striped_pages`).
     let end = offset.checked_add(length).ok_or_else(|| invalid("a read range overflows"))?;
     if end > manifest.length {
         return Err(invalid("a read reaches past the end of the object"));
