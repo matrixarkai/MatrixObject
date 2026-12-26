@@ -18,13 +18,17 @@ seed settings. Assign each process a different node id and existing state direct
 ```sh
 MATRIXOBJECT_METASERVER_ADDR=127.0.0.1:17200 \
 MATRIXOBJECT_METASERVER_SEED_DATA_NODES=3 \
-MATRIXOBJECT_METASERVER_RAFT_PEERS=1@127.0.0.1:18201,2@127.0.0.1:18202,3@127.0.0.1:18203 \
+MATRIXOBJECT_METASERVER_RAFT_PEERS=1@127.0.0.1:18201@127.0.0.1:17200,2@127.0.0.1:18202@127.0.0.1:17201,3@127.0.0.1:18203@127.0.0.1:17202 \
 MATRIXOBJECT_METASERVER_RAFT_NODE_ID=1 \
 MATRIXOBJECT_METASERVER_RAFT_STATE_DIR=/var/lib/matrixobject/meta-1 \
 ./target/debug/metaserver
 ```
 
 Use node ids 2 and 3, their own API ports and directories for the other voters.
+Each peer is `id@raft_address@api_address`. The third part is optional, but name it for every voter
+or for none: a voter that knows the others' API addresses declares the feature bits it reads even
+while it is a follower, which is what lets the leader raise a feature without an operator step (see
+`erasure-coded-stripes.md`). Without it a voter declares only while it leads.
 `MATRIXOBJECT_METASERVER_RAFT_GROUP_ID` defaults to 1.
 `MATRIXOBJECT_METASERVER_RAFT_TIMEOUT_MS` defaults to 5000 and accepts 100 through
 30000 milliseconds. The fixed voter set supports one through seven nodes. Use an

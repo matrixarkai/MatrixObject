@@ -21,7 +21,7 @@
 //! | variable | default | meaning |
 //! |---|---|---|
 //! | `MATRIXOBJECT_METASERVER_ERASURE_AUTO_RAISE` | `1` | the leader declares and raises the erasure-stripe feature bit (and no other) once every journal reader has declared it; `0` leaves the bit to an operator |
-//! | `MATRIXOBJECT_METASERVER_API_ENDPOINTS` | unset | comma-separated metadata API endpoints of every voter (one through seven). With it, this voter declares that it reads erasure-coded extents even while it is a follower; without it the declaration is made only while this voter leads. The leader raises the bit once every journal reader has declared it |
+//! | `MATRIXOBJECT_METASERVER_RAFT_PEERS` | required with Raft | comma-separated `id@raft_address` or `id@raft_address@api_address`, the same list on every voter. Name the API address of EVERY voter and each voter declares that it reads erasure-coded extents even while it is a follower, so a group with a stable leader raises the bit by itself; without them a voter declares only while it leads. The leader raises the bit once every journal reader has declared it |
 //! | `MATRIXOBJECT_METASERVER_RAFT_CHECKPOINT_BYTES` | `67108864` | WAL checkpoint interval; 1024..134217728 bytes; any other value, `0` included, is refused. A WAL without checkpoints is never truncated and a voter refuses appends at 512 MiB |
 //! | `MATRIXOBJECT_NATIVE_TRACE_CHECKPOINTS` | unset | when set, emit checkpoint capture, preparation, and installation intervals to stderr for latency diagnosis |
 //! | `MATRIXOBJECT_METASERVER_MAX_OBJECTS` | `100000` | most objects the catalog may name before creating another is refused with `catalog full` (HTTP 507 at the gateway); 1..=100000, the ceiling the format allows. A tombstone counts: deleting an object keeps its slot. Enforced where the leader decides a publication, never at apply or restore |
@@ -119,6 +119,28 @@ fn declare_erasure_stripes(endpoints: Vec<String>, node_id: u64) {
             return;
         }
         let _ = client.declare_voter_features(node_id, own | FEATURE_ERASURE_STRIPES);
+    }
+}
+
+/// The API endpoints a Raft peer list names: `id@raft_address@api_address`, for every voter or for
+/// none. `None` when it names none.
+#[cfg(all(feature = "meta-server", feature = "metadata-consensus"))]
+fn peer_api_endpoints(peers: &str) -> Result<Option<Vec<String>>, String> {
+    let mut named = Vec::new();
+    let mut plain = 0usize;
+    for item in peers.split(',') {
+        match item.splitn(3, '@').nth(2) {
+            Some(api) => {
+                api.parse::<std::net::SocketAddr>().map_err(|_| "invalid voter API address")?;
+                named.push(api.to_string());
+            }
+            None => plain += 1,
+        }
+    }
+    match (named.is_empty(), plain) {
+        (true, _) => Ok(None),
+        (false, 0) => Ok(Some(named)),
+        _ => Err("either every peer or none names an API address".into()),
     }
 }
 
@@ -394,11 +416,17 @@ fn main() {
         }
         #[cfg(feature = "metadata-consensus")]
         {
+            let api_endpoints = peer_api_endpoints(&raw.to_string_lossy()).unwrap_or_else(|error| {
+                eprintln!("invalid Raft configuration: {error}");
+                std::process::exit(2);
+            });
             let configured = (|| -> Result<_, String> {
                 let raw = raw.into_string().map_err(|_| "peer list is not UTF-8")?;
                 let mut peers = std::collections::BTreeMap::new();
                 for item in raw.split(',') {
                     let (id, address) = item.split_once('@').ok_or("expected id@address peers")?;
+                    // an optional `@api_address` names the voter's metadata API (see `peer_api_endpoints`)
+                    let address = address.split('@').next().unwrap_or(address);
                     let id = id.parse::<u64>().map_err(|_| "invalid voter id")?;
                     let address = address
                         .parse::<std::net::SocketAddr>()
@@ -481,21 +509,15 @@ fn main() {
             };
             storage = "raft";
             // A follower cannot propose, so it states what its build reads through the metadata
-            // API, which reaches the leader. The leader declares for itself without this.
+            // API, which reaches the leader. The API addresses come from the peer list; the leader
+            // declares for itself either way.
             if env_usize("MATRIXOBJECT_METASERVER_ERASURE_AUTO_RAISE", 1) != 0 {
-              if let Ok(raw) = std::env::var("MATRIXOBJECT_METASERVER_API_ENDPOINTS") {
-                let endpoints: Vec<String> = raw
-                    .split(',')
-                    .map(|endpoint| endpoint.trim().to_string())
-                    .filter(|endpoint| !endpoint.is_empty())
-                    .collect();
-                let node_id = env_usize("MATRIXOBJECT_METASERVER_RAFT_NODE_ID", 0) as u64;
-                if endpoints.is_empty() || endpoints.len() > 7 || node_id == 0 {
-                    eprintln!("invalid MATRIXOBJECT_METASERVER_API_ENDPOINTS: one through seven endpoints and a Raft node id are required");
-                    std::process::exit(2);
+                if let Some(mut endpoints) = api_endpoints {
+                    // a client catalog holds at most seven endpoints; the leader is among any seven
+                    endpoints.truncate(7);
+                    let node_id = env_usize("MATRIXOBJECT_METASERVER_RAFT_NODE_ID", 0) as u64;
+                    std::thread::spawn(move || declare_erasure_stripes(endpoints, node_id));
                 }
-                std::thread::spawn(move || declare_erasure_stripes(endpoints, node_id));
-              }
             }
         }
     }
@@ -564,6 +586,19 @@ mod tests {
         }
         assert!(DEFAULT_RAFT_CHECKPOINT_BYTES * 4 <= 512 * 1024 * 1024);
         assert_eq!(DEFAULT_RAFT_CHECKPOINT_BYTES, 64 * 1024 * 1024);
+    }
+
+    #[cfg(feature = "metadata-consensus")]
+    #[test]
+    fn a_peer_list_names_every_voters_api_address_or_none() {
+        use super::peer_api_endpoints;
+        assert_eq!(peer_api_endpoints("1@127.0.0.1:1,2@127.0.0.1:2").unwrap(), None);
+        assert_eq!(
+            peer_api_endpoints("1@127.0.0.1:1@127.0.0.1:11,2@127.0.0.1:2@127.0.0.1:12").unwrap(),
+            Some(vec!["127.0.0.1:11".to_string(), "127.0.0.1:12".to_string()])
+        );
+        assert!(peer_api_endpoints("1@127.0.0.1:1@127.0.0.1:11,2@127.0.0.1:2").is_err());
+        assert!(peer_api_endpoints("1@127.0.0.1:1@not-an-address").is_err());
     }
 
     #[test]

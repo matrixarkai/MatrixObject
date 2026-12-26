@@ -22,8 +22,9 @@ thread_local! {
     /// (`MATRIXOBJECT_METASERVER_LEADER_LIVENESS=0`), for tests of what the replicated stamp means.
     static REPLICATED_STAMPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// 0: the leader never declares or raises the erasure-stripe bit (the tests that read exact
-    /// feature and log state). 1: it does, and every voter is told the API endpoints so a follower
-    /// declares too. 2: it does, with no endpoints, so only a voter that has led has declared.
+    /// feature and log state). 1: it does, and the peer list names every voter's API address so a
+    /// follower declares too. 2: it does, with a peer list that names no API addresses, so only a
+    /// voter that has led has declared.
     static ERASURE_AUTO_RAISE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     // MATRIXOBJECT_METASERVER_FORGET_PREFIXES for the voters of the next Group built on this thread.
     static FORGET_PREFIXES: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
@@ -155,10 +156,17 @@ impl Group {
         group
     }
     fn start(&mut self, i: usize) {
+        let named_api = ERASURE_AUTO_RAISE.with(|flag| flag.get()) == 1;
         let peers = self
             .peers
             .iter()
-            .map(|(id, a)| format!("{id}@{a}"))
+            .map(|(id, a)| {
+                if named_api {
+                    format!("{id}@{a}@{}", self.api_addresses[*id as usize - 1])
+                } else {
+                    format!("{id}@{a}")
+                }
+            })
             .collect::<Vec<_>>()
             .join(",");
         let id = (i + 1).to_string();
@@ -222,11 +230,8 @@ impl Group {
         if REPLICATED_STAMPS.with(|flag| flag.get()) {
             environment.push(("MATRIXOBJECT_METASERVER_LEADER_LIVENESS", "0"));
         }
-        let api_endpoints = self.api_addresses.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(",");
-        match ERASURE_AUTO_RAISE.with(|flag| flag.get()) {
-            0 => environment.push(("MATRIXOBJECT_METASERVER_ERASURE_AUTO_RAISE", "0")),
-            1 => environment.push(("MATRIXOBJECT_METASERVER_API_ENDPOINTS", api_endpoints.as_str())),
-            _ => {}
+        if ERASURE_AUTO_RAISE.with(|flag| flag.get()) == 0 {
+            environment.push(("MATRIXOBJECT_METASERVER_ERASURE_AUTO_RAISE", "0"));
         }
         drop(self.reservations[i].take());
         let node = processes::start(env!("CARGO_BIN_EXE_metaserver"), &environment);
@@ -3534,7 +3539,7 @@ fn the_leader_raises_the_erasure_stripe_bit_by_default_and_no_other_bit() {
     assert_eq!(node_regime::checkpoints::committed_index(&wal), steady, "the log kept growing with nothing to write");
 }
 
-/// The raise needs every journal reader. Voters that are never told the API endpoints declare only
+/// The raise needs every journal reader. Voters whose peer list names no API addresses declare only
 /// while they lead, so with a stable leader the bit stays low, and an erasure-coded publication is
 /// refused (a replicated one is not) until the missing voters declare.
 #[test]
@@ -3588,4 +3593,21 @@ fn a_joining_voter_that_has_not_declared_the_raised_bit_is_refused() {
     assert!(error.contains("must declare every raised feature"), "{error}");
     client.declare_voter_features(4, SUPPORTED_FEATURES).unwrap();
     assert_eq!(client.metadata_membership(add).unwrap().learners, vec![4]);
+}
+
+/// THE COMMON CASE: a group whose leader never changes. The peer list names every voter's API
+/// address (and nothing else is configured), so each follower declares itself and the bit is
+/// raised without any operator step and without any leader change.
+#[test]
+fn a_group_with_a_stable_leader_raises_the_erasure_stripe_bit_when_its_peer_list_names_the_api_addresses() {
+    ERASURE_AUTO_RAISE.with(|flag| flag.set(1));
+    let group = Group::new();
+    ERASURE_AUTO_RAISE.with(|flag| flag.set(0));
+    let leader = group.leader();
+    let features = wait_for_bit(&group, ERASURE_BIT, Duration::from_secs(40));
+    assert_eq!(group.leader(), leader, "the leader changed, so this did not exercise a stable leader");
+    assert_eq!(features.raised, ERASURE_BIT);
+    for voter in 1..=3u64 {
+        assert!(features.declared.get(&voter).is_some_and(|bits| bits & ERASURE_BIT != 0), "voter {voter} did not declare it");
+    }
 }
