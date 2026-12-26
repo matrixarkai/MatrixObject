@@ -365,9 +365,9 @@ impl MetaNodeServer {
             stop: Arc::new(ServerShutdown::default()),
             heartbeat_ttl_ms: None,
             #[cfg(feature = "metadata-consensus")]
-            suppress_unchanged_reports: false,
+            suppress_unchanged_reports: true,
             #[cfg(feature = "metadata-consensus")]
-            leader_liveness: false,
+            leader_liveness: true,
         })
     }
 
@@ -386,7 +386,7 @@ impl MetaNodeServer {
 
     /// With consensus and a heartbeat TTL, answer chunk health reports that change nothing the
     /// group replicates (same capacity, usage within 1%, stamp younger than a third of the TTL)
-    /// without a log entry. Off by default. Call after `enable_heartbeat_expiry`, before `enable_raft`.
+    /// without a log entry. On by default; `false` is the opt-out. Call after `enable_heartbeat_expiry`, before `enable_raft`.
     #[cfg(feature = "metadata-consensus")]
     pub fn suppress_unchanged_reports(&mut self, on: bool) {
         self.suppress_unchanged_reports = on;
@@ -394,7 +394,7 @@ impl MetaNodeServer {
 
     /// With consensus, let the leader decide who is silent from what it has heard (kept in its
     /// memory), so a node that reports on time costs no log entry however old its replicated stamp
-    /// is. Off by default. Call before `enable_raft`.
+    /// is. On by default; `false` is the opt-out. Call before `enable_raft`.
     #[cfg(feature = "metadata-consensus")]
     pub fn leader_liveness(&mut self, on: bool) {
         self.leader_liveness = on;
