@@ -1,7 +1,7 @@
-name: MatrixObject and Ceph S3 latency
+name: MatrixObject and Ceph S3 latency with unsigned requests
 on:
   push:
-    branches: [bench/ceph-s3-pressure]
+    branches: [bench/ceph-s3-unsigned]
 permissions:
   contents: read
 jobs:
@@ -16,6 +16,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@1.98.0
       - name: Install benchmark dependencies
         run: |
@@ -29,6 +30,7 @@ jobs:
           MO_CLIENT_CPUSET: '2'
           MO_PRESSURE_CPUSET: '3'
           MAX_PAGES: '1048576'
+          MATRIXOBJECT_SOURCE: 30d85c947d034dc797201bc246c872937fbeb24c
         run: |
           set -euo pipefail
           bench="$GITHUB_WORKSPACE/scripts/ceph-s3-benchmark"
@@ -36,6 +38,7 @@ jobs:
           mkdir -p "$out"
           {
             git rev-parse HEAD
+            printf 'source=%s\n' "$MATRIXOBJECT_SOURCE"
             ceph --version
             uname -sr
             nproc
@@ -44,7 +47,8 @@ jobs:
           for script in "$bench/"*.sh; do bash -n "$script"; done
           /usr/bin/python3 -m py_compile "$bench/"*.py
           export CARGO_TARGET_DIR="$RUNNER_TEMP/bench-target"
-          bash "$bench/mo-matrixobject-ceph-lab.sh" 2>&1 | tee "$out/matrixobject-startup.log"
+          git worktree add --detach "$RUNNER_TEMP/matrixobject-source" "$MATRIXOBJECT_SOURCE"
+          (cd "$RUNNER_TEMP/matrixobject-source" && bash "$bench/mo-matrixobject-ceph-lab.sh") 2>&1 | tee "$out/matrixobject-startup.log"
           sudo env MO_SERVER_CPUSET="$MO_SERVER_CPUSET" bash "$bench/mo-ceph-latency-lab.sh" 2>&1 | tee "$out/ceph-startup.log"
           lab=$(sed -n 's/^Ceph lab \(\/var\/tmp\/mo-ceph-latency\.[[:alnum:]]\+\)$/\1/p' "$out/ceph-startup.log")
           [[ -n "$lab" ]]
@@ -54,6 +58,6 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: s3-latency-order-${{ matrix.order }}
+          name: s3-unsigned-latency-order-${{ matrix.order }}
           path: ${{ runner.temp }}/s3-latency
           if-no-files-found: warn

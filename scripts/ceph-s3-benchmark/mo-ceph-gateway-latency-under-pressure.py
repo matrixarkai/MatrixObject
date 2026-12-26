@@ -84,6 +84,7 @@ def measure(client, bucket, operation, keys, payload, workers):
 
 def run(args):
     import boto3
+    from botocore import UNSIGNED
     from botocore.config import Config
 
     profiles = (("matrixobject", args.matrixobject), ("ceph", args.ceph))
@@ -94,20 +95,32 @@ def run(args):
         corpora = args.corpora if repeat % 2 == 0 else list(reversed(args.corpora))
         for corpus in corpora:
             for label, endpoint in (profiles if repeat % 2 == 0 else reversed(profiles)):
-                def client():
+                def client(admin=False):
                     prefix = "CEPH" if label == "ceph" else "MATRIXOBJECT"
                     return boto3.client(
                         "s3", endpoint_url=endpoint, region_name="us-east-1",
                         aws_access_key_id=os.environ[f"{prefix}_ACCESS_KEY"],
                         aws_secret_access_key=os.environ[f"{prefix}_SECRET_KEY"],
-                        config=Config(signature_version="s3v4", s3={"addressing_style": "path"},
+                        config=Config(signature_version="s3v4" if admin else UNSIGNED,
+                                      s3={"addressing_style": "path"},
                                       retries={"total_max_attempts": 1},
                                       connect_timeout=10, read_timeout=120),
                     )
 
                 bucket = f"{bucket_root}-{label}-{repeat}-{corpus}"
-                main = client()
+                main = client(admin=True)
                 main.create_bucket(Bucket=bucket)
+                if label == "ceph":
+                    resource = f"arn:aws:s3:::{bucket}"
+                    local = {"IpAddress": {"aws:SourceIp": "127.0.0.1/32"}}
+                    policy = {"Version": "2012-10-17", "Statement": [
+                        {"Effect": "Allow", "Principal": "*", "Action": "s3:ListBucket",
+                         "Resource": resource, "Condition": local},
+                        {"Effect": "Allow", "Principal": "*",
+                         "Action": ["s3:GetObject", "s3:PutObject"],
+                         "Resource": f"{resource}/*", "Condition": local},
+                    ]}
+                    main.put_bucket_policy(Bucket=bucket, Policy=json.dumps(policy))
                 close_client(main)
                 existing = [f"prefill/{number:08d}" for number in range(corpus)]
                 measure(client, bucket, "PREFILL", existing, payload, args.workers)
