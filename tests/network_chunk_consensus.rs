@@ -1920,6 +1920,144 @@ mod coupled_groups {
         assert!(matches!(resolution.as_deref(), Some("landed" | "ambiguous")), "{resolution:?}");
     }
 
+    /// A chunk object write names its own pages: with a lease of one page every stripe needs a fresh run of
+    /// pages, and the metadata log must grow by one publication per object, not by an allocation as well.
+    #[test]
+    fn writing_chunk_objects_adds_one_metadata_entry_per_object_and_no_allocation_entry() {
+        use matrixobjectstore_rs::cluster::ObjectWriteOptions;
+        // A large capacity keeps the per-node usage reports under the one percent that would replicate them,
+        // so the only entries counted are the ones the writes themselves cause.
+        let mut groups: Vec<_> = (1..=1)
+            .map(|id| {
+                let mut group = Group::configured(1 << 28);
+                group.group_id = id;
+                group
+            })
+            .collect();
+        let metadata = MetadataGroup::for_groups(&groups);
+        for group in &mut groups {
+            group.report = Some((metadata.api.join(","), group.api_addresses.clone()));
+            for id in 0..3 {
+                group.start(id);
+            }
+        }
+        let mut meta = metadata.ready();
+        for group in &groups {
+            group.leader();
+        }
+        group_usage(&metadata.api, &groups);
+        // The highest commit index any metadata voter has persisted (the leader's is the highest).
+        let applied = |metadata: &MetadataGroup| {
+            (0..3)
+                .map(|id| node_regime::checkpoints::committed_index(&metadata.root.join(id.to_string()).join("metadata.peer.wal")))
+                .max()
+                .unwrap()
+        };
+        // What the entries in (from, to] were, by command kind, read from the voters' journals:
+        // (allocations, publications, everything else).
+        let kinds = |metadata: &MetadataGroup, from: u64, to: u64| {
+            use matrixobjectstore_rs::placement_outcome::PlacementOutcome;
+            let mut by_index = std::collections::BTreeMap::new();
+            for id in 0..3 {
+                let path = metadata.root.join(id.to_string()).join("metadata.peer.wal");
+                by_index.extend(node_regime::checkpoints::journal_entries(&path));
+            }
+            let (mut allocations, mut publications, mut other) = (0, 0, 0);
+            for index in from + 1..=to {
+                let frame = by_index.get(&index).unwrap_or_else(|| panic!("entry {index} is in no voter's journal"));
+                // the envelope: field 1 is the version, then one length-delimited outcome field
+                match frame.as_slice() {
+                    [0x08, 3, ..] => publications += 1,
+                    [0x08, 1, 0x12, rest @ ..] => {
+                        let mut body = rest;
+                        let length = prost::encoding::decode_varint(&mut body).unwrap() as usize;
+                        let outcome = PlacementOutcome::from_payload(&body[..length]).unwrap();
+                        // an outcome that changes nothing but the log position is a page allocation
+                        if outcome.nodes.is_empty()
+                            && outcome.placements.is_empty()
+                            && outcome.manifest.is_none()
+                            && outcome.features.is_none()
+                            && outcome.log_chunk.is_none()
+                            && outcome.lease_batch.is_none()
+                            && outcome.chunk_writer.is_none()
+                            && outcome.native.is_none()
+                            && !outcome.forget
+                        {
+                            allocations += 1;
+                        } else {
+                            other += 1;
+                        }
+                    }
+                    _ => other += 1,
+                }
+            }
+            (allocations, publications, other)
+        };
+        let options = ObjectWriteOptions {
+            page_bytes: 4096,
+            target_groups: 1,
+            max_parallel_groups: 1,
+            page_allocation_lease_pages: 1,
+            replica: ReplicaClientOptions {
+                deadline: Some(Instant::now() + Duration::from_secs(120)),
+                ..chunk_options()
+            },
+            ..Default::default()
+        };
+        let data = vec![5u8; 3000];
+        // The first write may meet a metadata group that has not settled on a leader yet.
+        let settle = Instant::now() + Duration::from_secs(60);
+        let mut warm = 0;
+        loop {
+            match meta.write_chunk_object("written", &format!("warm{warm}"), None, &data, &options, 8192) {
+                Ok(_) => break,
+                Err(error) if Instant::now() < settle => {
+                    let _ = error;
+                    warm += 1;
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                Err(error) => panic!("the first object was never written: {error:?}"),
+            }
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let before = applied(&metadata);
+        let mut write_micros = Vec::new();
+        for index in 0..12 {
+            let key = format!("o{index}");
+            let settle = Instant::now() + Duration::from_secs(60);
+            let manifest = loop {
+                let started = Instant::now();
+                match meta.write_chunk_object("written", &key, None, &data, &options, 8192) {
+                    Ok(manifest) => {
+                        write_micros.push(started.elapsed().as_micros());
+                        break manifest;
+                    }
+                    // refused before anything was published: the metadata group is between leaders
+                    Err(matrixobjectstore_rs::cluster::ChunkWriteFailure::BeforePublication(_)) if Instant::now() < settle => {
+                        std::thread::sleep(Duration::from_millis(300));
+                    }
+                    Err(error) => panic!("object {index} was not written: {error:?}"),
+                }
+            };
+            assert_eq!(meta.read_chunk_object("written", &key, &options).unwrap(), (manifest, data.clone()));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let after = applied(&metadata);
+        let added = after - before;
+        let (allocations, publications, other) = kinds(&metadata, before, after);
+        write_micros.sort_unstable();
+        println!(
+            "WRITE_LATENCY p50_us={} max_us={}",
+            write_micros[write_micros.len() / 2],
+            write_micros[write_micros.len() - 1]
+        );
+        println!("METADATA_ENTRIES objects=12 added={added} allocations={allocations} publications={publications} other={other}");
+        // Counted by command kind, so the unrelated entries a busy box adds (usage reports, heartbeats) cannot
+        // make this pass or fail: no write may commit an allocation, and each object commits one publication.
+        assert_eq!(allocations, 0, "an allocation is still committed per object ({added} entries for 12 objects)");
+        assert_eq!(publications, 12, "twelve objects must commit twelve publications ({added} entries in all)");
+    }
+
     /// THE RAFT-MODE OBJECT TEST: chunk objects over two Raft chunk groups of three voters each, through the
     /// leader loss of the metadata plane and of every group, a race between two writers, an append, and a
     /// restart of everything. (The Star mode is exercised against real chunk servers in the metadata tests.)
@@ -2109,6 +2247,25 @@ mod coupled_groups {
         }
     }
 
+}
+
+/// The first write of a page is create-only (expected sequence 0), which is what every chunk object write
+/// sends. A writer that drew an id another object already holds is therefore refused, and the first
+/// object's page is untouched.
+#[test]
+fn a_first_write_to_a_page_that_exists_is_refused_and_the_page_keeps_its_bytes() {
+    let group = Group::new();
+    let leader = group.leader();
+    let mut client = group.client(leader);
+    client
+        .write_chunks_if_sequence_with_digests(&[(page(7), 0, b"first object".as_slice(), 0)])
+        .unwrap();
+    let refused = client.write_chunks_if_sequence_with_digests(&[(page(7), 0, b"second object, other bytes".as_slice(), 0)]);
+    assert!(refused.is_err(), "a duplicate first write was accepted");
+    let state = client.read_chunk_state(&page(7)).unwrap();
+    assert_eq!(state.data.as_slice(), b"first object");
+    // the page still takes an ordinary next write: nothing was left half done
+    client.write_chunk(page(7), 0, b"first object, extended").unwrap();
 }
 
 #[test]

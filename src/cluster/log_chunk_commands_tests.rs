@@ -362,15 +362,12 @@ mod log_chunk_commands_tests {
     // ---- the chunk ids: one id space, named after the entry that creates the chunk ----
 
     #[test]
-    fn a_page_and_a_grant_name_their_chunks_by_one_function_of_the_raft_index() {
-        use crate::object_manifest::ObjectPageAllocation;
+    fn a_grant_names_its_chunk_by_one_injective_function_of_the_raft_index() {
         let probes = [1u64, 2, 3, 1000, u32::MAX as u64 - 1, u32::MAX as u64, 1 << 32, (1 << 32) + 1, (5 << 32) | 7, (7 << 32) | u32::MAX as u64];
         let mut seen = std::collections::BTreeSet::new();
         for index in probes {
             let (volume, chunk) = lcc::chunk_identity(index);
-            // the encoding a page allocation uses, field for field
-            let page = ObjectPageAllocation { format_version: 1, allocation_id: index, page_count: 1 }.page(0).unwrap();
-            assert_eq!((page.chunk_id.volume_id(), page.chunk_id.id()), (volume, chunk), "index {index}");
+            assert_eq!(crate::object_manifest::chunk_identity_of_index(index), (volume, chunk), "index {index}");
             // the id IS the index, so it is injective
             assert_eq!((volume << 32) | chunk, index);
             assert!(volume <= u32::MAX as u64 && chunk <= u32::MAX as u64, "the chunkserver store takes 32 bits");
@@ -391,7 +388,7 @@ mod log_chunk_commands_tests {
     }
 
     #[test]
-    fn interleaved_grants_switches_sweeps_and_allocations_never_name_a_chunk_twice_and_ids_only_go_up() {
+    fn interleaved_grants_switches_and_sweeps_never_name_a_chunk_twice_and_ids_only_go_up() {
         let (mut service, groups) = fixture(1, 0);
         raise(&mut service);
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
@@ -401,7 +398,7 @@ mod log_chunk_commands_tests {
         };
         let mut clock = NOW;
         let mut keys: Vec<String> = Vec::new();
-        let mut pages: Vec<(u64, u64)> = Vec::new();
+        let pages: Vec<(u64, u64)> = Vec::new();
         let mut last_id = 0u64;
         let check_entry = |service: &MatrixMetaService, last_id: &mut u64, id: (u64, u64)| {
             // a chunk id is the index of the entry that created it, and entries only go up
@@ -414,22 +411,7 @@ mod log_chunk_commands_tests {
         for round in 0..400u32 {
             clock += 400; // leases of one second run out all the time
             match next(6) {
-                0 => {
-                    // a page allocation: a different entry from any grant
-                    let (outcome, reply) = crate::cluster::meta_server::decide_allocation(&service, 3, 1 << 20).unwrap();
-                    outcome.apply(&mut service).unwrap();
-                    let allocation = match reply {
-                        crate::cluster::MetaReply::ObjectPages(allocation) => allocation,
-                        other => panic!("unexpected reply {other:?}"),
-                    };
-                    let page = allocation.page(0).unwrap();
-                    let id = (page.chunk_id.volume_id(), page.chunk_id.id());
-                    check_entry(&service, &mut last_id, id);
-                    for index in 1..3 {
-                        assert_eq!(allocation.page(index).unwrap().chunk_id, page.chunk_id, "one allocation, one chunk");
-                    }
-                    pages.push(id);
-                }
+                0 => {}
                 1 => {
                     let key = format!("o{}", keys.len());
                     let granted = run(&mut service, &groups, LogChunkRequest::grant("bucket", &key, "gw", lcc::MIN_TTL_MS, "group-0"), clock).unwrap().0;
@@ -474,13 +456,13 @@ mod log_chunk_commands_tests {
                 restored = true;
             }
         }
-        assert!(restored && pages.len() > 20 && keys.len() > 20, "the run exercised allocations and grants: {} {}", pages.len(), keys.len());
+        assert!(restored && keys.len() > 20, "the run exercised grants: {}", keys.len());
         // after all of it, no chunk id is named twice, across pages and every chunk of every object,
         // sealed ones included
         let all = named_ids(&service, &keys, &pages);
         let unique: std::collections::BTreeSet<(u64, u64)> = all.iter().map(|(v, c, _)| (*v, *c)).collect();
         assert_eq!(unique.len(), all.len(), "a chunk id is named twice");
-        assert!(all.iter().any(|(_, _, kind)| *kind == "tail") && all.iter().any(|(_, _, kind)| *kind == "page"));
+        assert!(all.iter().any(|(_, _, kind)| *kind == "tail"));
         let sealed = keys.iter().filter_map(|key| stored(&service, key)).map(|m| m.extents.iter().filter(|e| e.flags & EXTENT_FLAG_SEALED != 0).count()).sum::<usize>();
         assert!(sealed > 20, "the run sealed {sealed} chunks");
     }

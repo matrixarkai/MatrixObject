@@ -1129,18 +1129,6 @@ fn apply_with_admission(
                 super::log_chunk_commands::Decision::Unchanged(reply) => return Ok(reply),
             }
         }
-        MetaRequest::AllocateObjectPages { page_count } => {
-            if guard.storage.is_none() {
-                return Err(ObjectError::PreconditionFailed(
-                    "object allocation requires durable metadata storage".into(),
-                ));
-            }
-            Some(decide_allocation(
-                &guard.service,
-                *page_count,
-                max_payload_bytes,
-            )?)
-        }
         _ => None,
     };
     if let Some((decided, reply)) = decision {
@@ -1272,43 +1260,6 @@ pub(super) fn expired_node_ids(
         .collect())
 }
 
-pub(super) fn decide_allocation(
-    service: &MatrixMetaService,
-    page_count: u32,
-    limit: usize,
-) -> Result<(crate::placement_outcome::PlacementOutcome, MetaReply), ObjectError> {
-    let allocation_id = service
-        .placement_commit_index
-        .checked_add(1)
-        .ok_or_else(|| {
-            ObjectError::PreconditionFailed("object allocation sequence exhausted".into())
-        })?;
-    let allocation = crate::object_manifest::ObjectPageAllocation {
-        format_version: 1,
-        allocation_id,
-        page_count,
-    };
-    allocation.validate()?;
-    let reply = MetaReply::ObjectPages(allocation);
-    crate::cluster::message::check_reply_size(reply.payload_len(), limit)?;
-    let outcome = crate::placement_outcome::PlacementOutcome {
-        version: 1,
-        before_index: service.placement_commit_index,
-        after_index: allocation_id,
-        nodes: vec![],
-        placements: vec![],
-        manifest: None,
-            features: None,
-            log_chunk: None,
-            lease_batch: None,
-            chunk_writer: None,
-        native: None,
-            forget: false,
-    };
-    outcome.to_payload()?;
-    Ok((outcome, reply))
-}
-
 pub(super) fn apply_with_groups(
     service: &mut MatrixMetaService,
     request: MetaRequest,
@@ -1360,11 +1311,6 @@ pub(super) fn apply_with_groups(
                 super::log_chunk_commands::Decision::Unchanged(reply) => Ok(reply),
             };
         }
-    }
-    if let MetaRequest::AllocateObjectPages { page_count } = &request {
-        let (decided, reply) = decide_allocation(service, *page_count, limit)?;
-        decided.apply(service)?;
-        return Ok(reply);
     }
 
     if let MetaRequest::ReadChunkRoute { placement_id } = &request {
@@ -1441,9 +1387,6 @@ pub(super) fn apply_to_meta(
         MetaRequest::LogChunk(_) => Err(ObjectError::InvalidArgument("log chunk changes require catalog dispatch".into())),
         MetaRequest::PublishChunkManifest(_) => Err(ObjectError::InvalidArgument("chunk manifest publication requires durable dispatch".into())),
         MetaRequest::ChunkCatalog(_) => Err(ObjectError::InvalidArgument("catalog update requires durable dispatch".into())),
-        MetaRequest::AllocateObjectPages { .. } => Err(ObjectError::InvalidArgument(
-            "allocation requires durable dispatch".into(),
-        )),
         MetaRequest::ReadChunkManifest { bucket, key } => {
             crate::validate_bucket(&bucket)?;
             crate::validate_key(&key)?;

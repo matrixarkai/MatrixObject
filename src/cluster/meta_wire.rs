@@ -73,7 +73,6 @@ pub enum MetaRequestCode {
     ReadChunkGroup = 72,
     /// Read immutable Raft voter configuration without a read barrier.
     GroupIdentity = 74,
-    AllocateObjectPages = 77,
     /// Report chunk health using the receiving metadata leader's clock.
     ReportChunkNode = 78,
     Membership = 79,
@@ -113,7 +112,6 @@ impl MetaRequestCode {
             71 => Some(MetaRequestCode::HeartbeatChunkNode),
             72 => Some(MetaRequestCode::ReadChunkGroup),
             74 => Some(MetaRequestCode::GroupIdentity),
-            77 => Some(MetaRequestCode::AllocateObjectPages),
             78 => Some(MetaRequestCode::ReportChunkNode),
             79 => Some(MetaRequestCode::Membership),
             80 => Some(MetaRequestCode::ChunkCatalog),
@@ -142,7 +140,6 @@ impl MetaRequestCode {
             MetaRequestCode::HeartbeatChunkNode,
             MetaRequestCode::ReadChunkGroup,
             MetaRequestCode::GroupIdentity,
-            MetaRequestCode::AllocateObjectPages,
             MetaRequestCode::ReportChunkNode,
             MetaRequestCode::Membership,
             MetaRequestCode::ChunkCatalog,

@@ -1314,23 +1314,35 @@ jobs:
           cargo test --locked --all-features --test replica_restart_recovery star_set_reconnects_recovered_members_but_excludes_missed_writes -- --exact --nocapture | tee /tmp/star-reconnect.log
           grep -q 'test result: ok. 1 passed' /tmp/star-reconnect.log
 
-      - name: object allocations require canonical bounded protobuf and page indexes
+      - name: chunk objects name their own pages and add no allocation entry to the metadata log
         run: |
           set -o pipefail
-          cargo test --locked --all-features --lib cluster::conditional_requests::allocation_tests::object_allocations_require_canonical_bounded_protobuf_and_page_indexes -- --exact --nocapture | tee /tmp/object-allocation.log
-          grep -q 'test result: ok. 1 passed' /tmp/object-allocation.log
+          cargo test --locked --all-features --test network_chunk_consensus coupled_groups::writing_chunk_objects_adds_one_metadata_entry_per_object_and_no_allocation_entry -- --exact --nocapture | tee /tmp/page-ids.log
+          grep -q 'test result: ok. 1 passed' /tmp/page-ids.log
 
-      - name: object allocations commit unique namespaces and restore speculative batches
+      - name: a first page write that finds the page is refused and the page keeps its bytes (raft group)
         run: |
           set -o pipefail
-          cargo test --locked --all-features --lib cluster::meta_consensus::tests::object_allocations_commit_unique_namespaces_and_restore_speculative_batches -- --exact --nocapture | tee /tmp/object-allocation.log
-          grep -q 'test result: ok. 1 passed' /tmp/object-allocation.log
+          cargo test --locked --all-features --test network_chunk_consensus a_first_write_to_a_page_that_exists_is_refused_and_the_page_keeps_its_bytes -- --exact --nocapture | tee /tmp/page-ids.log
+          grep -q 'test result: ok. 1 passed' /tmp/page-ids.log
 
-      - name: object page allocations survive local journal restart
+      - name: a first page write that finds the page is refused by a star set and every member keeps its bytes
         run: |
           set -o pipefail
-          cargo test --locked --all-features --test meta_restart_recovery object_page_allocations_survive_local_journal_restart -- --exact --nocapture | tee /tmp/object-allocation.log
-          grep -q 'test result: ok. 1 passed' /tmp/object-allocation.log
+          cargo test --locked --all-features --test a_replica_is_its_own_process a_first_write_to_a_page_that_exists_is_refused_by_a_star_set_and_every_member_keeps_its_bytes -- --exact --nocapture | tee /tmp/page-ids.log
+          grep -q 'test result: ok. 1 passed' /tmp/page-ids.log
+
+      - name: the log and the writers name chunks in disjoint volume ranges
+        run: |
+          set -o pipefail
+          cargo test --locked --all-features --lib object_manifest::writer_named_id_space_tests::the_log_and_the_writers_name_chunks_in_disjoint_volume_ranges_and_the_log_refuses_at_the_boundary -- --exact --nocapture | tee /tmp/page-ids.log
+          grep -q 'test result: ok. 1 passed' /tmp/page-ids.log
+
+      - name: a reclaim sweep frees the pages of a writer that never published
+        run: |
+          set -o pipefail
+          cargo test --locked --all-features --test network_metadata_consensus a_reclaim_sweep_frees_the_pages_of_deleted_and_overwritten_objects_and_only_those -- --exact --nocapture | tee /tmp/page-ids.log
+          grep -q 'test result: ok. 1 passed' /tmp/page-ids.log
 
       - name: manifest journal recovers atomic publication and torn suffixes
         run: |

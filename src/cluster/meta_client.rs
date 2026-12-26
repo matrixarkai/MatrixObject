@@ -970,25 +970,6 @@ impl RemoteMetaClient {
         }
     }
 
-    /// Allocate a fresh page namespace. An uncertain response burns a namespace;
-    /// never infer its ID from a later metadata index or reuse an older allocation.
-    pub fn allocate_object_pages(
-        &mut self,
-        page_count: u32,
-    ) -> Result<crate::object_manifest::ObjectPageAllocation, ObjectError> {
-        if !(1..=4096).contains(&page_count) {
-            return Err(ObjectError::InvalidArgument(
-                "invalid object page count".into(),
-            ));
-        }
-        match self.call(MetaRequest::AllocateObjectPages { page_count })? {
-            MetaReply::ObjectPages(value) if value.page_count == page_count => Ok(value),
-            _ => Err(ObjectError::Corruption(
-                "unexpected object allocation reply".into(),
-            )),
-        }
-    }
-
     fn call(&mut self, request: MetaRequest) -> Result<MetaReply, ObjectError> {
         self.try_call(request).into_result()
     }
@@ -1175,9 +1156,7 @@ impl RemoteMetaClient {
         {
             // Cached data sockets are still checked against each fresh route.
             next.object_connections = std::mem::take(&mut self.object_connections);
-            if self.group_identity.is_some() {
-                next.object_page_lease = self.object_page_lease.take();
-            }
+            next.object_page_lease = self.object_page_lease.take();
         }
         *self = next;
     }
@@ -1761,55 +1740,6 @@ mod operation_deadline_tests {
         });
         assert!(client.list_placement_nodes().unwrap().is_empty());
         worker.join().unwrap();
-    }
-
-    #[test]
-    fn idle_metadata_close_reconnects_before_allocation_without_replaying_uncertainty() {
-        for catalog in [false, true] {
-            for lose_reply in [false, true] {
-                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-                let endpoint = listener.local_addr().unwrap().to_string();
-                let options = MetaClientOptions {
-                    read_timeout: Duration::from_secs(2),
-                    ..Default::default()
-                };
-                let mut client = if catalog {
-                    RemoteMetaClient::connect_catalog(&[endpoint], &options).unwrap()
-                } else { RemoteMetaClient::connect(&endpoint, &options).unwrap() };
-                let (idle, _) = listener.accept().unwrap();
-                idle.shutdown(Shutdown::Both).unwrap();
-                drop(idle);
-                let deadline = Instant::now() + Duration::from_secs(2);
-                while !client.peer_has_closed().unwrap() {
-                    assert!(Instant::now() < deadline);
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                let worker = std::thread::spawn(move || {
-                    let (mut server, _) = listener.accept().unwrap();
-                    server.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-                    let expected = encode_meta_request(&MetaRequest::AllocateObjectPages { page_count: 1 });
-                    let mut bytes = vec![0; expected.len()];
-                    server.read_exact(&mut bytes).unwrap();
-                    assert_eq!(bytes, expected);
-                    if !lose_reply {
-                        server.write_all(&super::super::meta_message::encode_meta_reply(
-                            &MetaReply::ObjectPages(crate::object_manifest::ObjectPageAllocation {
-                                format_version: 1, allocation_id: 9, page_count: 1,
-                            }),
-                        )).unwrap();
-                    }
-                    drop(server);
-                    listener
-                });
-                let result = client.allocate_object_pages(1);
-                if lose_reply { assert!(result.is_err()); }
-                else { assert_eq!(result.unwrap().allocation_id, 9); }
-                let listener = worker.join().unwrap();
-                listener.set_nonblocking(true).unwrap();
-                assert!(matches!(listener.accept(), Err(error)
-                    if error.kind() == std::io::ErrorKind::WouldBlock));
-            }
-        }
     }
 
     #[test]
