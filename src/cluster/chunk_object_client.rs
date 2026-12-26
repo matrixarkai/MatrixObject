@@ -330,12 +330,6 @@ impl RemoteMetaClient {
         self.check_operation_deadline().map_err(before)?;
         expected.validate().map_err(before)?;
         let invalid = |message: &str| before(ObjectError::InvalidArgument(message.into()));
-        if expected.has_erasure_coded_extent() {
-            return Err(invalid("an erasure-coded object is not overwritten as copies"));
-        }
-        if options.erasure_unit_bytes.is_some() {
-            return Err(invalid("a range overwrite does not write erasure-coded extents yet"));
-        }
         if expected.deleted || expected.kind != crate::chunk_manifest::CHUNK_KIND_PAGED
             || expected.page_bytes != options.page_bytes as u64
             || expected.length > options.max_object_bytes as u64
@@ -350,6 +344,21 @@ impl RemoteMetaClient {
         let first = expected.extents.partition_point(|extent| extent.object_offset <= offset) - 1;
         let after_last = expected.extents.partition_point(|extent| extent.object_offset < end);
         let affected = &expected.extents[first..after_last];
+        // An overwrite rewrites the extents it touches whole and keeps their coding: the stripe unit
+        // of an erasure-coded extent, or copies. A range that spans both kinds is refused, and so is
+        // an `erasure_unit_bytes` that names a different coding than the extents have.
+        let unit = affected[0].erasure_unit_bytes();
+        if affected.iter().any(|extent| extent.erasure_unit_bytes() != unit) {
+            return Err(invalid("an overwrite range may not span extents with different coding"));
+        }
+        if affected.iter().any(|extent| extent.is_erasure_coded() && extent.erasure_unit_bytes().is_none()) {
+            return Err(before(ObjectError::Corruption("an erasure-coded extent has no valid stripe unit".into())));
+        }
+        if options.erasure_unit_bytes.is_some() && options.erasure_unit_bytes != unit.map(|unit| unit as usize) {
+            return Err(invalid("an overwrite writes the coding of the extents it replaces"));
+        }
+        let kept = ObjectWriteOptions { erasure_unit_bytes: unit.map(|unit| unit as usize), ..options.clone() };
+        let options = &kept;
         let base = affected[0].object_offset;
         let last = &affected[affected.len() - 1];
         let limit = last.object_offset + last.length;

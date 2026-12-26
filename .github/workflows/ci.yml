@@ -757,6 +757,9 @@ jobs:
           cargo test --locked --all-features --test network_metadata_consensus striped_object_writes::a_new_object_is_written_erasure_coded_published_and_read_back_degraded -- --exact | tee /tmp/erasure-stripes.log
           grep -q '^running 1 test$' /tmp/erasure-stripes.log
           grep -q 'test result: ok. 1 passed' /tmp/erasure-stripes.log
+          cargo test --locked --all-features --test network_metadata_consensus striped_object_writes::a_range_overwrite_of_an_erasure_coded_object_keeps_its_coding_and_reads_back_degraded -- --exact | tee /tmp/erasure-stripes.log
+          grep -q '^running 1 test$' /tmp/erasure-stripes.log
+          grep -q 'test result: ok. 1 passed' /tmp/erasure-stripes.log
 
       - name: minimum supported Rust
         run: |
