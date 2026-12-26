@@ -160,6 +160,13 @@ pub struct AppendContext {
     pub offset: u64,
 }
 
+/// A whole object and the metadata from the manifest used to read it.
+pub struct WholeObjectRead {
+    pub manifest: ObjectManifest,
+    pub attributes: ChunkAttributes,
+    pub data: Vec<u8>,
+}
+
 /// One connection's worth of cluster operations.
 pub trait ObjectPlane: Send {
     fn encode_append_observation(&mut self, _observation: &(dyn std::any::Any + Send + Sync)) -> Option<Vec<u8>> {
@@ -250,6 +257,10 @@ pub trait ObjectPlane: Send {
             .map(|manifest| (manifest, None))
     }
     fn read(&mut self, bucket: &str, key: &str) -> Result<(ObjectManifest, Vec<u8>), ObjectError>;
+    /// Return a whole object and its attributes from the same manifest when supported.
+    fn read_whole(&mut self, _bucket: &str, _key: &str) -> Result<Option<WholeObjectRead>, ObjectError> {
+        Ok(None)
+    }
     /// The manifest and what the object carries besides its bytes. A plane that keeps no attributes answers none.
     fn read_manifest_with_attributes(
         &mut self,
@@ -1301,6 +1312,13 @@ impl ClusterGateway {
         // A closed range inside the object is the hot read of a shared log, and it can be asked
         // of the data groups without a separate manifest read.
         let conditional = request.header("if-match").is_some() || request.header("if-none-match").is_some();
+        if range.is_none() && !conditional {
+            match self.with_plane(|plane| plane.read_whole(bucket, key)) {
+                Ok(Some(read)) => return whole_object_response(&read.manifest, &read.attributes, read.data),
+                Ok(None) => {}
+                Err(error) => return error_response(error, &resource, false),
+            }
+        }
         if let Some((start, length)) = range.and_then(closed_range).filter(|_| !conditional) {
             match self.with_plane(|plane| plane.read_range(bucket, key, start, length)) {
                 Ok((manifest, data)) => {
@@ -1332,16 +1350,7 @@ impl ClusterGateway {
         }
         match http::resolve_range(request.header("range"), manifest.length) {
             ResolvedRange::Whole => match self.with_plane(|plane| plane.read(bucket, key)) {
-                Ok((manifest, data)) => {
-                    let mut response = Response {
-                        status: 200,
-                        headers: Vec::new(),
-                        body: data,
-                    };
-                    object_headers(&mut response, &manifest);
-                    attributes::apply_attribute_headers(&mut response, &carried);
-                    response
-                }
+                Ok((manifest, data)) => whole_object_response(&manifest, &carried, data),
                 Err(error) => error_response(error, &resource, false),
             },
             ResolvedRange::Partial { offset, length } => {
@@ -1694,6 +1703,13 @@ fn plane_unreachable(error: &ObjectError) -> bool {
 
 fn etag_of(generation: u64) -> String {
     format!("gen-{generation}")
+}
+
+fn whole_object_response(manifest: &ObjectManifest, carried: &ChunkAttributes, data: Vec<u8>) -> Response {
+    let mut response = Response { status: 200, headers: Vec::new(), body: data };
+    object_headers(&mut response, manifest);
+    attributes::apply_attribute_headers(&mut response, carried);
+    response
 }
 
 fn object_headers(response: &mut Response, manifest: &ObjectManifest) {

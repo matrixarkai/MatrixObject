@@ -24,7 +24,7 @@ use crate::object_manifest::{ManifestListPage, ManifestListRequest, ObjectExtent
 use crate::ObjectError;
 use std::time::Instant;
 
-use super::cluster_gateway::{AppendContext, ClusterGateway, GatewayOptions, ObjectPlane, PlaneFailure};
+use super::cluster_gateway::{AppendContext, ClusterGateway, GatewayOptions, ObjectPlane, PlaneFailure, WholeObjectRead};
 
 /// One connection's worth of cluster operations over chunk manifests.
 pub struct ChunkPlane {
@@ -90,6 +90,14 @@ impl ChunkPlane {
             Err(ObjectError::NotFound(_)) => Ok(None),
             Err(error) => Err(error),
         }
+    }
+
+    fn read_payload(&mut self, manifest: &ChunkManifest) -> Result<Vec<u8>, ObjectError> {
+        if manifest.length > self.options.max_object_bytes as u64 {
+            return Err(ObjectError::InvalidArgument("object exceeds the gateway's size limit".into()));
+        }
+        let options = self.write_options();
+        self.client.read_chunk_object_range(manifest, 0, manifest.length, &options)
     }
 
     fn live(&mut self, bucket: &str, key: &str) -> Result<ChunkManifest, ObjectError> {
@@ -277,12 +285,18 @@ impl ObjectPlane for ChunkPlane {
 
     fn read(&mut self, bucket: &str, key: &str) -> Result<(ObjectManifest, Vec<u8>), ObjectError> {
         let manifest = self.live(bucket, key)?;
-        if manifest.length > self.options.max_object_bytes as u64 {
-            return Err(ObjectError::InvalidArgument("object exceeds the gateway's size limit".into()));
-        }
-        let options = self.write_options();
-        let bytes = self.client.read_chunk_object_range(&manifest, 0, manifest.length, &options)?;
-        Ok((head(&manifest), bytes))
+        let data = self.read_payload(&manifest)?;
+        Ok((head(&manifest), data))
+    }
+
+    fn read_whole(&mut self, bucket: &str, key: &str) -> Result<Option<WholeObjectRead>, ObjectError> {
+        let manifest = self.live(bucket, key)?;
+        let data = self.read_payload(&manifest)?;
+        Ok(Some(WholeObjectRead {
+            manifest: head(&manifest),
+            attributes: ChunkAttributes::of(&manifest),
+            data,
+        }))
     }
 
     fn read_range(
