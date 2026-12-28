@@ -13,6 +13,13 @@ pub struct MissingPageRepair {
 }
 
 impl MissingPageRepair {
+    /// The validated prefix for caller-managed checkpoint storage. Persist
+    /// only the suffix since the last successful sync, outside live pages.
+    /// Treat the checkpoint as sensitive object data.
+    pub fn staged_prefix(&self) -> &[u8] {
+        &self.staged
+    }
+
     pub fn copied_len(&self) -> usize {
         self.staged.len()
     }
@@ -40,6 +47,35 @@ impl MatrixChunkService {
             installed: false,
         };
         self.check_missing_page_repair(&repair)?;
+        Ok(repair)
+    }
+
+    /// Resume from a saved prefix after restart or source replacement.
+    /// The checkpoint is only a data cache. The current quorum supplies all
+    /// metadata, including the write sequence and discard map. Even a torn
+    /// prefix is reusable if every supplied octet matches the current page.
+    pub fn resume_missing_page_repair(
+        &self,
+        page: PageId,
+        source: usize,
+        target: usize,
+        checkpoint: impl std::io::Read,
+    ) -> Result<MissingPageRepair, ObjectError> {
+        use std::io::Read;
+        let mut repair = self.begin_missing_page_repair(page, source, target)?;
+        let mut prefix = Vec::new();
+        checkpoint
+            .take((repair.original.data.len() as u64).saturating_add(1))
+            .read_to_end(&mut prefix)
+            .map_err(|err| {
+                ObjectError::PreconditionFailed(format!("cannot read repair checkpoint: {err}"))
+            })?;
+        if !repair.original.data.starts_with(&prefix) {
+            return Err(ObjectError::Corruption(
+                "repair checkpoint diverges from current page".into(),
+            ));
+        }
+        repair.staged = std::sync::Arc::new(prefix);
         Ok(repair)
     }
 
@@ -207,6 +243,56 @@ mod incremental_repair_tests {
             1
         );
         assert!(service.repair_chunk_from_quorum(&page).is_err());
+        assert!(service.replicas[2].read_chunk_state(&page).is_err());
+    }
+
+    #[test]
+    fn restart_can_resume_from_another_current_member() {
+        let (mut service, page) = fixture();
+        let mut job = service
+            .begin_missing_page_repair(page.clone(), 0, 2)
+            .unwrap();
+        assert!(!service.advance_missing_page_repair(&mut job, 3).unwrap());
+        let saved = job.staged_prefix().to_vec();
+        let snapshot = service.export_snapshot();
+        drop(job);
+        drop(service);
+        let mut restored = MatrixChunkService::new(64, 3, 2).unwrap();
+        restored.install_snapshot(snapshot).unwrap();
+        let mut resumed = restored
+            .resume_missing_page_repair(page.clone(), 1, 2, &saved[..2])
+            .unwrap();
+        assert_eq!(resumed.copied_len(), 2);
+        assert!(restored.replicas[2].read_chunk_state(&page).is_err());
+        assert!(restored
+            .advance_missing_page_repair(&mut resumed, 3)
+            .unwrap());
+        assert_eq!(
+            restored.replicas[2]
+                .read_chunk_state_validated(&page)
+                .unwrap(),
+            resumed.original
+        );
+        assert!(restored
+            .resume_missing_page_repair(page, 1, 2, &saved[..])
+            .is_err());
+    }
+
+    #[test]
+    fn checkpoint_is_bounded_and_cannot_supply_a_vote() {
+        let (mut service, page) = fixture();
+        let mut input = std::io::Cursor::new(b"hello excess");
+        assert!(service
+            .resume_missing_page_repair(page.clone(), 0, 2, &mut input)
+            .is_err());
+        assert_eq!(input.position(), 6);
+        assert!(service
+            .resume_missing_page_repair(page.clone(), 0, 2, &b"hex"[..])
+            .is_err());
+        service.stale_replicas.insert(1);
+        assert!(service
+            .resume_missing_page_repair(page.clone(), 0, 2, &b"hello"[..])
+            .is_err());
         assert!(service.replicas[2].read_chunk_state(&page).is_err());
     }
 }

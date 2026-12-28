@@ -1,6 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 impl MatrixMetaService {
+    // A draining replica can still supply data. A writable replacement
+    // alone cannot establish that the previous contents are recoverable.
+    fn require_online_copy(&self, placement: &ObjectPlacement) -> Result<(), ObjectError> {
+        if placement.length != 0
+            && !placement.node_ids.iter().any(|id| {
+                self.nodes
+                    .get(id)
+                    .is_some_and(|node| node.online && Self::is_data_service_node(node))
+            })
+        {
+            return Err(ObjectError::PreconditionFailed(
+                "placement has no online data replica".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn repair_source_for_placement(&self, placement: &ObjectPlacement) -> Option<String> {
         placement.node_ids.iter().find_map(|node_id| {
             let Some(node) = self.nodes.get(node_id) else {
@@ -57,6 +74,7 @@ impl MatrixMetaService {
                 "manifest data groups require chunk membership changes".into(),
             ));
         }
+        self.require_online_copy(&item.placement)?;
         let source_node_id = item
             .missing_node_ids
             .first()
@@ -203,6 +221,7 @@ impl MatrixMetaService {
             ));
         }
         let current = self.object_placement(&plan.object_id)?;
+        self.require_online_copy(&current)?;
         if self.object_manifests.get(&plan.object_id).is_some() {
             return Err(ObjectError::PreconditionFailed(
                 "manifest data groups require chunk membership changes".into(),
