@@ -579,6 +579,38 @@ impl StripedReplicaSet {
         Ok(())
     }
 
+    /// The members whose copy of a page `logical_len` long is not the length it must be: missing,
+    /// short (a member that restarted empty or missed the page), or longer than any unit it holds.
+    ///
+    /// A published striped page is written whole and never changed, so its length on a member says
+    /// whether the member has it. Every member must answer: a member that cannot be reached is an
+    /// error, because nothing can be said about its page.
+    pub fn check(&mut self, page: &PageId, logical_len: u64) -> Result<Vec<usize>, ObjectError> {
+        let groups = self.groups_of(logical_len);
+        let mut behind = Vec::new();
+        for member in 0..self.members.len() {
+            let expected: u64 = (0..groups).map(|group| self.slot_len(member, group, logical_len) as u64).sum();
+            let endpoint = self.members[member].endpoint.clone();
+            let client = self.client(member).ok_or_else(|| {
+                ObjectError::PreconditionFailed(format!(
+                    "striped member {endpoint} is not reachable, so its page cannot be checked"
+                ))
+            })?;
+            let held = match client.head_chunk(page) {
+                Ok(head) => head.logical_length,
+                Err(ObjectError::NotFound(_)) => 0,
+                Err(error) => {
+                    self.members[member].client = None;
+                    return Err(error);
+                }
+            };
+            if held != expected {
+                behind.push(member);
+            }
+        }
+        Ok(behind)
+    }
+
     /// Rebuild every unit member `member` should hold for a page `logical_len` long, from the
     /// other members, and write them to it.
     ///

@@ -184,9 +184,19 @@ pub mod processes {
             .unwrap_or_else(|err| panic!("the node binary {binary} could be started: {err}"));
         let stdout = child.stdout.take().expect("the child's stdout is a pipe");
         let mut line = String::new();
-        BufReader::new(stdout)
-            .read_line(&mut line)
-            .expect("the node's first line could be read");
+        let mut reader = BufReader::new(stdout);
+        reader.read_line(&mut line).expect("the node's first line could be read");
+        // THE REST OF THE NODE'S STDOUT IS READ UNTIL IT CLOSES. A node prints more lines after
+        // the first (`object_server` prints a second one a moment later), and a write to a pipe
+        // nobody holds the other end of panics the printing thread: a door that lost that race
+        // died before it did anything, with only "Broken pipe" in a stderr no test read. Found
+        // as a test that passed when the box was quiet and failed on a busy one.
+        std::thread::spawn(move || {
+            let mut sink = String::new();
+            while reader.read_line(&mut sink).map_or(false, |read| read > 0) {
+                sink.clear();
+            }
+        });
         if line.trim().is_empty() {
             let _ = child.kill();
             let status = reap_within(&mut child, std::time::Duration::from_secs(3));
