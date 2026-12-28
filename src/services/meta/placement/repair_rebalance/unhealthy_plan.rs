@@ -43,26 +43,20 @@ impl MatrixMetaService {
         health.items.sort_by(|left, right| {
             Self::compare_health_repair_priority(left, right, expected_replica_count)
         });
-        let deferred_objects = health.items.len().saturating_sub(repair_limit);
-        let has_more = health.has_more || deferred_objects > 0;
-        let next_marker = if deferred_objects > 0 {
-            marker.cloned()
-        } else {
-            health.next_marker.clone()
-        };
         let mut report = PlacementRepairReport {
             marker: marker.cloned(),
-            next_marker,
-            has_more,
+            next_marker: health.next_marker,
+            has_more: health.has_more,
             scanned_objects: health.scanned_objects,
-            skipped_objects: health
-                .skipped_objects
-                .saturating_add(skipped_manifests)
-                .saturating_add(deferred_objects as u64),
+            skipped_objects: health.skipped_objects.saturating_add(skipped_manifests),
             ..PlacementRepairReport::default()
         };
         let mut reserved_bytes = BTreeMap::<String, u64>::new();
-        for item in health.items.into_iter().take(repair_limit) {
+        // A failed target search consumes scan budget, but leaves a repair
+        // slot for the next candidate in this bounded priority window.
+        let mut candidates = health.items.into_iter();
+        while report.items.len() < repair_limit {
+            let Some(item) = candidates.next() else { break };
             match self.plan_health_repair_for_item(
                 &item,
                 expected_replica_count,
@@ -70,7 +64,9 @@ impl MatrixMetaService {
                 &reserved_bytes,
             ) {
                 Ok(plan) => {
-                    let reserved = reserved_bytes.entry(plan.target_node_id.clone()).or_default();
+                    let reserved = reserved_bytes
+                        .entry(plan.target_node_id.clone())
+                        .or_default();
                     *reserved = reserved.saturating_add(plan.length);
                     report.repair_objects = report.repair_objects.saturating_add(1);
                     report.bytes_to_repair = report.bytes_to_repair.saturating_add(plan.length);
@@ -84,6 +80,13 @@ impl MatrixMetaService {
                     ));
                 }
             }
+        }
+        if candidates.len() > 0 {
+            report.has_more = true;
+            report.next_marker = marker.cloned();
+            report.skipped_objects = report
+                .skipped_objects
+                .saturating_add(candidates.len() as u64);
         }
         Self::finalize_placement_repair_report(&mut report);
         Ok(report)
@@ -161,5 +164,49 @@ impl MatrixMetaService {
         prepared.raft_entry_checksum = prepared_unhealthy_placement_repair_checksum(&prepared);
         Ok(prepared)
     }
+}
 
+#[cfg(test)]
+mod repair_window_tests {
+    use super::*;
+
+    #[test]
+    fn blocked_placement_does_not_starve_smaller_repairs() {
+        let mut meta = MatrixMetaService::new();
+        meta.register_node(crate::test_fixtures::placement_node("a", "east", 1000))
+            .unwrap();
+        for (key, length) in [("large", 100), ("small", 5)] {
+            let id = ObjectId::new("bucket", key);
+            let plan = meta.plan_object_placement(id.clone(), length, 1).unwrap();
+            let placement = ObjectPlacement {
+                object_id: id,
+                version: 1,
+                length,
+                node_ids: plan.node_ids,
+                group_bytes: Vec::new(),
+                update_time_ms: 1,
+            };
+            meta.commit_object_placement(placement, &plan.plan_checksum)
+                .unwrap();
+        }
+        meta.register_node(crate::test_fixtures::placement_node("b", "west", 10))
+            .unwrap();
+        let prepared = meta
+            .prepare_unhealthy_placement_repair_raft_entry(None, 1, 2, 0, 0)
+            .unwrap();
+        assert_eq!(prepared.report.failed_repairs, 1);
+        assert_eq!(prepared.report.repair_objects, 1);
+        assert_eq!(prepared.report.bytes_to_repair, 5);
+        assert!(!prepared.report.has_more);
+        let applied = meta
+            .apply_prepared_unhealthy_placement_repair(prepared)
+            .unwrap();
+        assert_eq!(applied.repaired_objects, 1);
+        let remaining = meta
+            .plan_unhealthy_placement_repairs(None, 1, 2, 0, 0)
+            .unwrap();
+        assert_eq!(remaining.failed_repairs, 1);
+        assert_eq!(remaining.repair_objects, 0);
+        assert!(!remaining.has_more);
+    }
 }

@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 impl MatrixChunkService {
+    fn repair_source_eligible(&self, index: usize) -> bool {
+        self.replica_active(index) && self.replica_current(index)
+    }
+
     fn record_repair_stats(&mut self, stats: &RepairStats) {
         self.cumulative_repair_checked_chunks = self
             .cumulative_repair_checked_chunks
@@ -86,7 +90,7 @@ impl MatrixChunkService {
         for (_, candidate) in &states {
             let count = states
                 .iter()
-                .filter(|(_, state)| *state == *candidate)
+                .filter(|(index, state)| self.repair_source_eligible(*index) && *state == *candidate)
                 .count();
             if count > best_count {
                 best_count = count;
@@ -167,7 +171,7 @@ impl MatrixChunkService {
         }
         let mut states: Vec<(usize, PageState)> = Vec::with_capacity(self.replicas.len());
         for (index, replica) in self.replicas.iter().enumerate() {
-            if !self.replica_active(index) {
+            if !self.repair_source_eligible(index) {
                 continue;
             }
             if let Ok(state) = replica.read_chunk_state_validated(page_id) {
