@@ -31,6 +31,8 @@ pub mod s3_versions;
 pub mod cluster_gateway;
 #[cfg(all(feature = "http-server", feature = "replica-server", feature = "meta-server"))]
 pub mod chunk_plane;
+#[cfg(all(feature = "http-server", feature = "replica-server", feature = "meta-server"))]
+mod partitioned_chunk_plane;
 #[cfg(all(feature = "http-server", feature = "meta-server"))]
 pub mod gateway_door;
 

@@ -402,6 +402,42 @@ impl ClusterGateway {
             bucket_hint,
         )
     }
+
+    /// A gateway over independent metadata groups using an immutable shard map.
+    /// Every connection owns one ordinary chunk plane per group. Key-routed
+    /// buckets have a bounded, ordered LIST across all their groups; the existing
+    /// per-group catalog limits and chunk/page wire formats remain in force.
+    /// The factory must return clients in the map's shard order. Retained-version
+    /// aliases that would cross group ownership are refused rather than sharing
+    /// extents with an independent page reclaimer.
+    pub fn over_partitioned_chunk_objects<F>(
+        open: F,
+        map: std::sync::Arc<super::shard_router::ShardMap>,
+        options: GatewayOptions,
+        bucket_hint: impl Into<String>,
+    ) -> Result<Self, ObjectError>
+    where
+        F: Fn() -> Result<Vec<RemoteMetaClient>, ObjectError> + Send + Sync + 'static,
+    {
+        if map.shards().len() > 64 {
+            return Err(ObjectError::InvalidArgument("a partitioned gateway supports at most 64 metadata groups".into()));
+        }
+        let plane_options = options.clone();
+        Ok(Self::new(
+            move || {
+                let clients = open()?;
+                let planes = clients.into_iter().map(|client| {
+                    Box::new(ChunkPlane::new(client, plane_options.clone())) as Box<dyn ObjectPlane>
+                }).collect();
+                Ok(Box::new(super::partitioned_chunk_plane::PartitionedChunkPlane::new(
+                    std::sync::Arc::clone(&map), planes,
+                )?) as Box<dyn ObjectPlane>)
+            },
+            options,
+            bucket_hint,
+        ))
+    }
+
 }
 
 #[cfg(test)]

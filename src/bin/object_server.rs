@@ -20,6 +20,7 @@
 //! | `MATRIXOBJECT_MAX_BODY_BYTES` | `67108864` | largest object this door accepts |
 //! | `MATRIXOBJECT_THREADS` | `4` | accept threads |
 //! | `MATRIXOBJECT_CLUSTER_META` | *(unset)* | `host:port[,host:port...]`: serve the replicated object plane through these metadata endpoints instead of an in-process store (see below) |
+//! | `MATRIXOBJECT_CLUSTER_SHARD_MAP` | *(unset)* | immutable shard-map file instead of `MATRIXOBJECT_CLUSTER_META`; at most 64 independent groups, with bounded merged LIST for key-routed buckets |
 //! | `MATRIXOBJECT_CLUSTER_META_GROUP` | *(unset)* | metadata Raft group id; set for a Raft metadata quorum (several endpoints imply `1`) |
 //! | `MATRIXOBJECT_CLUSTER_TIMEOUT_MS` | `10000` | bound on one cluster operation |
 //! | `MATRIXOBJECT_CLUSTER_PAGE_BYTES` | `1048576` | page size for written data, 1 to 1048576 |
@@ -35,8 +36,8 @@
 //!
 //! # CLUSTER MODE
 //!
-//! `MATRIXOBJECT_CLUSTER_META` is required: this door serves a metadata quorum and its chunk
-//! groups, running as separate processes. It answers PUT, append (`x-amz-write-offset-bytes`),
+//! `MATRIXOBJECT_CLUSTER_META` or `MATRIXOBJECT_CLUSTER_SHARD_MAP` is required: this door serves
+//! metadata quorums and their chunk groups, running as separate processes. It answers PUT, append (`x-amz-write-offset-bytes`),
 //! GET with `Range`, HEAD, DELETE and ListObjectsV2, and answers every other S3 verb
 //! `NotImplemented`. Without it the process refuses to start. See `docs/cluster-gateway.md`.
 //!
@@ -169,6 +170,28 @@ fn main() {
     let worker_threads = env_usize("MATRIXOBJECT_THREADS", 4).max(1);
 
     #[cfg(all(feature = "replica-server", feature = "meta-server"))]
+    if let Some(path) = std::env::var("MATRIXOBJECT_CLUSTER_SHARD_MAP").ok().filter(|value| !value.trim().is_empty()) {
+        if std::env::var("MATRIXOBJECT_CLUSTER_META").is_ok_and(|value| !value.trim().is_empty()) {
+            eprintln!("set only one of MATRIXOBJECT_CLUSTER_META and MATRIXOBJECT_CLUSTER_SHARD_MAP");
+            std::process::exit(2);
+        }
+        let map = match load_shard_map(&path) {
+            Ok(map) => map,
+            Err(error) => { eprintln!("invalid cluster shard map: {error}"); std::process::exit(2); }
+        };
+        let group = std::env::var("MATRIXOBJECT_CLUSTER_META_GROUP").ok()
+            .filter(|value| !value.trim().is_empty())
+            .map(|_| env_usize("MATRIXOBJECT_CLUSTER_META_GROUP", 1) as u64);
+        run_cluster_gateway(
+            &addr, &bucket, "partitioned", group, max_body_bytes, worker_threads,
+            Duration::from_millis(env_usize("MATRIXOBJECT_CLUSTER_TIMEOUT_MS", 10_000).max(1) as u64),
+            env_usize("MATRIXOBJECT_CLUSTER_PAGE_BYTES", 1024 * 1024),
+            env_usize("MATRIXOBJECT_CLUSTER_TARGET_GROUPS", 1) as u32,
+            Some(map),
+        );
+    }
+
+    #[cfg(all(feature = "replica-server", feature = "meta-server"))]
     if let Some(meta) = std::env::var("MATRIXOBJECT_CLUSTER_META")
         .ok()
         .filter(|value| !value.trim().is_empty())
@@ -190,6 +213,7 @@ fn main() {
             Duration::from_millis(timeout_ms),
             page_bytes,
             target_groups as u32,
+            None,
         );
     }
 
@@ -198,6 +222,26 @@ fn main() {
          (and build with the replica-server and meta-server features)"
     );
     std::process::exit(2);
+}
+
+/// Read a bounded, immutable routing map before starting any listener or worker.
+#[cfg(all(feature = "http-server", feature = "replica-server", feature = "meta-server"))]
+fn load_shard_map(path: &str) -> Result<std::sync::Arc<matrixobjectstore_rs::net::shard_router::ShardMap>, String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(262145).read_to_end(&mut bytes).map_err(|error| error.to_string())?;
+    if bytes.len() > 262144 { return Err("shard map exceeds 256 KiB".into()); }
+    let text = std::str::from_utf8(&bytes).map_err(|error| error.to_string())?;
+    let map = matrixobjectstore_rs::net::shard_router::ShardMap::parse(text)?;
+    if map.shards().len() > 64 { return Err("a partitioned gateway supports at most 64 metadata groups".into()); }
+    let mut endpoints = std::collections::BTreeSet::new();
+    for shard in map.shards() {
+        for endpoint in &shard.meta {
+            if !endpoints.insert(endpoint) { return Err("independent shards repeat a metadata endpoint".into()); }
+        }
+    }
+    Ok(std::sync::Arc::new(map))
 }
 
 /// The time between lifecycle passes: 1000 to 86400000 ms, one hour when the variable is unset. Any other value,
@@ -225,6 +269,7 @@ fn run_cluster_gateway(
     timeout: std::time::Duration,
     page_bytes: usize,
     target_groups: u32,
+    shard_map: Option<std::sync::Arc<matrixobjectstore_rs::net::shard_router::ShardMap>>,
 ) -> ! {
     use std::sync::Arc;
 
@@ -239,10 +284,15 @@ fn run_cluster_gateway(
         .map(|endpoint| endpoint.trim().to_string())
         .filter(|endpoint| !endpoint.is_empty())
         .collect();
-    if endpoints.is_empty() {
+    if endpoints.is_empty() && shard_map.is_none() {
         eprintln!("MATRIXOBJECT_CLUSTER_META names no endpoint");
         std::process::exit(2);
     }
+    let metadata_groups: Vec<Vec<String>> = match &shard_map {
+        Some(map) => map.shards().iter().map(|spec| spec.meta.clone()).collect(),
+        None => vec![endpoints.clone()],
+    };
+    let metadata_group_count = metadata_groups.len();
     let mut write = ObjectWriteOptions::default();
     write.page_bytes = page_bytes;
     write.target_groups = target_groups;
@@ -290,12 +340,12 @@ fn run_cluster_gateway(
     };
     let mut meta_options = ClusterGateway::meta_options(timeout);
     meta_options.tls = tls;
-    let open_endpoints = endpoints.clone();
-    let connect = move |options: &matrixobjectstore_rs::cluster::MetaClientOptions| {
-        if let Some(group) = group.or(if open_endpoints.len() > 1 { Some(1) } else { None }) {
-            RemoteMetaClient::connect_raft_catalog(&open_endpoints, group, options)
+    let connect = move |index: usize, options: &matrixobjectstore_rs::cluster::MetaClientOptions| {
+        let endpoints = &metadata_groups[index];
+        if let Some(group) = group.or(if endpoints.len() > 1 { Some(1) } else { None }) {
+            RemoteMetaClient::connect_raft_catalog(endpoints, group, options)
         } else {
-            RemoteMetaClient::connect(&open_endpoints[0], options)
+            RemoteMetaClient::connect(&endpoints[0], options)
         }
     };
     // Startup reads share the operation deadline so a listening voter may elect
@@ -327,11 +377,21 @@ fn run_cluster_gateway(
         }
     };
     // A door that cannot reach the metadata plane does not start.
-    match connect(&startup_options) {
+    let mut data_owners = std::collections::BTreeMap::new();
+    for index in 0..metadata_group_count {
+    match connect(index, &startup_options) {
         Ok(mut client) => {
-            if let Err(error) = client.list_placement_nodes() {
-                eprintln!("the metadata plane could not be reached: {error}");
-                std::process::exit(1);
+            match client.list_placement_nodes() {
+                Ok(nodes) => for node in nodes.into_iter().filter(|node| node.data_eligible) {
+                    if data_owners.insert(node.endpoint.clone(), index).is_some_and(|owner| owner != index) {
+                        eprintln!("independent metadata shards must not share chunk endpoint {}", node.endpoint);
+                        std::process::exit(2);
+                    }
+                },
+                Err(error) => {
+                    eprintln!("the metadata plane could not be reached: {error}");
+                    std::process::exit(1);
+                }
             }
         }
         Err(err) => {
@@ -339,14 +399,22 @@ fn run_cluster_gateway(
             std::process::exit(1);
         }
     }
+    }
     // Bucket creation is idempotent and must finish before the listener binds.
     // Keep its metadata and replica calls inside the same startup budget.
     let startup_connect = connect.clone();
     let mut startup_gateway_options = options.clone();
     startup_gateway_options.replica.deadline = Some(startup_deadline);
-    let startup_gateway = ClusterGateway::over_chunk_objects(
-        move || startup_connect(&startup_options), startup_gateway_options, bucket.to_string(),
-    );
+    let startup_gateway = if let Some(map) = &shard_map {
+        ClusterGateway::over_partitioned_chunk_objects(
+            move || (0..metadata_group_count).map(|index| startup_connect(index, &startup_options)).collect(),
+            Arc::clone(map), startup_gateway_options, bucket.to_string(),
+        ).unwrap_or_else(|error| { eprintln!("partitioned gateway startup failed: {error}"); std::process::exit(2); })
+    } else {
+        ClusterGateway::over_chunk_objects(
+            move || startup_connect(0, &startup_options), startup_gateway_options, bucket.to_string(),
+        )
+    };
     let create_bucket = matrixobjectstore_rs::net::Request {
         method: "PUT".into(), path: format!("/{bucket}"), query: String::new(),
         headers: Vec::new(), body: Vec::new(), keep_alive: false,
@@ -371,9 +439,16 @@ fn run_cluster_gateway(
         std::process::exit(1);
     }
     drop(startup_gateway);
-    let open = Arc::new(move || connect(&meta_options));
+    let open = Arc::new(move |index| connect(index, &meta_options));
     let for_gateway = Arc::clone(&open);
-    let gateway = Arc::new(ClusterGateway::over_chunk_objects(move || (*for_gateway)(), options, bucket.to_string()));
+    let gateway = Arc::new(if let Some(map) = shard_map {
+        ClusterGateway::over_partitioned_chunk_objects(
+            move || (0..metadata_group_count).map(|index| (*for_gateway)(index)).collect(),
+            map, options, bucket.to_string(),
+        ).unwrap_or_else(|error| { eprintln!("partitioned gateway startup failed: {error}"); std::process::exit(2); })
+    } else {
+        ClusterGateway::over_chunk_objects(move || (*for_gateway)(0), options, bucket.to_string())
+    });
     // `/livez` and `/readyz` in front of the gateway, and the drain switch behind them.
     let for_lifecycle = Arc::clone(&gateway);
     let door = matrixobjectstore_rs::net::gateway_door::GatewayDoor::new(gateway);
@@ -411,20 +486,22 @@ fn run_cluster_gateway(
         }
     });
     let gateway = Arc::new(door);
-    {
+    for index in 0..metadata_group_count {
         let stop = Arc::clone(&drain_flag);
         let for_reclaim = Arc::clone(&open);
+        let reclaim_write = reclaim_write.clone();
         std::thread::spawn(move || {
-            matrixobjectstore_rs::cluster::reclaim_loop::ReclaimLoop::new(move || (*for_reclaim)(), reclaim_write, reclaim)
+            matrixobjectstore_rs::cluster::reclaim_loop::ReclaimLoop::new(move || (*for_reclaim)(index), reclaim_write, reclaim)
                 .run(stop)
         });
     }
-    {
+    for index in 0..metadata_group_count {
         let stop = Arc::clone(&drain_flag);
         let for_repair = Arc::clone(&open);
+        let repair_write = repair_write.clone();
         std::thread::spawn(move || {
             matrixobjectstore_rs::cluster::erasure_repair_loop::ErasureRepairLoop::new(
-                move || (*for_repair)(),
+                move || (*for_repair)(index),
                 repair_write,
                 erasure_repair,
             )
@@ -432,7 +509,10 @@ fn run_cluster_gateway(
         });
     }
     #[cfg(unix)]
-    start_roster_heartbeat(Arc::clone(&open), drain_flag);
+    for index in 0..metadata_group_count {
+        let for_roster = Arc::clone(&open);
+        start_roster_heartbeat(Arc::new(move || (*for_roster)(index)), Arc::clone(&drain_flag));
+    }
     #[cfg(not(unix))]
     let _ = drain_flag;
     let server = match ObjectHttpServer::bind_handler(
@@ -480,6 +560,22 @@ fn run_cluster_gateway(
 #[cfg(all(test, feature = "http-server", feature = "replica-server", feature = "meta-server"))]
 mod tests {
     use super::resolve_lifecycle_interval;
+
+    #[test]
+    fn shard_map_loading_is_bounded_and_refuses_shared_metadata_endpoints() {
+        let path = std::env::temp_dir().join(format!("matrixobject-shard-map-{}.txt", std::process::id()));
+        for (contents, expected) in [
+            ("shard a 0-2047 a:1\nshard b 2048-4095 b:1\nbucket corpus key\n".to_string(), true),
+            ("shard a 0-2047 a:1\nshard b 2048-4095 a:1\n".to_string(), false),
+            ("shard a 0-2047 a:1\n".to_string(), false),
+            ("x".repeat(262145), false),
+        ] {
+            std::fs::write(&path, contents).unwrap();
+            let result = super::load_shard_map(path.to_str().unwrap());
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(result.is_ok(), expected);
+        }
+    }
 
     #[test]
     fn the_lifecycle_interval_is_one_hour_by_default_and_zero_or_out_of_range_is_refused() {

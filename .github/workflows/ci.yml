@@ -60,6 +60,18 @@ jobs:
         env:
           RUSTFLAGS: "-D warnings"
 
+      - name: Partitioned namespace and gateway configuration guards
+        run: |
+          set -euo pipefail
+          cargo test --locked --all-features --lib net::partitioned_chunk_plane::tests:: -- --test-threads=1 | tee /tmp/partitioned-namespace.log
+          grep -q '^test result: ok. 6 passed; 0 failed; 0 ignored;' /tmp/partitioned-namespace.log
+          cargo test --locked --all-features --bin object_server tests:: -- --test-threads=1 | tee /tmp/partitioned-gateway-config.log
+          grep -q '^test result: ok. 2 passed; 0 failed; 0 ignored;' /tmp/partitioned-gateway-config.log
+          cargo test --locked --all-features --test network_metadata_consensus cluster_gateway_processes::a_partitioned_gateway_lists_across_independent_quorums_and_keeps_names_after_restart -- --exact --test-threads=1 | tee /tmp/partitioned-gateway-process.log
+          grep -q '^test result: ok. 1 passed; 0 failed; 0 ignored;' /tmp/partitioned-gateway-process.log
+        env:
+          RUSTFLAGS: "-D warnings"
+
       - name: Docs
         run: cargo doc --no-deps --locked
         env:

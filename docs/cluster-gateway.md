@@ -3,12 +3,66 @@
 `object_server` serves the replicated object plane: a metadata quorum plus chunk groups running as
 separate processes, reached through the cluster SDK (`RemoteMetaClient::write_object`,
 `append_object`, `read_object`, `read_object_range`, `delete_object`, `list_manifests`).
-`MATRIXOBJECT_CLUSTER_META` is required, and the process refuses to start without it.
+Configure `MATRIXOBJECT_CLUSTER_META` for one metadata group, or
+`MATRIXOBJECT_CLUSTER_SHARD_MAP` for independent groups. The process refuses to start without either,
+and refuses to accept both.
 
 This door answers the S3 verbs a shared-log client needs, and the rest of what an S3 client
 commonly uses (copy, multipart, batch delete, conditional requests, delimiter listings). Every
 verb it does not serve is answered with an S3 `NotImplemented` error, so a client that probes can
 fall back and nothing returns a plausible-looking wrong answer.
+
+## Independent metadata groups
+
+A single bucket can distribute its names over independent groups without enlarging any group's
+catalog image. Set `MATRIXOBJECT_CLUSTER_SHARD_MAP` to a UTF-8 map file, at most 256 KiB:
+
+```text
+slots 4096
+shard a 0-2047 127.0.0.1:25100,127.0.0.1:25101,127.0.0.1:25102
+shard b 2048-4095 127.0.0.1:25200,127.0.0.1:25201,127.0.0.1:25202
+bucket corpus key
+```
+
+```sh
+export MATRIXOBJECT_CLUSTER_SHARD_MAP="$HOME/config/object-shards.txt"
+export MATRIXOBJECT_CLUSTER_META_GROUP=1
+export MATRIXOBJECT_BUCKET=corpus
+object_server
+```
+
+Each shard is a separate metadata quorum with its own chunk groups and durable storage. Metadata
+endpoints cannot be repeated between shards. Startup also refuses a data endpoint advertised by
+more than one group. Operators must keep those ownership domains disjoint, including when changing
+node rosters: independent reclaimers must never manage the same chunk storage. Raft group identifiers
+may be the same in different processes; `MATRIXOBJECT_CLUSTER_META_GROUP` applies to each quorum.
+The gateway reaches every group before listening and runs reclaim, erasure repair and configured
+roster heartbeats for every group.
+
+The map uses the existing stable hash and slot rules in `net::shard_router`. Its slot count, routing
+modes, endpoints and ownership must remain immutable while data exists. The process reads it once;
+changing a map is not an online migration protocol. There are at most 64 groups. Buckets default to
+whole-bucket routing; `bucket corpus key` distributes the names of `corpus` across its groups.
+Bucket records and other reserved objects also follow the same deterministic routing.
+
+For a key-routed bucket, LIST requests merge ordered manifest pages from every group. Only the
+smallest requested page is retained, plus the current group's page: scratch space is bounded by
+two pages of at most 32 summaries, independent of the number of resident objects. An exclusive key
+cursor resumes the same merge. Tombstones remain in these internal pages and the existing S3 layer
+filters them, applies prefixes and delimiters, and returns continuation tokens. A failed or invalid
+group reply fails the entire listing; it never becomes a successful partial namespace. This is not
+a snapshot across concurrent writes in different groups.
+
+Each group retains its 100,000-name and encoded-image bounds, including tombstones and reserved
+records. Distribution can increase total capacity, but a skewed key set can still fill one group.
+No catalog limit or binary protobuf outcome format changes in this mode. Chunk metadata still names
+its ordinary page/block data, and Star write acknowledgement thresholds are unchanged.
+
+Retained-version aliases may share extents only inside one group. An alias whose source and target
+hash to different groups is refused before publication, because separate reclaimers cannot track
+shared ownership. Consequently versioning on key-routed buckets is not fully supported yet.
+Ordinary copies read and write bytes through the existing chunk plane rather than creating an
+unsafe cross-group alias. Whole-bucket routing preserves the single-group versioning path.
 
 ## Verbs served
 

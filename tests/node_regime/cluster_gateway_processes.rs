@@ -84,24 +84,9 @@ fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .map(|(_, value)| value.as_str())
 }
 
-impl Cluster {
-    fn new() -> Self {
-        Self::with_env(&[])
-    }
-    fn meta_client(&self) -> RemoteMetaClient {
-        RemoteMetaClient::connect_raft_catalog(
-            &self.endpoints,
-            self.group_id,
-            &MetaClientOptions {
-                connect_timeout: Duration::from_secs(3),
-                read_timeout: Duration::from_secs(30),
-                write_timeout: Duration::from_secs(30),
-                ..Default::default()
-            },
-        )
-        .unwrap()
-    }
-    fn with_env(extra: &[(&str, &str)]) -> Self {
+
+/// Start only the independent storage services, before any gateway creates names.
+fn bare_cluster() -> (Group, Vec<NodeProcess>, PathBuf, Vec<String>, u64) {
         let directory = std::env::temp_dir().join(node_regime::run_token("cluster-gateway"));
         std::fs::create_dir(&directory).unwrap();
         let chunks: Vec<NodeProcess> = (0..3)
@@ -173,6 +158,28 @@ impl Cluster {
                 .heartbeat_placement_node(member, 0, 1 << 28, false, true, wall_ms())
                 .unwrap();
         }
+        (metadata, chunks, directory, endpoints, group_id)
+}
+
+impl Cluster {
+    fn new() -> Self {
+        Self::with_env(&[])
+    }
+    fn meta_client(&self) -> RemoteMetaClient {
+        RemoteMetaClient::connect_raft_catalog(
+            &self.endpoints,
+            self.group_id,
+            &MetaClientOptions {
+                connect_timeout: Duration::from_secs(3),
+                read_timeout: Duration::from_secs(30),
+                write_timeout: Duration::from_secs(30),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+    fn with_env(extra: &[(&str, &str)]) -> Self {
+        let (metadata, chunks, directory, endpoints, group_id) = bare_cluster();
         let gateway = gateway_process(&endpoints, group_id, extra);
         Self {
             metadata,
@@ -543,3 +550,72 @@ fn the_door_process_serves_buckets_attributes_locks_versions_and_the_change_feed
     assert!(changes.contains("<Operation>put</Operation>") && changes.contains("<Operation>delete</Operation>"), "{changes}");
 }
 
+
+
+#[test]
+fn a_partitioned_gateway_lists_across_independent_quorums_and_keeps_names_after_restart() {
+    // More names than one group's admission limit, while each group stays bounded.
+    OBJECT_CAP.with(|cap| cap.set(Some(64)));
+    let (metadata_a, chunks_a, directory_a, endpoints_a, group_a) = bare_cluster();
+    let (metadata_b, chunks_b, directory_b, endpoints_b, group_b) = bare_cluster();
+    OBJECT_CAP.with(|cap| cap.set(None));
+    struct Directories(Vec<PathBuf>);
+    impl Drop for Directories {
+        fn drop(&mut self) { for path in &self.0 { let _ = std::fs::remove_dir_all(path); } }
+    }
+    let _directories = Directories(vec![directory_a.clone(), directory_b.clone()]);
+    assert_eq!(group_a, group_b);
+    let map_path = directory_a.join("shards.txt");
+    let map_text = format!(
+        "shard a 0-2047 {}\nshard b 2048-4095 {}\nbucket partitioned key\n",
+        endpoints_a.join(","), endpoints_b.join(","),
+    );
+    std::fs::write(&map_path, &map_text).unwrap();
+    let map = matrixobjectstore_rs::net::shard_router::ShardMap::parse(&map_text).unwrap();
+    let group = group_a.to_string();
+    let start = || processes::start(env!("CARGO_BIN_EXE_object_server"), &[
+        ("MATRIXOBJECT_HTTP_ADDR", "127.0.0.1:0"),
+        ("MATRIXOBJECT_BUCKET", "partitioned"),
+        ("MATRIXOBJECT_CLUSTER_SHARD_MAP", map_path.to_str().unwrap()),
+        ("MATRIXOBJECT_CLUSTER_META_GROUP", group.as_str()),
+        ("MATRIXOBJECT_CLUSTER_TIMEOUT_MS", "5000"),
+    ]);
+    let mut gateway = start();
+    let mut counts = [0usize; 2];
+    for i in 0..96 {
+        let key = format!("key-{i:05}");
+        counts[map.shard_of("partitioned", &key)] += 1;
+        let bytes = format!("object-{i}-payload").repeat(80).into_bytes();
+        let (status, _, reply) = http(&gateway.endpoint, "PUT", &format!("/partitioned/{key}"), &[], &bytes);
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&reply));
+    }
+    assert!(counts.iter().all(|count| *count > 32 && *count < 64), "{counts:?}");
+    for restart in 0..2 {
+        let mut after: Option<String> = None;
+        let mut names = Vec::new();
+        loop {
+            let suffix = after.as_ref().map(|key| format!("&start-after={key}")).unwrap_or_default();
+            let (status, _, bytes) = http(&gateway.endpoint, "GET", &format!("/partitioned?list-type=2&prefix=key-&max-keys=7{suffix}"), &[], b"");
+            assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+            let xml = String::from_utf8(bytes).unwrap();
+            let page: Vec<String> = xml.split("<Key>").skip(1).map(|entry| entry.split("</Key>").next().unwrap().to_string()).collect();
+            assert!(page.len() <= 7);
+            after = page.last().cloned();
+            names.extend(page);
+            if !xml.contains("<IsTruncated>true</IsTruncated>") { break; }
+            assert!(after.is_some());
+            assert!(names.len() <= 96);
+        }
+        assert_eq!(names, (0..96).map(|i| format!("key-{i:05}")).collect::<Vec<_>>());
+        for i in 0..96 {
+            let expected = format!("object-{i}-payload").repeat(80).into_bytes();
+            let (status, _, bytes) = http(&gateway.endpoint, "GET", &format!("/partitioned/key-{i:05}"), &[], b"");
+            assert_eq!((status, bytes), (200, expected));
+        }
+        if restart == 0 { drop(gateway); gateway = start(); }
+    }
+    drop(gateway);
+    drop(metadata_a); drop(metadata_b); drop(chunks_a); drop(chunks_b);
+    std::fs::remove_dir_all(directory_a).unwrap();
+    std::fs::remove_dir_all(directory_b).unwrap();
+}
