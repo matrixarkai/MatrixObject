@@ -154,9 +154,9 @@ impl MatrixChunkService {
                 "source replica index out of range".to_string(),
             ));
         }
-        if self.quarantined_replicas.contains(&source_replica_index) {
+        if !self.repair_source_eligible(source_replica_index) {
             return Err(ObjectError::PreconditionFailed(
-                "source replica is quarantined".to_string(),
+                "source replica is inactive or stale".to_string(),
             ));
         }
         let locations = self.map_range(chunk_id, offset, length)?;
