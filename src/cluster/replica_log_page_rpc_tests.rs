@@ -778,3 +778,69 @@ fn page_log_rpc_refuses_combined_writes_before_ownership_or_payload_mutation() {
         vec![1, 2, 3]
     );
 }
+
+#[test]
+fn page_log_rpc_cross_page_retry_is_read_only_after_cold_restart() {
+    let directory = Directory::new();
+    let node = server(&directory, true);
+    let storage = incarnation(&node);
+    call(&node, initialize(storage)).unwrap();
+    let prefix = vec![0x71; 1024 * 1024 - 17];
+    let offset = prefix.len() as u64;
+    call(&node, append(storage, 0, prefix.clone(), 17, offset)).unwrap();
+    let data: Vec<u8> = (0..512 * 1024 + 31).map(|i| (i % 251) as u8).collect();
+    let end = offset + data.len() as u64;
+    let request = append(storage, offset, data.clone(), 18, end);
+    call(&node, request.clone()).unwrap();
+    call(&node, append(storage, end, vec![0x32; 29], 19, end + 29)).unwrap();
+    let durable_shape = |node: &ReplicaNodeServer| {
+        let guard = node.replica.lock().unwrap();
+        (
+            guard.used_bytes.get(),
+            guard.global_page_count(),
+            guard.journal.as_ref().unwrap().sync_count(),
+        )
+    };
+    let before = durable_shape(&node);
+    assert_eq!(
+        call(&node, request.clone()).unwrap().durable_length,
+        end + 29
+    );
+    assert_eq!(durable_shape(&node), before);
+    assert_eq!(
+        call(&node, read(storage, offset, data.len() as u32))
+            .unwrap()
+            .data,
+        data
+    );
+    drop(node);
+    let node = server(&directory, true);
+    let before = durable_shape(&node);
+    assert_eq!(
+        call(&node, request.clone()).unwrap().durable_length,
+        end + 29
+    );
+    assert_eq!(durable_shape(&node), before);
+    let mut expected = prefix;
+    expected.extend_from_slice(&data);
+    expected.extend_from_slice(&[0x32; 29]);
+    assert_eq!(
+        call(&node, read(storage, 0, expected.len() as u32))
+            .unwrap()
+            .data,
+        expected
+    );
+    let mut wrong = request;
+    *wrong.data.last_mut().unwrap() ^= 1;
+    assert!(call(&node, wrong).is_err());
+    assert_eq!(durable_shape(&node), before);
+    assert_eq!(
+        call(&node, tail(storage))
+            .unwrap()
+            .published_prefix()
+            .unwrap()
+            .length,
+        end + 29
+    );
+    assert!(!node.health.failed());
+}

@@ -68,13 +68,20 @@ impl NodeReplica {
             {
                 finish_deferred_journal(self)?;
             }
-            let mut read = Vec::with_capacity(request.data.len());
+            let mut read_at = 0usize;
+            // Every plan still validates its backing bytes, including after a mismatch.
+            let mut same_bytes = true;
             for plan in
                 self.page_log_read_plans(&chunk, entry, request.offset, request.data.len())?
             {
-                read.extend_from_slice(&plan.read().map_err(corrupt)?);
+                let bytes = plan.read().map_err(corrupt)?;
+                let end = read_at
+                    .checked_add(bytes.len())
+                    .ok_or_else(|| corrupt("page log retry read length overflow"))?;
+                same_bytes &= request.data.get(read_at..end) == Some(bytes.as_slice());
+                read_at = end;
             }
-            if read != request.data {
+            if !same_bytes || read_at != request.data.len() {
                 return Err(refused("log chunk bytes differ from durable receipt"));
             }
             return Ok(());
