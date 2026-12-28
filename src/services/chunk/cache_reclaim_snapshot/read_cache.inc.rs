@@ -127,7 +127,11 @@ impl MatrixReplicaService {
         if current_capacity < target_entries {
             cache.reserve(target_entries - current_capacity);
         }
-        let chunk_index_target_entries = self.pages.len().max(1);
+        // This index contains only pages represented in the read cache. Reserving
+        // for every stored page made the first cache fill allocate in proportion
+        // to the corpus, even when the configured cache and read set were small.
+        // Additional cached pages can still grow the index on demand.
+        let chunk_index_target_entries = self.pages.len().min(target_entries).max(1);
         let mut by_chunk = self.read_cache_by_chunk.borrow_mut();
         let chunk_index_capacity = by_chunk.capacity();
         if chunk_index_capacity < chunk_index_target_entries {
@@ -355,5 +359,63 @@ impl MatrixReplicaService {
                 lru.shrink_to_fit();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod read_cache_index_reservation_tests {
+    use super::*;
+
+    #[test]
+    fn first_cache_fill_does_not_reserve_an_index_for_the_entire_corpus() {
+        let mut service = MatrixReplicaService::new();
+        service.set_read_cache_max_bytes(64 * 1024);
+        service.set_read_cache_max_cacheable_read_bytes(1024);
+        let page = |index: u64| PageId {
+            chunk_id: ChunkId::new(1, index + 1).unwrap(),
+            page_index: 0,
+        };
+        for index in 0..8192 {
+            service.write_chunk(page(index), 0, b"original").unwrap();
+        }
+        assert!(service.read_cache_by_chunk.borrow().is_empty());
+        assert_eq!(
+            service.read_chunk(&page(0), 0, 8).unwrap().data,
+            b"original"
+        );
+        assert_eq!(service.read_cache_stats().entries, 1);
+        let first_capacity = service.read_cache_by_chunk.borrow().capacity();
+        assert!(
+            first_capacity <= 128,
+            "one cached page with a small cache reserved {first_capacity} lookup slots"
+        );
+        for index in 1..32 {
+            assert_eq!(
+                service.read_chunk(&page(index), 0, 8).unwrap().data,
+                b"original"
+            );
+        }
+        assert_eq!(service.read_cache_stats().entries, 32);
+        assert_eq!(service.read_cache_by_chunk.borrow().len(), 32);
+        assert_eq!(
+            service.read_cache_by_chunk.borrow().capacity(),
+            first_capacity
+        );
+
+        // Changing bytes must still invalidate the cached range.
+        service.write_chunk(page(0), 0, b"modified").unwrap();
+        assert_eq!(
+            service.read_chunk(&page(0), 0, 8).unwrap().data,
+            b"modified"
+        );
+        service.set_read_cache_max_bytes(0);
+        assert_eq!(service.read_cache_stats().entries, 0);
+        assert!(service.read_cache_by_chunk.borrow().is_empty());
+        assert_eq!(
+            service.read_chunk(&page(0), 0, 8).unwrap().data,
+            b"modified"
+        );
+        service.clear_read_cache();
+        assert_eq!(service.read_cache_by_chunk.borrow().capacity(), 0);
     }
 }
