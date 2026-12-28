@@ -31,6 +31,7 @@ impl MatrixMetaService {
                 "root placement migration target is already a current replica".to_string(),
             ));
         }
+        self.require_online_copy(&placement)?;
         let source = self.nodes.get(source_node_id).ok_or_else(|| {
             ObjectError::NotFound("root placement migration source missing".to_string())
         })?;
@@ -102,6 +103,7 @@ impl MatrixMetaService {
             ));
         }
         let current = self.object_placement(&plan.object_id)?;
+        self.require_online_copy(&current)?;
         if self.object_manifests.get(&plan.object_id).is_some() {
             return Err(ObjectError::PreconditionFailed(
                 "manifest data groups require chunk membership changes".into(),
@@ -265,5 +267,68 @@ mod placement_migration_tests {
         for member in &updated.node_ids {
             assert_eq!(service.nodes[member].committed_bytes, current.length);
         }
+    }
+
+    #[test]
+    fn loss_of_last_source_blocks_replacement_until_recovery() {
+        let mut meta = MatrixMetaService::new();
+        for member in ["a", "b", "c"] {
+            meta.register_node(placement_node(member, member, 1000))
+                .unwrap();
+        }
+        let id = ObjectId::new("bucket", "lost");
+        let plan = meta.plan_object_placement(id.clone(), 10, 2).unwrap();
+        let original = meta
+            .commit_object_placement(
+                ObjectPlacement {
+                    object_id: id.clone(),
+                    version: 1,
+                    length: 10,
+                    node_ids: plan.node_ids,
+                    group_bytes: Vec::new(),
+                    update_time_ms: 1,
+                },
+                &plan.plan_checksum,
+            )
+            .unwrap();
+        let target = ["a", "b", "c"]
+            .into_iter()
+            .find(|n| !original.node_ids.iter().any(|id| id.as_str() == *n))
+            .unwrap();
+        let old = meta
+            .plan_placement_migration(&id, &original.node_ids[0], target)
+            .unwrap();
+        meta.expire_nodes(&original.node_ids);
+        assert!(meta
+            .commit_placement_migration(old.clone(), &old.plan_checksum)
+            .is_err());
+        assert!(meta
+            .plan_placement_migration(&id, &original.node_ids[0], target)
+            .is_err());
+        for report in [
+            meta.repair_draining_placements(1),
+            meta.repair_unhealthy_placements(None, 1, 2, 0, 0).unwrap(),
+        ] {
+            assert_eq!(report.failed_repairs, 1);
+            assert_eq!(report.repaired_objects, 0);
+            assert!(report.repair_needed);
+            assert!(!report.repair_can_apply);
+        }
+        assert_eq!(meta.object_placement(&id).unwrap(), original);
+        assert_eq!(meta.nodes[target].committed_bytes, 0);
+        meta.heartbeat_node(&original.node_ids[1], 10, 1000, true, true, 2)
+            .unwrap();
+        let prepared = meta
+            .prepare_unhealthy_placement_repair_raft_entry(None, 1, 2, 0, 0)
+            .unwrap();
+        let report = meta
+            .apply_prepared_unhealthy_placement_repair(prepared)
+            .unwrap();
+        assert_eq!(report.repaired_objects, 1);
+        assert_eq!(meta.nodes[target].committed_bytes, 10);
+        assert_eq!(
+            meta.object_placement(&id).unwrap().node_ids[1],
+            original.node_ids[1]
+        );
     }
 }

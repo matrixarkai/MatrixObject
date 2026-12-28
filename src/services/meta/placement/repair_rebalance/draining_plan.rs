@@ -2,7 +2,7 @@
 // Copyright 2026 MatrixArkAI
 impl MatrixMetaService {
     fn finalize_placement_repair_report(report: &mut PlacementRepairReport) {
-        report.repair_needed = report.repair_objects > 0;
+        report.repair_needed = report.repair_objects > 0 || report.failed_repairs > 0;
         report.repair_can_apply =
             report.repair_needed && !report.has_more && report.failed_repairs == 0;
         report.repair_reason = if !report.repair_needed {
