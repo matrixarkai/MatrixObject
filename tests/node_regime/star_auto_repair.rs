@@ -18,13 +18,18 @@ impl Drop for RepairWorker {
 
 #[test]
 fn worker_repairs_later_pages_past_a_blocked_page_and_follows_metadata_failover() {
-    exercise(3, 2);
+    exercise(3, 2, false);
+}
+
+#[test]
+fn worker_restarts_after_persisting_a_partial_sweep() {
+    exercise(5, 1, true);
 }
 
 #[test]
 #[ignore = "local multi-process repair scale run"]
 fn worker_repairs_256_pages_across_metadata_failover_and_chunk_restart() {
-    exercise(256, 16);
+    exercise(256, 16, false);
 }
 
 #[test]
@@ -187,7 +192,7 @@ fn exercise_all_groups(group_count: usize) {
     );
 }
 
-fn exercise(pages: u64, batch_pages: usize) {
+fn exercise(pages: u64, batch_pages: usize, restart: bool) {
     let reservations: Vec<_> = (0..3)
         .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
         .collect();
@@ -259,19 +264,67 @@ fn exercise(pages: u64, batch_pages: usize) {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(",");
-    let mut worker = RepairWorker(
-        Command::new(env!("CARGO_BIN_EXE_star_repaird"))
-            .env("MATRIXOBJECT_REPAIR_METADATA_ENDPOINTS", metadata_endpoints)
+    // The one-step worker waits a full minute on a failed first read.
+    // Establish a read barrier and dial the elected leader first.
+    let metadata_endpoints = if restart {
+        let leader = metadata.leader();
+        let mut addresses = metadata_endpoints.split(',').collect::<Vec<_>>();
+        addresses.rotate_left(leader);
+        addresses.join(",")
+    } else {
+        metadata_endpoints
+    };
+    let directory = metadata.root.join("sweep-progress");
+    if restart {
+        std::fs::create_dir(&directory).unwrap();
+    }
+    let start_worker = |interval: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_star_repaird"));
+        if restart {
+            command.env("MATRIXOBJECT_REPAIR_CHECKPOINT_DIR", &directory);
+        } else {
+            command.env_remove("MATRIXOBJECT_REPAIR_CHECKPOINT_DIR");
+        }
+        RepairWorker(command
+            .env("MATRIXOBJECT_REPAIR_METADATA_ENDPOINTS", &metadata_endpoints)
             .env("MATRIXOBJECT_REPAIR_GROUP", "repair-group")
             .env_remove("MATRIXOBJECT_REPAIR_ALL_GROUPS")
             .env("MATRIXOBJECT_REPAIR_BATCH_PAGES", batch_pages.to_string())
-            .env("MATRIXOBJECT_REPAIR_INTERVAL_MS", "100")
+            .env("MATRIXOBJECT_REPAIR_INTERVAL_MS", interval)
             .env("MATRIXOBJECT_REPAIR_SWEEP_INTERVAL_MS", "1000")
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
             .spawn()
-            .unwrap(),
-    );
+            .unwrap())
+    };
+    if restart {
+        // With a minute between batches each process can perform only one
+        // step before the deadline. The second must advance past the first
+        // cursor even though the next page lacks a source quorum.
+        let mut previous = None;
+        for _ in 0..2 {
+            let mut worker = start_worker("60000");
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                let current = std::fs::read_dir(&directory).unwrap().find_map(|entry| {
+                    let path = entry.unwrap().path();
+                    if path.extension().is_some_and(|s| s == "sweep") {
+                        std::fs::read(path).ok()
+                    } else {
+                        None
+                    }
+                });
+                if current.is_some() && current != previous {
+                    previous = current;
+                    break;
+                }
+                assert!(worker.0.try_wait().unwrap().is_none());
+                assert!(Instant::now() < deadline, "sweep checkpoint did not advance");
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+    let mut worker = start_worker("100");
     let mut wait_for = |index: u64| {
         let deadline = Instant::now() + Duration::from_secs(90);
         loop {
