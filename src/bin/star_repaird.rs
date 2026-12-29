@@ -5,6 +5,11 @@
 //! The metadata route supplies membership; each batch is bounded and a blocked
 //! page is revisited on the next sweep. This worker does not admit maintenance
 //! nodes for placement or reclaim abandoned pages.
+//!
+//! Set MATRIXOBJECT_REPAIR_CHECKPOINT_DIR to an existing private directory
+//! dedicated to this worker to resume interrupted sweeps. Each group stores
+//! only a cursor and scrub mode bound to its validated metadata route.
+//! Completed sweeps clear their files. An invalid cursor starts a fresh sweep.
 
 #[cfg(not(all(feature = "meta-server", feature = "replica-server")))]
 fn main() {
@@ -15,6 +20,10 @@ fn main() {
 #[cfg(all(feature = "meta-server", feature = "replica-server"))]
 #[path = "star_repair_worker/connection_cache.rs"]
 mod connection_cache;
+
+#[cfg(all(feature = "meta-server", feature = "replica-server"))]
+#[path = "star_repair_worker/sweep_store.rs"]
+mod sweep_store;
 
 #[cfg(all(feature = "meta-server", feature = "replica-server"))]
 mod worker {
@@ -33,6 +42,7 @@ mod worker {
 
     #[derive(Clone)]
     struct Config {
+        checkpoints: Option<Arc<super::sweep_store::SweepStore>>,
         metadata_endpoints: Vec<String>,
         group: Option<String>,
         all_groups: bool,
@@ -156,7 +166,12 @@ mod worker {
                 connect_timeout: Duration::from_secs(1),
                 ..Default::default()
             };
+            let checkpoints = std::env::var_os("MATRIXOBJECT_REPAIR_CHECKPOINT_DIR")
+                .map(|root| super::sweep_store::SweepStore::open(root.into()).map(Arc::new))
+                .transpose()
+                .map_err(|e| format!("cannot open sweep checkpoint directory: {e}"))?;
             Ok(Self {
+                checkpoints,
                 metadata_endpoints,
                 group,
                 all_groups,
@@ -176,6 +191,7 @@ mod worker {
 
     #[derive(PartialEq, Eq)]
     struct GroupRoute {
+        fingerprint: [u8; 32],
         endpoints: Vec<String>,
         quorum: usize,
     }
@@ -199,7 +215,7 @@ mod worker {
         active: &mut Option<RemoteReplicaSet>,
         binding: &mut Option<GroupRoute>,
         cursor: &mut Option<PageId>,
-        scrub: bool,
+        scrub: &mut bool,
     ) -> Result<StepReport, StepError> {
         if metadata.is_none() {
             *metadata = Some(
@@ -219,13 +235,30 @@ mod worker {
             .map_err(|error| StepError::Stop(error.to_string()))?
             .ok_or_else(|| StepError::Stop("repair group is not fixed Star membership".into()))?;
         let quorum = endpoints.len() / 2 + 1;
+        let fingerprint = matrixobjectstore_rs::chunk_integrity::sha256(
+            &prost::Message::encode_to_vec(&route),
+        );
         if binding
             .as_ref()
-            .is_none_or(|current| current.endpoints != endpoints || current.quorum != quorum)
+            .is_none_or(|current| current.fingerprint != fingerprint || current.endpoints != endpoints || current.quorum != quorum)
         {
             *active = None;
             *cursor = None;
+            if let Some(store) = &config.checkpoints {
+                if binding.is_none() {
+                    if let Some((page, mode)) = store.load(group, &fingerprint)
+                        .map_err(|e| StepError::Retry(format!("load sweep checkpoint: {e}")))?
+                    {
+                        *cursor = Some(page);
+                        *scrub = mode;
+                    }
+                } else {
+                    store.save(group, &fingerprint, None, *scrub)
+                        .map_err(|e| StepError::Stop(format!("clear old sweep checkpoint: {e}")))?;
+                }
+            }
             *binding = Some(GroupRoute {
+                fingerprint,
                 endpoints: endpoints.clone(),
                 quorum,
             });
@@ -237,7 +270,7 @@ mod worker {
             *active = Some(replicas);
         }
         let replicas = active.as_mut().unwrap();
-        let batch = if scrub {
+        let batch = if *scrub {
             replicas.repair_inventory_batch(cursor.as_ref(), config.batch_pages)
         } else {
             replicas.repair_inventory_batch_head_first(cursor.as_ref(), config.batch_pages)
@@ -274,6 +307,10 @@ mod worker {
         } else {
             None
         };
+        if let Some(store) = &config.checkpoints {
+            store.save(group, &fingerprint, cursor.as_ref(), *scrub)
+                .map_err(|e| StepError::Stop(format!("save sweep checkpoint: {e}")))?;
+        }
         Ok(StepReport {
             scanned,
             installed,
@@ -327,7 +364,7 @@ mod worker {
                 active,
                 &mut self.binding,
                 &mut self.cursor,
-                self.scrub,
+                &mut self.scrub,
             ) {
                 Ok(report) => {
                     self.retry_delay = config.interval;
