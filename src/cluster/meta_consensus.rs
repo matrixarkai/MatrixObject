@@ -1000,6 +1000,7 @@ fn read_only(request: &MetaRequest) -> bool {
         | MetaRequest::ReadChunkManifest { .. }
         | MetaRequest::ListChunkManifests(_)
         | MetaRequest::PlanObjectPlacement { .. }
+        | MetaRequest::PlanConstrainedPlacement { .. }
         | MetaRequest::GroupIdentity
         | MetaRequest::Ping => true,
         MetaRequest::ChunkCatalog(_)

@@ -433,6 +433,15 @@ fn the_metaserver_node_stops_placement_and_not_reads() {
     let plan = control
         .plan_object_placement(PLACED_BUCKET, PLACED_KEY, placed_length, 2)
         .expect("the metaserver process plans a placement");
+    let constraints = store::PlacementConstraints {
+        max_per_domain: 1,
+        preferred_node: plan.node_ids[1].clone(),
+        excluded_nodes: [plan.node_ids[0].clone()].into(),
+    };
+    let constrained = control
+        .plan_constrained_placement(PLACED_BUCKET, PLACED_KEY, placed_length, 1, &constraints)
+        .expect("constrained placement crosses the socket");
+    assert_eq!(constrained.node_ids, [plan.node_ids[1].clone()]);
     assert_eq!(plan.bucket, PLACED_BUCKET);
     assert_eq!(plan.key, PLACED_KEY);
     assert_eq!(plan.length, placed_length);

@@ -970,6 +970,24 @@ impl RemoteMetaClient {
         }
     }
 
+    pub fn plan_constrained_placement(
+        &mut self,
+        bucket: &str,
+        key: &str,
+        length: u64,
+        replica_count: u64,
+        constraints: &crate::PlacementConstraints,
+    ) -> Result<PlacementAssignment, ObjectError> {
+        constraints.validate()?;
+        match self.call(MetaRequest::PlanConstrainedPlacement {
+            bucket: bucket.into(), key: key.into(), length, replica_count,
+            constraints: constraints.clone(),
+        })? {
+            MetaReply::Plan(plan) => Ok(plan),
+            other => Err(unexpected_reply("a constrained placement plan", &other)),
+        }
+    }
+
     fn call(&mut self, request: MetaRequest) -> Result<MetaReply, ObjectError> {
         self.try_call(request).into_result()
     }
@@ -1019,6 +1037,7 @@ impl RemoteMetaClient {
             MetaRequest::Ping
                 | MetaRequest::ListRootNodes
                 | MetaRequest::PlanObjectPlacement { .. }
+                | MetaRequest::PlanConstrainedPlacement { .. }
                 | MetaRequest::ReadChunkGroup { .. }
                 | MetaRequest::ReadChunkRoute { .. }
                 | MetaRequest::ReadChunkRoutes { .. }

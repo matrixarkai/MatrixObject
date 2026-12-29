@@ -219,6 +219,32 @@ impl MetaDirectory {
         }
     }
 
+    /// Request a constrained plan without falling back to unconstrained
+    /// placement when a remote node does not support this operation.
+    pub fn plan_constrained_placement(
+        &mut self,
+        bucket: &str,
+        key: &str,
+        length: u64,
+        replica_count: u64,
+        constraints: &crate::PlacementConstraints,
+    ) -> Result<PlacementAssignment, ObjectError> {
+        match self {
+            MetaDirectory::InProcess(meta) => {
+                let width = usize::try_from(replica_count)
+                    .map_err(|_| ObjectError::InvalidArgument("invalid placement width".into()))?;
+                let plan = meta.plan_constrained_placement(
+                    crate::cluster::meta_message::object_id(bucket, key),
+                    length, width, constraints,
+                )?;
+                Ok(PlacementAssignment::from_plan(&plan))
+            }
+            MetaDirectory::Remote(client) => {
+                client.plan_constrained_placement(bucket, key, length, replica_count, constraints)
+            }
+        }
+    }
+
     /// Choose nodes for an object.
     ///
     /// THIS IS THE CALL THAT STOPS when the control plane is unreachable, and the one the

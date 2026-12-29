@@ -1513,6 +1513,15 @@ pub(super) fn apply_to_meta(
                     .collect(),
             ))
         }
+        MetaRequest::PlanConstrainedPlacement { bucket, key, length, replica_count, constraints } => {
+            let width = usize::try_from(replica_count)
+                .map_err(|_| ObjectError::InvalidArgument("invalid placement width".into()))?;
+            let plan = guard.plan_constrained_placement(
+                crate::cluster::meta_message::object_id(&bucket, &key),
+                length, width, &constraints,
+            )?;
+            Ok(MetaReply::Plan(PlacementAssignment::from_plan(&plan)))
+        }
         MetaRequest::PlanObjectPlacement {
             bucket,
             key,
