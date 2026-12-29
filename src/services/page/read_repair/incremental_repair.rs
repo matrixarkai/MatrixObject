@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
-/// In-memory progress for rebuilding a missing page. Dropping the handle
-/// cancels the copy. Partial data never enters the replica or its snapshots.
+/// A missing-page copy. Dropping the handle releases any checkpoint lock.
+/// Staged data stays outside the replica and its snapshots.
 pub struct MissingPageRepair {
     page: PageId,
     source: usize,
@@ -10,6 +10,7 @@ pub struct MissingPageRepair {
     original: PageState,
     staged: std::sync::Arc<Vec<u8>>,
     installed: bool,
+    checkpoint: Option<RepairCheckpoint>,
 }
 
 impl MissingPageRepair {
@@ -38,15 +39,21 @@ impl MatrixChunkService {
                 "invalid repair endpoints".into(),
             ));
         }
-        let repair = MissingPageRepair {
+        let mut repair = MissingPageRepair {
             original: self.replicas[source].read_chunk_state_validated(&page)?,
             page,
             source,
             target,
             staged: Default::default(),
             installed: false,
+            checkpoint: None,
         };
         self.check_missing_page_repair(&repair)?;
+        if let Some(directory) = &self.repair_directory {
+            let (checkpoint, prefix) = RepairCheckpoint::open(directory, &repair)?;
+            repair.staged = std::sync::Arc::new(prefix);
+            repair.checkpoint = Some(checkpoint);
+        }
         Ok(repair)
     }
 
@@ -75,7 +82,12 @@ impl MatrixChunkService {
                 "repair checkpoint diverges from current page".into(),
             ));
         }
-        repair.staged = std::sync::Arc::new(prefix);
+        if prefix.len() > repair.copied_len() {
+            if let Some(checkpoint) = &mut repair.checkpoint {
+                checkpoint.persist(&prefix)?;
+            }
+            repair.staged = std::sync::Arc::new(prefix);
+        }
         Ok(repair)
     }
 
@@ -126,13 +138,19 @@ impl MatrixChunkService {
             ));
         }
         if repair.installed {
-            return Ok(true);
+            return repair.finish_checkpoint();
         }
         self.check_missing_page_repair(repair)?;
         let start = repair.copied_len();
         let data = &repair.original.data;
         let end = start.saturating_add(limit).min(data.len());
         std::sync::Arc::make_mut(&mut repair.staged).extend_from_slice(&data[start..end]);
+        if let Some(checkpoint) = &mut repair.checkpoint {
+            if let Err(error) = checkpoint.persist(&repair.staged) {
+                std::sync::Arc::make_mut(&mut repair.staged).truncate(start);
+                return Err(error);
+            }
+        }
         if end < data.len() {
             return Ok(false);
         }
@@ -146,7 +164,7 @@ impl MatrixChunkService {
             repaired_replicas: 1,
             ..Default::default()
         });
-        Ok(true)
+        repair.finish_checkpoint()
     }
 }
 
@@ -294,5 +312,99 @@ mod incremental_repair_tests {
             .resume_missing_page_repair(page.clone(), 0, 2, &b"hello"[..])
             .is_err());
         assert!(service.replicas[2].read_chunk_state(&page).is_err());
+    }
+
+    struct Scratch(std::path::PathBuf);
+    impl Scratch {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "repair-{}-{:?}-{}",
+                std::process::id(),
+                std::thread::current().id(),
+                now_millis()
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+        fn checkpoint(&self) -> std::path::PathBuf {
+            std::fs::read_dir(&self.0)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path()
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir(&self.0);
+        }
+    }
+
+    #[test]
+    fn automatic_checkpoint_survives_restart_and_source_change() {
+        let dir = Scratch::new();
+        let (mut service, page) = fixture();
+        service.set_repair_checkpoint_directory(&dir.0).unwrap();
+        let mut job = service
+            .begin_missing_page_repair(page.clone(), 0, 2)
+            .unwrap();
+        assert!(service
+            .begin_missing_page_repair(page.clone(), 1, 2)
+            .is_err());
+        assert!(!service.advance_missing_page_repair(&mut job, 3).unwrap());
+        assert_eq!(std::fs::read(dir.checkpoint()).unwrap(), b"hel");
+        let snapshot = service.export_snapshot();
+        drop(job);
+        drop(service);
+        let mut restored = MatrixChunkService::new(64, 3, 2).unwrap();
+        restored.install_snapshot(snapshot).unwrap();
+        restored.set_repair_checkpoint_directory(&dir.0).unwrap();
+        let mut resumed = restored
+            .begin_missing_page_repair(page.clone(), 1, 2)
+            .unwrap();
+        assert_eq!(resumed.copied_len(), 3);
+        assert!(restored
+            .advance_missing_page_repair(&mut resumed, 2)
+            .unwrap());
+        assert_eq!(
+            restored.replicas[2]
+                .read_chunk_state_validated(&page)
+                .unwrap(),
+            resumed.original
+        );
+        assert!(std::fs::read_dir(&dir.0).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn automatic_checkpoint_recovers_damage_and_failed_install() {
+        let dir = Scratch::new();
+        let (mut service, page) = fixture();
+        service.set_repair_checkpoint_directory(&dir.0).unwrap();
+        let mut job = service
+            .begin_missing_page_repair(page.clone(), 0, 2)
+            .unwrap();
+        service.advance_missing_page_repair(&mut job, 2).unwrap();
+        drop(job);
+        std::fs::write(dir.checkpoint(), b"wrong prefix").unwrap();
+        service.stale_replicas.insert(1);
+        assert!(service
+            .begin_missing_page_repair(page.clone(), 0, 2)
+            .is_err());
+        assert_eq!(std::fs::read(dir.checkpoint()).unwrap(), b"wrong prefix");
+        service.stale_replicas.clear();
+        service.replicas[2].set_capacity_bytes(3).unwrap();
+        let mut job = service
+            .begin_missing_page_repair(page.clone(), 0, 2)
+            .unwrap();
+        assert_eq!(job.copied_len(), 0);
+        assert!(service.advance_missing_page_repair(&mut job, 5).is_err());
+        drop(job);
+        assert_eq!(std::fs::read(dir.checkpoint()).unwrap(), b"hello");
+        service.replicas[2].set_capacity_bytes(10).unwrap();
+        let mut job = service.begin_missing_page_repair(page, 1, 2).unwrap();
+        assert_eq!(job.copied_len(), 5);
+        assert!(service.advance_missing_page_repair(&mut job, 1).unwrap());
+        assert!(std::fs::read_dir(&dir.0).unwrap().next().is_none());
     }
 }
