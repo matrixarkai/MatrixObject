@@ -86,6 +86,7 @@ impl MatrixChunkService {
             ));
         }
         Ok(Self {
+            repair_directory: None,
             page_size,
             write_quorum,
             read_quorum: write_quorum,

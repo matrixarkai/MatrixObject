@@ -9,3 +9,4 @@ include!("read_repair/scrub_audit.rs");
 include!("read_repair/repair_internals.rs");
 include!("read_repair/discard_path.rs");
 include!("read_repair/incremental_repair.rs");
+include!("read_repair/repair_checkpoint.rs");

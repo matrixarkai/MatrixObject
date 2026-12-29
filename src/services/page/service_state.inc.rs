@@ -9,6 +9,7 @@ pub(crate) struct ChunkSnapshotExportCache {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MatrixChunkService {
+    repair_directory: Option<std::path::PathBuf>,
     page_size: u64,
     pub(crate) write_quorum: usize,
     pub(crate) read_quorum: usize,
