@@ -21,6 +21,11 @@ impl MissingPageRepair {
         &self.staged
     }
 
+    /// The current source, including any switch after a successful quorum check.
+    pub fn source_index(&self) -> usize {
+        self.source
+    }
+
     pub fn copied_len(&self) -> usize {
         self.staged.len()
     }
@@ -48,7 +53,7 @@ impl MatrixChunkService {
             installed: false,
             checkpoint: None,
         };
-        self.check_missing_page_repair(&repair)?;
+        self.check_missing_page_repair(&mut repair, false)?;
         if let Some(directory) = &self.repair_directory {
             let (checkpoint, prefix) = RepairCheckpoint::open(directory, &repair)?;
             repair.staged = std::sync::Arc::new(prefix);
@@ -91,10 +96,14 @@ impl MatrixChunkService {
         Ok(repair)
     }
 
-    fn check_missing_page_repair(&self, repair: &MissingPageRepair) -> Result<(), ObjectError> {
+    fn check_missing_page_repair(
+        &self,
+        repair: &mut MissingPageRepair,
+        allow_switch: bool,
+    ) -> Result<(), ObjectError> {
         if repair.source >= self.replicas.len()
             || repair.target >= self.replicas.len()
-            || !self.repair_source_eligible(repair.source)
+            || (!allow_switch && !self.repair_source_eligible(repair.source))
             || !self.replica_writable(repair.target)
             || self.replicas[repair.target]
                 .page_write_sequence(&repair.page)
@@ -105,22 +114,45 @@ impl MatrixChunkService {
             ));
         }
         let mut votes = 0;
+        let mut replacement = None;
+        let mut source_confirmed = false;
         for (index, replica) in self.replicas.iter().enumerate() {
-            let agrees = self.repair_source_eligible(index)
-                && replica
-                    .read_chunk_state_validated(&repair.page)
-                    .is_ok_and(|state| state == repair.original);
-            if index == repair.source && !agrees {
-                return Err(ObjectError::PreconditionFailed(
-                    "repair source changed".into(),
-                ));
+            if !self.repair_source_eligible(index) {
+                continue;
             }
-            votes += usize::from(agrees);
+            let Ok(state) = replica.read_chunk_state_validated(&repair.page) else {
+                continue;
+            };
+            if state != repair.original {
+                // A readable source that advanced is a write fence, even
+                // when other members still agree on the old contents.
+                if index == repair.source {
+                    return Err(ObjectError::PreconditionFailed(
+                        "repair source changed".into(),
+                    ));
+                }
+                continue;
+            }
+            votes += 1;
+            if index == repair.source {
+                source_confirmed = true;
+            } else if replacement.is_none() {
+                replacement = Some((index, state));
+            }
         }
         if votes < self.read_quorum {
             return Err(ObjectError::PreconditionFailed(
                 "repair lost quorum agreement".into(),
             ));
+        }
+        if !source_confirmed {
+            let Some((index, state)) = replacement.filter(|_| allow_switch) else {
+                return Err(ObjectError::PreconditionFailed(
+                    "repair source unavailable".into(),
+                ));
+            };
+            repair.source = index;
+            repair.original = state;
         }
         Ok(())
     }
@@ -140,7 +172,7 @@ impl MatrixChunkService {
         if repair.installed {
             return repair.finish_checkpoint();
         }
-        self.check_missing_page_repair(repair)?;
+        self.check_missing_page_repair(repair, true)?;
         let start = repair.copied_len();
         let data = &repair.original.data;
         let end = start.saturating_add(limit).min(data.len());
@@ -406,5 +438,56 @@ mod incremental_repair_tests {
         assert_eq!(job.copied_len(), 5);
         assert!(service.advance_missing_page_repair(&mut job, 1).unwrap());
         assert!(std::fs::read_dir(&dir.0).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn interrupted_copy_switches_only_with_current_agreement() {
+        let mut service = MatrixChunkService::new(64, 5, 3).unwrap();
+        let page = PageId {
+            chunk_id: ChunkId::new(1, 8).unwrap(),
+            page_index: 0,
+        };
+        for replica in &mut service.replicas[..4] {
+            replica.write_chunk(page.clone(), 0, b"payload").unwrap();
+        }
+        let mut job = service
+            .begin_missing_page_repair(page.clone(), 0, 4)
+            .unwrap();
+        assert!(!service.advance_missing_page_repair(&mut job, 3).unwrap());
+        service.quarantined_replicas.insert(0);
+        service.stale_replicas.insert(1);
+        assert!(service.advance_missing_page_repair(&mut job, 2).is_err());
+        assert_eq!((job.source_index(), job.copied_len()), (0, 3));
+        service.stale_replicas.remove(&1);
+        assert!(!service.advance_missing_page_repair(&mut job, 2).unwrap());
+        assert_eq!((job.source_index(), job.copied_len()), (1, 5));
+        assert!(service.advance_missing_page_repair(&mut job, 2).unwrap());
+        assert_eq!(
+            service.replicas[4]
+                .read_chunk_state_validated(&page)
+                .unwrap(),
+            job.original
+        );
+    }
+
+    #[test]
+    fn readable_source_change_still_fences_a_majority_of_old_copies() {
+        let mut service = MatrixChunkService::new(64, 5, 3).unwrap();
+        let page = PageId {
+            chunk_id: ChunkId::new(1, 9).unwrap(),
+            page_index: 0,
+        };
+        for replica in &mut service.replicas[..4] {
+            replica.write_chunk(page.clone(), 0, b"old").unwrap();
+        }
+        let mut job = service
+            .begin_missing_page_repair(page.clone(), 0, 4)
+            .unwrap();
+        service.replicas[0]
+            .write_chunk(page.clone(), 0, b"new")
+            .unwrap();
+        assert!(service.advance_missing_page_repair(&mut job, 3).is_err());
+        assert_eq!(job.copied_len(), 0);
+        assert!(service.replicas[4].read_chunk_state(&page).is_err());
     }
 }
