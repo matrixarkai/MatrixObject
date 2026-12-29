@@ -219,6 +219,13 @@ pub enum MetaRequest {
     ReadChunkGroup {
         placement_id: String,
     },
+    PlanConstrainedPlacement {
+        bucket: String,
+        key: String,
+        length: u64,
+        replica_count: u64,
+        constraints: crate::PlacementConstraints,
+    },
     PlanObjectPlacement {
         bucket: String,
         key: String,
@@ -252,6 +259,7 @@ impl MetaRequest {
             }
             MetaRequest::ListRootNodes => MetaRequestCode::ListRootNodes,
             MetaRequest::ReadChunkGroup { .. } => MetaRequestCode::ReadChunkGroup,
+            MetaRequest::PlanConstrainedPlacement { .. } => MetaRequestCode::PlanConstrainedPlacement,
             MetaRequest::PlanObjectPlacement { .. } => MetaRequestCode::PlanObjectPlacement,
             MetaRequest::Ping => MetaRequestCode::Ping,
         }
@@ -334,6 +342,18 @@ impl MetaRequest {
                 put_u64(&mut out, *now_ms);
             }
             MetaRequest::ListRootNodes | MetaRequest::Ping => {}
+            MetaRequest::PlanConstrainedPlacement { bucket, key, length, replica_count, constraints } => {
+                put_str(&mut out, bucket);
+                put_str(&mut out, key);
+                put_u64(&mut out, *length);
+                put_u64(&mut out, *replica_count);
+                put_u64(&mut out, constraints.max_per_domain);
+                put_str(&mut out, &constraints.preferred_node);
+                put_u64(&mut out, constraints.excluded_nodes.len() as u64);
+                for id in &constraints.excluded_nodes {
+                    put_str(&mut out, id);
+                }
+            }
             MetaRequest::PlanObjectPlacement {
                 bucket,
                 key,
@@ -458,12 +478,31 @@ impl MetaRequest {
                 now_ms: cursor.take_u64()?,
             },
             MetaRequestCode::ListRootNodes => MetaRequest::ListRootNodes,
-            MetaRequestCode::PlanObjectPlacement => {
+            MetaRequestCode::PlanObjectPlacement | MetaRequestCode::PlanConstrainedPlacement => {
                 let bucket = cursor.take_str()?;
                 let key = cursor.take_str()?;
                 let length = cursor.take_u64()?;
                 let replica_count = cursor.take_u64()?;
-                MetaRequest::PlanObjectPlacement { bucket, key, length, replica_count }
+                if code == MetaRequestCode::PlanObjectPlacement {
+                    MetaRequest::PlanObjectPlacement { bucket, key, length, replica_count }
+                } else {
+                    let mut constraints = crate::PlacementConstraints {
+                        max_per_domain: cursor.take_u64()?,
+                        preferred_node: cursor.take_str()?,
+                        excluded_nodes: Default::default(),
+                    };
+                    let count = cursor.take_u64()?;
+                    if count > 1024 {
+                        return Err(ObjectError::Corruption("too many excluded nodes".into()));
+                    }
+                    for _ in 0..count {
+                        if !constraints.excluded_nodes.insert(cursor.take_str()?) {
+                            return Err(ObjectError::Corruption("duplicate excluded node".into()));
+                        }
+                    }
+                    constraints.validate()?;
+                    MetaRequest::PlanConstrainedPlacement { bucket, key, length, replica_count, constraints }
+                }
             }
             MetaRequestCode::Ping => MetaRequest::Ping,
             MetaRequestCode::GroupIdentity => MetaRequest::GroupIdentity,
@@ -725,7 +764,7 @@ impl MetaReply {
             MetaRequestCode::ExpireRootNodeHeartbeats => MetaReply::Expired {
                 offline_count: cursor.take_u64()?,
             },
-            MetaRequestCode::PlanObjectPlacement => {
+            MetaRequestCode::PlanObjectPlacement | MetaRequestCode::PlanConstrainedPlacement => {
                 let bucket = cursor.take_str()?;
                 let key = cursor.take_str()?;
                 let length = cursor.take_u64()?;
@@ -980,4 +1019,22 @@ fn chunk_route_reply_frames_encode_directly_and_preserve_the_wire() {
         assert_eq!(encoded, expected);
         assert_eq!(MetaReply::decode(code, &encoded[HEADER_BYTES..]).unwrap(), reply);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn constrained_placement_frames_are_bounded_and_exact() {
+    let request = MetaRequest::PlanConstrainedPlacement {
+        bucket: "bucket".into(), key: "key".into(), length: 23, replica_count: 2,
+        constraints: crate::PlacementConstraints {
+            max_per_domain: 1, preferred_node: "a".into(), excluded_nodes: ["b".into()].into(),
+        },
+    };
+    let mut frame = request.encode_payload();
+    assert_eq!(MetaRequest::decode(request.code(), &frame).unwrap(), request);
+    for end in 0..frame.len() {
+        assert!(MetaRequest::decode(request.code(), &frame[..end]).is_err());
+    }
+    frame.push(0);
+    assert!(MetaRequest::decode(request.code(), &frame).is_err());
 }

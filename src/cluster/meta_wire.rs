@@ -94,6 +94,7 @@ pub enum MetaRequestCode {
     /// List a page of the chunk manifest catalog.
     ListChunkManifests = 101,
     NativeObject = 102,
+    PlanConstrainedPlacement = 103,
 }
 
 impl MetaRequestCode {
@@ -125,6 +126,7 @@ impl MetaRequestCode {
             99 => Some(MetaRequestCode::ReadChunkManifest),
             101 => Some(MetaRequestCode::ListChunkManifests),
             102 => Some(MetaRequestCode::NativeObject),
+            103 => Some(MetaRequestCode::PlanConstrainedPlacement),
             _ => None,
         }
     }
@@ -136,6 +138,7 @@ impl MetaRequestCode {
             MetaRequestCode::ExpireRootNodeHeartbeats,
             MetaRequestCode::ListRootNodes,
             MetaRequestCode::PlanObjectPlacement,
+            MetaRequestCode::PlanConstrainedPlacement,
             MetaRequestCode::Ping,
             MetaRequestCode::HeartbeatChunkNode,
             MetaRequestCode::ReadChunkGroup,
