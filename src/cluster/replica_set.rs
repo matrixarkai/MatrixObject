@@ -239,11 +239,17 @@ where
     Ok((outstanding, receiver))
 }
 
-#[cfg(unix)]
 pub(super) fn wait_for_pending(pending: &[Option<super::client::PendingReplicaReply<'_>>]) {
+    wait_for_pending_until(pending, None);
+}
+
+#[cfg(unix)]
+fn wait_for_pending_until(
+    pending: &[Option<super::client::PendingReplicaReply<'_>>],
+    mut deadline: Option<std::time::Instant>,
+) {
     use std::os::fd::AsRawFd;
 
-    let mut deadline = None;
     let mut inline = [libc::pollfd {
         fd: -1,
         events: 0,
@@ -303,8 +309,12 @@ pub(super) fn wait_for_pending(pending: &[Option<super::client::PendingReplicaRe
 }
 
 #[cfg(not(unix))]
-pub(super) fn wait_for_pending(_: &[Option<super::client::PendingReplicaReply<'_>>]) {
-    std::thread::sleep(std::time::Duration::from_millis(1));
+fn wait_for_pending_until(
+    _: &[Option<super::client::PendingReplicaReply<'_>>],
+    deadline: Option<std::time::Instant>,
+) {
+    let tick = std::time::Duration::from_millis(1);
+    std::thread::sleep(deadline.map_or(tick, |end| tick.min(end.saturating_duration_since(std::time::Instant::now()))));
 }
 
 /// A set of replica nodes in other processes, and the quorums over them.
@@ -1021,7 +1031,8 @@ impl RemoteReplicaSet {
                     break;
                 }
                 if !progressed {
-                    std::thread::sleep(remaining.min(std::time::Duration::from_millis(1)));
+                    // Wake as soon as another replica answers, without extending the hedge window.
+                    wait_for_pending_until(&pending, reached_at.checked_add(READ_QUORUM_HEDGE_DRAIN));
                 }
                 continue;
             }
@@ -3042,12 +3053,14 @@ mod send_progress_tests {
         )
         .unwrap();
         let (mut peer, _) = listener.accept().unwrap();
+        let (send, release) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
             let mut header = [0; 6];
             peer.read_exact(&mut header).unwrap();
             let length = u32::from_be_bytes(header[2..].try_into().unwrap()) as usize;
             let mut payload = vec![0; length];
             peer.read_exact(&mut payload).unwrap();
+            release.recv_timeout(Duration::from_secs(2)).unwrap();
             std::thread::sleep(Duration::from_millis(20));
             peer.write_all(&super::super::message::encode_reply(&ReplicaReply::Applied))
                 .unwrap();
@@ -3070,6 +3083,10 @@ mod send_progress_tests {
                 .unwrap(),
         );
         assert!(pending.as_mut().unwrap().poll().is_none());
+        let until = std::time::Instant::now() + Duration::from_millis(2);
+        wait_for_pending_until(std::slice::from_ref(&pending), Some(until));
+        assert!(pending.as_mut().unwrap().poll().is_none());
+        send.send(()).unwrap();
         wait_for_pending(std::slice::from_ref(&pending));
         assert!(matches!(
             pending.as_mut().unwrap().poll(),
