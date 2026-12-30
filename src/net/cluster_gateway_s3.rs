@@ -44,10 +44,24 @@ pub(super) fn etag_matches(header: &str, etag: &str) -> bool {
     })
 }
 
-/// The answer to a read whose `If-Match` / `If-None-Match` does not let it through, if any.
+// Accept Last-Modified in IMF-fixdate form. Round-tripping rejects impossible
+// calendar dates and inconsistent weekday names.
+fn condition_date(value: &str) -> Option<u64> {
+    let text = value.trim();
+    if !text.is_ascii() || text.len() != 29 {
+        return None;
+    }
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let month = months.iter().position(|m| *m == &text[8..11])? + 1;
+    let iso = format!("{}-{month:02}-{}T{}Z", &text[12..16], &text[5..7], &text[17..25]);
+    let ms = crate::bucket_config::parse_iso8601_ms(&iso)?;
+    (http::http_date(ms) == text).then_some(ms)
+}
+/// The answer to a read whose preconditions do not let it through, if any.
 pub(super) fn read_condition(
     request: &Request,
     manifest: &ObjectManifest,
+    modified_ms: u64,
     resource: &str,
 ) -> Option<Response> {
     let etag = etag_of(manifest.generation);
@@ -58,6 +72,31 @@ pub(super) fn read_condition(
                 "If-Match does not name the current version of the object",
                 resource,
             ));
+        }
+    }
+    if modified_ms != 0 {
+        for (name, stronger, modified) in [
+            ("if-unmodified-since", "if-match", false),
+            ("if-modified-since", "if-none-match", true),
+        ] {
+            let Some(value) = request.header(name) else { continue };
+            if request.header(stronger).is_some() {
+                continue;
+            }
+            let Some(date) = condition_date(value) else {
+                return Some(s3::error_response(s3::S3ErrorCode::InvalidArgument, "invalid HTTP date", resource));
+            };
+            let newer = modified_ms / 1000 > date / 1000;
+            if modified && !newer {
+                return Some(Response::status(304)
+                    .with_header("etag", format!("\"{etag}\""))
+                    .with_header("last-modified", http::http_date(modified_ms)));
+            }
+            if !modified && newer {
+                return Some(s3::error_response(
+                    s3::S3ErrorCode::PreconditionFailed, "object modified after the specified date", resource,
+                ));
+            }
         }
     }
     if let Some(value) = request.header("if-none-match") {

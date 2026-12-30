@@ -1306,7 +1306,7 @@ impl ClusterGateway {
         if head {
             return match self.with_plane(|plane| plane.read_manifest_with_attributes(bucket, key)) {
                 Ok((manifest, carried)) if !manifest.deleted => {
-                    if let Some(refused) = s3_verbs::read_condition(request, &manifest, &resource) {
+                    if let Some(refused) = s3_verbs::read_condition(request, &manifest, carried.modified_ms, &resource) {
                         return refused;
                     }
                     let mut response = Response::status(200);
@@ -1319,7 +1319,8 @@ impl ClusterGateway {
             };
         }
         let range = request.header("range").map(str::trim);
-        let conditional = request.header("if-match").is_some() || request.header("if-none-match").is_some();
+        let conditional = ["if-match", "if-none-match", "if-modified-since", "if-unmodified-since"]
+            .iter().any(|name| request.header(name).is_some());
         if range.is_none() && !conditional {
             match self.with_plane(|plane| plane.read_whole(bucket, key)) {
                 Ok(Some(read)) => return whole_object_response(&read.manifest, &read.attributes, read.data),
@@ -1339,7 +1340,7 @@ impl ClusterGateway {
             Ok(_) => return no_such_key(&resource),
             Err(error) => return error_response(error, &resource, false),
         };
-        if let Some(refused) = s3_verbs::read_condition(request, &manifest, &resource) {
+        if let Some(refused) = s3_verbs::read_condition(request, &manifest, carried.modified_ms, &resource) {
             return refused;
         }
         let selection = http::resolve_range(range, manifest.length);
@@ -2912,6 +2913,37 @@ mod tests {
         assert!(failure_log_line(&get, &Response::status(200)).is_none());
     }
 
+
+    #[test]
+    fn read_dates_precede_payload_reads_and_respect_etag_precedence() {
+        let (gateway, shared) = gateway();
+        gateway.handle(&request("PUT", "/b/k", &[], b"hello"));
+        let head = gateway.handle(&request("HEAD", "/b/k", &[], b""));
+        let date = header(&head, "last-modified").unwrap();
+        let old = "Thu, 01 Jan 1970 00:00:00 GMT";
+        let etag = header(&head, "etag").unwrap();
+        for method in ["GET", "HEAD"] {
+            shared.lock().unwrap().calls.clear();
+            let cached = gateway.handle(&request(method, "/b/k", &[("If-Modified-Since", date), ("Range", "bytes=1-2")], b""));
+            assert_eq!(cached.status, 304);
+            assert!(cached.body.is_empty());
+            assert_eq!(header(&cached, "last-modified"), Some(date));
+            assert_eq!(header(&cached, "etag"), Some(etag));
+            assert_eq!(shared.lock().unwrap().calls, ["read_manifest"]);
+            for (name, value, expected) in [
+                ("If-Modified-Since", old, 200),
+                ("If-Unmodified-Since", old, 412),
+                ("If-Unmodified-Since", date, 200),
+                ("If-Modified-Since", "Mon, 31 Feb 2020 00:00:00 GMT", 400),
+            ] {
+                assert_eq!(gateway.handle(&request(method, "/b/k", &[(name, value)], b"")).status, expected);
+            }
+            let headers = [("If-Match", etag), ("If-Unmodified-Since", old)];
+            assert_eq!(gateway.handle(&request(method, "/b/k", &headers, b"")).status, 200);
+            let headers = [("If-None-Match", "other"), ("If-Modified-Since", date)];
+            assert_eq!(gateway.handle(&request(method, "/b/k", &headers, b"")).status, 200);
+        }
+    }
 
     #[test]
     fn ranged_reads_clamp_and_report_the_total() {
