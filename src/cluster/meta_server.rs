@@ -1333,15 +1333,11 @@ pub(super) fn apply_with_groups(
         return Ok(reply);
     }
     if let MetaRequest::ListChunkRoutes { after, limit: page_limit } = &request {
-        let mut names = groups.groups()
-            .map(|group| group.placement_id.as_str())
-            .filter(|name| *name > after.as_str())
-            .take(*page_limit as usize + 1);
-        let ids: Vec<_> = names.by_ref().take(*page_limit as usize).collect();
-        let has_more = names.next().is_some();
-        let routes = ids.into_iter()
+        let mut names = groups.placement_ids_after(after);
+        let routes = names.by_ref().take(*page_limit as usize)
             .map(|id| groups.routing_view(id))
             .collect::<Result<Vec<_>, _>>()?;
+        let has_more = names.next().is_some();
         let reply = MetaReply::ChunkRoutePage(super::chunk_group_route::RoutePage {
             version: 1,
             routes,
