@@ -207,6 +207,15 @@ impl ObjectPlane for PartitionedChunkPlane {
         self.plane(bucket, key).read_whole(bucket, key)
     }
 
+    fn read_http_range(
+        &mut self,
+        bucket: &str,
+        key: &str,
+        header: &str,
+    ) -> Result<Option<(super::http::ResolvedRange, WholeObjectRead)>, ObjectError> {
+        self.plane(bucket, key).read_http_range(bucket, key, header)
+    }
+
     fn read_range(
         &mut self,
         bucket: &str,
