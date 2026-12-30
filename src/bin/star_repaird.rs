@@ -10,6 +10,12 @@
 //! dedicated to this worker to resume interrupted sweeps. Each group stores
 //! only a cursor and scrub mode bound to its validated metadata route.
 //! Completed sweeps clear their files. An invalid cursor starts a fresh sweep.
+//!
+//! MATRIXOBJECT_REPAIR_SCRUB_SPREAD_PERCENT (0..=100, default 0) adds up to
+//! that percentage of the configured interval to each scrub deadline. For
+//! example, 50 spreads a daily schedule over 24 to 36 hours. The offset varies
+//! by group and sweep number. Scrubs start at sweep boundaries and interrupted
+//! sweeps keep their saved mode.
 
 #[cfg(not(all(feature = "meta-server", feature = "replica-server")))]
 fn main() {
@@ -52,6 +58,7 @@ mod worker {
         interval: Duration,
         sweep_interval: Duration,
         scrub_interval: Duration,
+        scrub_spread_percent: u64,
         metadata: MetaClientOptions,
         replica: ReplicaClientOptions,
         transfer_limit: Option<Arc<RepairTransferLimit>>,
@@ -181,6 +188,7 @@ mod worker {
                 interval,
                 sweep_interval,
                 scrub_interval,
+                scrub_spread_percent: number("MATRIXOBJECT_REPAIR_SCRUB_SPREAD_PERCENT", 0, 0, 100)?,
                 metadata,
                 replica,
                 transfer_limit,
@@ -328,14 +336,44 @@ mod worker {
         sweep_blocked: usize,
         retry_delay: Duration,
         next_scrub: Instant,
+        scrub_cycle: u64,
         scrub: bool,
         next_at: Instant,
         stopped: bool,
     }
 
+    fn scrub_delay(group: &str, cycle: u64, interval: Duration, percent: u64) -> Duration {
+        let spread = interval.as_secs() * percent / 100;
+        if spread == 0 {
+            return interval;
+        }
+        let digest = matrixobjectstore_rs::chunk_integrity::sha256(format!("{cycle}:{group}").as_bytes());
+        let phase = u64::from_le_bytes(digest[..8].try_into().unwrap());
+        interval + Duration::from_secs(phase % spread)
+    }
+
+    #[test]
+    fn scrub_deadlines_are_stable_per_cycle_and_bounded() {
+        let interval = Duration::from_secs(3600);
+        assert_eq!(scrub_delay("a", 0, interval, 0), interval);
+        let mut slots = std::collections::BTreeSet::new();
+        for i in 0..1024 {
+            let group = format!("group-{i}");
+            let delay = scrub_delay(&group, 0, interval, 50);
+            assert_eq!(delay, scrub_delay(&group, 0, interval, 50));
+            assert!(delay >= interval && delay < interval + interval / 2);
+            let full = scrub_delay(&group, 1, interval, 100);
+            assert!(full >= interval && full < interval * 2);
+            slots.insert(delay.as_secs() / 300);
+        }
+        assert_eq!(slots.len(), 6);
+        assert_ne!(scrub_delay("a", 0, interval, 50), scrub_delay("a", 1, interval, 50));
+    }
+
     impl GroupState {
         fn new(group: String, config: &Config) -> Self {
             let now = Instant::now();
+            let delay = scrub_delay(&group, 0, config.scrub_interval, config.scrub_spread_percent);
             Self {
                 group,
                 binding: None,
@@ -344,7 +382,8 @@ mod worker {
                 sweep_installed: 0,
                 sweep_blocked: 0,
                 retry_delay: config.interval,
-                next_scrub: now + config.scrub_interval,
+                next_scrub: now + delay,
+                scrub_cycle: 0,
                 scrub: false,
                 next_at: now,
                 stopped: false,
@@ -388,7 +427,13 @@ mod worker {
                         self.sweep_installed = 0;
                         self.sweep_blocked = 0;
                         if self.scrub {
-                            self.next_scrub = Instant::now() + config.scrub_interval;
+                            self.scrub_cycle = self.scrub_cycle.wrapping_add(1);
+                            self.next_scrub = Instant::now() + scrub_delay(
+                                &self.group,
+                                self.scrub_cycle,
+                                config.scrub_interval,
+                                config.scrub_spread_percent,
+                            );
                             self.scrub = false;
                         } else if Instant::now() >= self.next_scrub {
                             self.scrub = true;
