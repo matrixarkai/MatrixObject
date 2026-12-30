@@ -92,12 +92,18 @@ impl ChunkPlane {
         }
     }
 
-    fn range_payload(&mut self, manifest: &ChunkManifest, offset: u64, length: u64) -> Result<Vec<u8>, ObjectError> {
+    fn routed_payload(
+        &mut self,
+        manifest: &ChunkManifest,
+        offset: u64,
+        length: u64,
+        route: Option<crate::cluster::ChunkGroupRoute>,
+    ) -> Result<Vec<u8>, ObjectError> {
         if length > self.options.max_object_bytes as u64 {
             return Err(ObjectError::InvalidArgument("range exceeds the gateway's size limit".into()));
         }
         let options = self.write_options();
-        self.client.read_chunk_object_range(manifest, offset, length, &options)
+        self.client.read_chunk_object_range_routed(manifest, offset, length, &options, route)
     }
 
     fn read_payload(&mut self, manifest: &ChunkManifest) -> Result<Vec<u8>, ObjectError> {
@@ -298,8 +304,11 @@ impl ObjectPlane for ChunkPlane {
     }
 
     fn read_whole(&mut self, bucket: &str, key: &str) -> Result<Option<WholeObjectRead>, ObjectError> {
-        let manifest = self.live(bucket, key)?;
-        let data = self.read_payload(&manifest)?;
+        let (manifest, route) = self.client.read_routed_manifest(bucket, key)?;
+        if manifest.deleted {
+            return Err(ObjectError::NotFound(format!("{bucket}/{key} does not exist")));
+        }
+        let data = self.routed_payload(&manifest, 0, manifest.length, route)?;
         Ok(Some(WholeObjectRead {
             manifest: head(&manifest),
             attributes: ChunkAttributes::of(&manifest),
@@ -315,11 +324,14 @@ impl ObjectPlane for ChunkPlane {
     ) -> Result<Option<(super::http::ResolvedRange, WholeObjectRead)>, ObjectError> {
         use super::http::{resolve_range, ResolvedRange};
 
-        let manifest = self.live(bucket, key)?;
+        let (manifest, route) = self.client.read_routed_manifest(bucket, key)?;
+        if manifest.deleted {
+            return Err(ObjectError::NotFound(format!("{bucket}/{key} does not exist")));
+        }
         let range = resolve_range(Some(header), manifest.length);
         let data = match range {
-            ResolvedRange::Whole => self.read_payload(&manifest)?,
-            ResolvedRange::Partial { offset, length } => self.range_payload(&manifest, offset, length)?,
+            ResolvedRange::Whole => self.routed_payload(&manifest, 0, manifest.length, route)?,
+            ResolvedRange::Partial { offset, length } => self.routed_payload(&manifest, offset, length, route)?,
             ResolvedRange::Unsatisfiable => Vec::new(),
         };
         Ok(Some((range, WholeObjectRead {
@@ -337,7 +349,7 @@ impl ObjectPlane for ChunkPlane {
         length: u64,
     ) -> Result<(ObjectManifest, Vec<u8>), ObjectError> {
         let manifest = self.live(bucket, key)?;
-        let data = self.range_payload(&manifest, offset, length)?;
+        let data = self.routed_payload(&manifest, offset, length, None)?;
         Ok((head(&manifest), data))
     }
 

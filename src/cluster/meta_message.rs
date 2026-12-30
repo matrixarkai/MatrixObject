@@ -176,6 +176,7 @@ pub enum MetaRequest {
     LogChunk(super::log_chunk_commands::LogChunkRequest),
     NativeObject(super::native_object_commands::NativeObjectRequest),
     PublishChunkManifest(crate::chunk_catalog::ChunkOutcome),
+    ReadRoutedManifest { bucket: String, key: String },
     ReadChunkManifest {
         bucket: String,
         key: String,
@@ -248,6 +249,7 @@ impl MetaRequest {
             MetaRequest::LogChunk(_) => MetaRequestCode::LogChunk,
             MetaRequest::NativeObject(_) => MetaRequestCode::NativeObject,
             MetaRequest::PublishChunkManifest(_) => MetaRequestCode::PublishChunkManifest,
+            MetaRequest::ReadRoutedManifest { .. } => MetaRequestCode::ReadRoutedManifest,
             MetaRequest::ReadChunkManifest { .. } => MetaRequestCode::ReadChunkManifest,
             MetaRequest::ListChunkManifests(_) => MetaRequestCode::ListChunkManifests,
             MetaRequest::GroupIdentity => MetaRequestCode::GroupIdentity,
@@ -268,7 +270,8 @@ impl MetaRequest {
     pub fn encode_payload(&self) -> Vec<u8> {
         let mut out = Vec::new();
         match self {
-            MetaRequest::ReadChunkManifest { bucket, key } => {
+            MetaRequest::ReadRoutedManifest { bucket, key }
+            | MetaRequest::ReadChunkManifest { bucket, key } => {
                 return super::conditional_requests::ManifestRead {
                     version: 1,
                     bucket: bucket.clone(),
@@ -400,7 +403,7 @@ impl MetaRequest {
         if code == MetaRequestCode::ListChunkManifests {
             return crate::object_manifest::ManifestListRequest::from_payload(payload).map(Self::ListChunkManifests);
         }
-        if code == MetaRequestCode::ReadChunkManifest {
+        if matches!(code, MetaRequestCode::ReadChunkManifest | MetaRequestCode::ReadRoutedManifest) {
             if payload.len() > 8192 {
                 return Err(ObjectError::Corruption("chunk manifest read exceeds bound".into()));
             }
@@ -410,6 +413,9 @@ impl MetaRequest {
             }
             crate::validate_bucket(&value.bucket)?;
             crate::validate_key(&value.key)?;
+            if code == MetaRequestCode::ReadRoutedManifest {
+                return Ok(Self::ReadRoutedManifest { bucket: value.bucket, key: value.key });
+            }
             return Ok(Self::ReadChunkManifest { bucket: value.bucket, key: value.key });
         }
         if code == MetaRequestCode::Features {
@@ -452,6 +458,7 @@ impl MetaRequest {
             | MetaRequestCode::NativeObject
             | MetaRequestCode::ReportChunkNode
             | MetaRequestCode::PublishChunkManifest
+            | MetaRequestCode::ReadRoutedManifest
             | MetaRequestCode::ReadChunkManifest
             | MetaRequestCode::ListChunkManifests => unreachable!(),
             MetaRequestCode::ReadChunkGroup => MetaRequest::ReadChunkGroup {
@@ -518,6 +525,39 @@ impl MetaRequest {
     }
 }
 
+/// Both nested values retain their existing framing and validation rules.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct RoutedManifest {
+    #[prost(uint32, tag = "1")]
+    pub(super) version: u32,
+    #[prost(bytes = "vec", tag = "2")]
+    pub(super) manifest: Vec<u8>,
+    #[prost(bytes = "vec", tag = "3")]
+    pub(super) route: Vec<u8>,
+}
+
+impl RoutedManifest {
+    pub(super) fn into_parts(self) -> Result<(crate::chunk_manifest::ChunkManifest, Option<super::ChunkGroupRoute>), ObjectError> {
+        if self.version != 1 {
+            return Err(ObjectError::Corruption("unexpected routed manifest version".into()));
+        }
+        let manifest = crate::chunk_manifest::ChunkManifest::from_bytes(&self.manifest)?;
+        let route = if self.route.is_empty() {
+            None
+        } else {
+            let route = super::ChunkGroupRoute::from_payload(&self.route)?;
+            let [extent] = manifest.extents.as_slice() else {
+                return Err(ObjectError::Corruption("unexpected route for manifest".into()));
+            };
+            if route.group.as_ref().is_none_or(|group| group.placement_id != extent.group) {
+                return Err(ObjectError::Corruption("route does not match extent".into()));
+            }
+            Some(route)
+        };
+        Ok((manifest, route))
+    }
+}
+
 /// Reply contents, including a pre-admission leader-routing response.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MetaReply {
@@ -526,6 +566,7 @@ pub enum MetaReply {
     NativeObject(super::native_object_commands::NativeObjectReply),
     /// The manifest a chunk publication left in the catalog.
     ChunkManifest(crate::chunk_manifest::ChunkManifest),
+    RoutedManifest(RoutedManifest),
     Manifests(crate::object_manifest::ManifestListPage),
     Membership(super::MembershipStatus),
     GroupIdentity(super::MetaGroupIdentity),
@@ -565,6 +606,7 @@ impl MetaReply {
             Self::ChunkRoute(route) => route.encoded_len(),
             Self::ChunkRoutes(routes) => routes.encoded_len(),
             Self::ChunkRoutePage(page) => page.encoded_len(),
+            Self::RoutedManifest(reply) => reply.encoded_len(),
             Self::Manifests(page) => page.encoded_len(),
             Self::Features(reply) => reply.encoded_len(),
             Self::LogChunk(reply) => reply.encoded_len(),
@@ -604,6 +646,7 @@ impl MetaReply {
             MetaReply::ChunkRoute(route) => return route.encode_to_vec(),
             MetaReply::ChunkRoutes(routes) => return routes.encode_to_vec(),
             MetaReply::ChunkRoutePage(page) => return page.encode_to_vec(),
+            MetaReply::RoutedManifest(reply) => return reply.encode_to_vec(),
             MetaReply::Manifests(page) => return page.encode_to_vec(),
             MetaReply::Features(reply) => return reply.encode_to_vec(),
             MetaReply::LogChunk(reply) => return reply.encode_to_vec(),
@@ -658,6 +701,12 @@ impl MetaReply {
             let value: super::MembershipStatus = super::conditional_requests::decode(payload)?;
             value.validate()?;
             return Ok(Self::Membership(value));
+        }
+        if code == MetaRequestCode::ReadRoutedManifest {
+            if payload.len() > 1024 * 1024 + 65536 + 64 {
+                return Err(ObjectError::Corruption("routed manifest exceeds bound".into()));
+            }
+            return super::conditional_requests::decode(payload).map(Self::RoutedManifest);
         }
         if matches!(code, MetaRequestCode::PublishChunkManifest | MetaRequestCode::ReadChunkManifest) {
             if payload.len() > 1024 * 1024 + 64 {
@@ -733,6 +782,7 @@ impl MetaReply {
             | MetaRequestCode::LogChunk
             | MetaRequestCode::NativeObject
             | MetaRequestCode::PublishChunkManifest
+            | MetaRequestCode::ReadRoutedManifest
             | MetaRequestCode::ReadChunkManifest
             | MetaRequestCode::ListChunkManifests
             | MetaRequestCode::GroupIdentity => unreachable!(),
@@ -940,6 +990,7 @@ pub fn encode_meta_reply(reply: &MetaReply) -> Vec<u8> {
         MetaReply::ChunkRoute(route) => return encode_protobuf_success_frame(route),
         MetaReply::ChunkRoutes(routes) => return encode_protobuf_success_frame(routes),
         MetaReply::ChunkRoutePage(page) => return encode_protobuf_success_frame(page),
+        MetaReply::RoutedManifest(reply) => return encode_protobuf_success_frame(reply),
         _ => {}
     }
     let payload = reply.encode_payload();

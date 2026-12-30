@@ -565,6 +565,25 @@ impl RemoteMetaClient {
             other => Err(unexpected_reply("a chunk manifest", &other)),
         }
     }
+
+    pub(crate) fn read_routed_manifest(
+        &mut self, bucket: &str, key: &str,
+    ) -> Result<(crate::chunk_manifest::ChunkManifest, Option<super::ChunkGroupRoute>), ObjectError> {
+        let request = MetaRequest::ReadRoutedManifest { bucket: bucket.into(), key: key.into() };
+        let result = match self.call(request) {
+            Ok(MetaReply::RoutedManifest(reply)) => reply.into_parts()?,
+            Ok(other) => return Err(unexpected_reply("a routed manifest", &other)),
+            Err(ObjectError::PreconditionFailed(message)) if
+                message.starts_with("the replica does not implement this request:")
+                || message.ends_with("routed manifest exceeds reply budget") => (self.read_chunk_manifest(bucket, key)?, None),
+            Err(error) => return Err(error),
+        };
+        if result.0.bucket != bucket || result.0.key != key {
+            return Err(ObjectError::Corruption("manifest names another object".into()));
+        }
+        Ok(result)
+    }
+
     /// One page of the chunk manifest catalog, in the shape `list_manifests` answers with.
     pub fn list_chunk_manifests(&mut self, request: crate::object_manifest::ManifestListRequest) -> Result<crate::object_manifest::ManifestListPage, ObjectError> {
         match self.call(MetaRequest::ListChunkManifests(request))? {
@@ -1043,6 +1062,7 @@ impl RemoteMetaClient {
                 | MetaRequest::ReadChunkRoutes { .. }
                 | MetaRequest::ReadChunkRoutesWide { .. }
                 | MetaRequest::ListChunkRoutes { .. }
+                | MetaRequest::ReadRoutedManifest { .. }
                 | MetaRequest::ReadChunkManifest { .. }
                 | MetaRequest::ListChunkManifests(_)
         ) || matches!(&request, MetaRequest::Membership(command) if command.is_read())
@@ -1665,6 +1685,43 @@ mod operation_deadline_tests {
         assert_eq!(client.wide_route_reads, Some(true));
         assert_eq!(client.wide_route_limit, 8);
         assert_eq!(client.read_chunk_routes(&names).unwrap().len(), 32);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn routed_manifest_falls_back_for_legacy_servers_and_tight_reply_limits() {
+        use super::super::message::encode_failure;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap().to_string();
+        let manifest = crate::chunk_object::build_manifest("bucket", "key", 1, 4096, Vec::new()).unwrap();
+        let expected = super::super::meta_message::encode_meta_reply(&MetaReply::ChunkManifest(manifest.clone()));
+        let worker = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            for refusal in [
+                encode_failure(StatusCode::UnknownRequest, "unknown command"),
+                encode_failure(StatusCode::PreconditionFailed, "precondition failed: routed manifest exceeds reply budget"),
+            ] {
+                for (code, response) in [
+                    (MetaRequestCode::ReadRoutedManifest, &refusal),
+                    (MetaRequestCode::ReadChunkManifest, &expected),
+                ] {
+                    let mut header = [0; HEADER_BYTES];
+                    socket.read_exact(&mut header).unwrap();
+                    assert_eq!(header[1], code as u8);
+                    let mut payload = vec![0; u32::from_be_bytes(header[2..].try_into().unwrap()) as usize];
+                    socket.read_exact(&mut payload).unwrap();
+                    MetaRequest::decode(code, &payload).unwrap();
+                    socket.write_all(response).unwrap();
+                }
+            }
+        });
+        let mut client = RemoteMetaClient::connect(&endpoint, &MetaClientOptions::default()).unwrap();
+        for _ in 0..2 {
+            let (found, route) = client.read_routed_manifest("bucket", "key").unwrap();
+            assert_eq!(found, manifest);
+            assert!(route.is_none());
+        }
         worker.join().unwrap();
     }
 

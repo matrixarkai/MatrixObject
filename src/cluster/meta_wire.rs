@@ -95,6 +95,8 @@ pub enum MetaRequestCode {
     ListChunkManifests = 101,
     NativeObject = 102,
     PlanConstrainedPlacement = 103,
+    /// Confirm a manifest and its single extent route together.
+    ReadRoutedManifest = 104,
 }
 
 impl MetaRequestCode {
@@ -126,6 +128,7 @@ impl MetaRequestCode {
             99 => Some(MetaRequestCode::ReadChunkManifest),
             101 => Some(MetaRequestCode::ListChunkManifests),
             102 => Some(MetaRequestCode::NativeObject),
+            104 => Some(MetaRequestCode::ReadRoutedManifest),
             103 => Some(MetaRequestCode::PlanConstrainedPlacement),
             _ => None,
         }
@@ -155,6 +158,7 @@ impl MetaRequestCode {
             MetaRequestCode::NativeObject,
             MetaRequestCode::PublishChunkManifest,
             MetaRequestCode::ReadChunkManifest,
+            MetaRequestCode::ReadRoutedManifest,
             MetaRequestCode::ListChunkManifests,
         ]
     }

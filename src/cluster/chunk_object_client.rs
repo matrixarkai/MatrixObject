@@ -674,16 +674,27 @@ impl RemoteMetaClient {
         length: u64,
         options: &ObjectWriteOptions,
     ) -> Result<Vec<u8>, ObjectError> {
+        self.read_chunk_object_range_routed(manifest, offset, length, options, None)
+    }
+
+    pub(crate) fn read_chunk_object_range_routed(
+        &mut self,
+        manifest: &crate::chunk_manifest::ChunkManifest,
+        offset: u64,
+        length: u64,
+        options: &ObjectWriteOptions,
+        mut confirmed: Option<super::ChunkGroupRoute>,
+    ) -> Result<Vec<u8>, ObjectError> {
         self.check_operation_deadline()?;
         let page_bytes = manifest.page_bytes;
         let reads = crate::chunk_object::plan_read(manifest, offset, length)?;
         let mut out = Vec::with_capacity(length as usize);
         for read in reads {
             let extent = &manifest.extents[read.extent];
-            let route = self
-                .read_chunk_routes(std::slice::from_ref(&extent.group))?
-                .pop()
-                .ok_or_else(|| ObjectError::Corruption("group route missing".into()))?;
+            let route = match confirmed.take() {
+                Some(route) => route,
+                None => self.read_chunk_route(&extent.group)?,
+            };
             // An erasure-coded extent is read through the striped set, never as copies.
             let client = if extent.is_erasure_coded() {
                 None
