@@ -569,7 +569,7 @@ impl MetaReply {
             Self::Features(reply) => reply.encoded_len(),
             Self::LogChunk(reply) => reply.encoded_len(),
             Self::NativeObject(reply) => reply.encoded_len(),
-            Self::ChunkManifest(manifest) => manifest.to_bytes().map_or(0, |bytes| bytes.len()),
+            Self::ChunkManifest(manifest) => manifest.framed_len().unwrap_or_default(),
             Self::PlacementNode(node) => node_payload_len(
                 &node.node_id,
                 &node.endpoint,
@@ -936,6 +936,7 @@ fn reusable_chunk_route_request_frame_matches_fresh_payload_encoding() {
 /// Lay out a complete success frame.
 pub fn encode_meta_reply(reply: &MetaReply) -> Vec<u8> {
     match reply {
+        MetaReply::Manifests(page) => return encode_protobuf_success_frame(page),
         MetaReply::NativeObject(native) => return encode_protobuf_success_frame(native),
         MetaReply::ChunkRoute(route) => return encode_protobuf_success_frame(route),
         MetaReply::ChunkRoutes(routes) => return encode_protobuf_success_frame(routes),
@@ -1037,4 +1038,35 @@ fn constrained_placement_frames_are_bounded_and_exact() {
     }
     frame.push(0);
     assert!(MetaRequest::decode(request.code(), &frame).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn manifest_reply_sizes_and_list_frames_match_payload_encoding() {
+    let mut manifest = crate::chunk_manifest::ChunkManifest {
+        format_version: crate::chunk_manifest::CHUNK_MANIFEST_FORMAT,
+        generation: 1,
+        bucket: "bucket".into(),
+        key: "k".repeat(128),
+        deleted: true,
+        ..Default::default()
+    };
+    let valid = MetaReply::ChunkManifest(manifest.clone());
+    assert_eq!(valid.payload_len(), manifest.to_bytes().unwrap().len());
+    manifest.generation = 0;
+    let invalid = MetaReply::ChunkManifest(manifest);
+    assert_eq!(invalid.payload_len(), 0);
+    assert!(invalid.encode_payload().is_empty());
+    let live = crate::chunk_object::build_manifest("bucket", "live", 1, 4096, Vec::new()).unwrap();
+    let list = MetaReply::Manifests(crate::object_manifest::ManifestListPage {
+        version: 3, bucket: "bucket".into(), revision: vec![7; 32], ..Default::default()
+    });
+    for reply in [valid, MetaReply::ChunkManifest(live), list] {
+        let payload = reply.encode_payload();
+        assert_eq!(reply.payload_len(), payload.len());
+        let mut expected = Vec::new();
+        crate::cluster::wire::put_header(&mut expected, StatusCode::Ok as u8, payload.len());
+        expected.extend_from_slice(&payload);
+        assert_eq!(encode_meta_reply(&reply), expected);
+    }
 }
