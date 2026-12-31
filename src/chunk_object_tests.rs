@@ -208,6 +208,18 @@ fn a_page_cut_short_or_the_wrong_number_of_pages_is_refused() {
     let base = extent.chunk_offset / 8;
     let page = |index: u64| stored.pages[&(base + index)].as_slice();
     let digest_page = Some(stored.pages[&(base + 3)].as_slice());
+    let exact = plan_read(&stored.manifest, 8, 8).unwrap();
+    let mut owned = [page(1).to_vec()];
+    let allocation = owned[0].as_ptr();
+    assert!(take_verified_page(extent, 8, &exact[0], None, &mut owned).is_err());
+    owned[0][0] ^= 1;
+    assert!(take_verified_page(extent, 8, &exact[0], digest_page, &mut owned).is_err());
+    owned[0][0] ^= 1;
+    let short = plan_read(&stored.manifest, 8, 7).unwrap();
+    assert!(take_verified_page(extent, 8, &short[0], digest_page, &mut owned).unwrap().is_none());
+    let result = take_verified_page(extent, 8, &exact[0], digest_page, &mut owned).unwrap().unwrap();
+    assert_eq!(result.as_ptr(), allocation);
+    assert_eq!(result, page(1));
     // the right pages verify
     assert_eq!(verify_and_cut(extent, 8, read, digest_page, &[page(0), page(1), page(2)]).unwrap(), &data[0..24]);
     // too few pages

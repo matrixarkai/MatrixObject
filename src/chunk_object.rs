@@ -210,6 +210,23 @@ pub fn verify_and_cut(
     Ok(bytes)
 }
 
+/// Transfer an exact page only after checking its geometry and manifest digest.
+pub(crate) fn take_verified_page(
+    extent: &ChunkExtent,
+    page_bytes: u64,
+    read: &ExtentRead,
+    digest_page: Option<&[u8]>,
+    pages: &mut [Vec<u8>],
+) -> Result<Option<Vec<u8>>, ObjectError> {
+    let [page] = pages else { return Ok(None) };
+    if read.pages != 1 || read.skip != 0 || read.take != page.len() {
+        return Ok(None);
+    }
+    chunk_integrity::verify_range(&extent.digest, digest_page, extent.length, page_bytes, read.first_page, &[page])
+        .map_err(|error| error.into_object_error())?;
+    Ok(Some(std::mem::take(page)))
+}
+
 /// Verify complete pages before appending the requested bytes to the caller's output.
 pub(crate) fn verify_and_cut_into(
     extent: &ChunkExtent,

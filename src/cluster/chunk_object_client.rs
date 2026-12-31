@@ -677,7 +677,7 @@ impl RemoteMetaClient {
         self.check_operation_deadline()?;
         let page_bytes = manifest.page_bytes;
         let reads = crate::chunk_object::plan_read(manifest, offset, length)?;
-        let mut out = Vec::with_capacity(length as usize);
+        let mut out = Vec::new();
         for read in reads {
             let extent = &manifest.extents[read.extent];
             let route = self
@@ -726,6 +726,16 @@ impl RemoteMetaClient {
                 None => fetched = read_striped_pages(&route, extent, &requests, &options.replica)?,
             }
             let digest_page = if read.digest_page { fetched.pop() } else { None };
+            if read.take as u64 == length {
+                if let Some(page) = crate::chunk_object::take_verified_page(
+                    extent, page_bytes, &read, digest_page.as_deref(), &mut fetched,
+                )? {
+                    return Ok(page);
+                }
+            }
+            if out.is_empty() {
+                out.reserve(length as usize);
+            }
             let slices: Vec<&[u8]> = fetched.iter().map(|page| page.as_slice()).collect();
             crate::chunk_object::verify_and_cut_into(
                 extent, page_bytes, &read, digest_page.as_deref(), &slices, &mut out,
