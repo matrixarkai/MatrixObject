@@ -198,21 +198,34 @@ pub(super) fn remaining(deadline: Instant) -> io::Result<Duration> {
         .filter(|d| !d.is_zero())
         .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "peer packet deadline"))
 }
-pub(super) fn write_until(
+pub(super) fn write_frame_until(
     stream: &mut TcpStream,
-    mut bytes: &[u8],
+    bytes: &[u8],
     deadline: Instant,
 ) -> io::Result<()> {
-    while !bytes.is_empty() {
+    write_frame(bytes, |parts| {
         stream.set_write_timeout(Some(remaining(deadline)?))?;
-        match stream.write(bytes) {
+        stream.write_vectored(parts)
+    })
+}
+
+fn write_frame(
+    bytes: &[u8],
+    mut send: impl FnMut(&[io::IoSlice<'_>]) -> io::Result<usize>,
+) -> io::Result<()> {
+    let length = u32::try_from(bytes.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "peer packet too large"))?
+        .to_be_bytes();
+    let mut parts = &mut [io::IoSlice::new(&length), io::IoSlice::new(bytes)][..];
+    while !parts.is_empty() {
+        match send(parts) {
             Ok(0) => {
                 return Err(io::Error::new(
                     io::ErrorKind::WriteZero,
                     "incomplete peer packet",
                 ))
             }
-            Ok(n) => bytes = &bytes[n..],
+            Ok(n) => io::IoSlice::advance_slices(&mut parts, n),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
         }
@@ -227,6 +240,32 @@ mod tests {
     use std::sync::Arc;
     use std::net::TcpListener;
     use std::sync::mpsc;
+
+    #[test]
+    fn peer_frame_resumes_short_writes_without_replaying_the_prefix() {
+        for limit in 1..=9 {
+            let mut sent = Vec::new();
+            let mut calls = 0;
+            write_frame(b"hello", |parts| {
+                calls += 1;
+                if calls == 2 {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                let start = sent.len();
+                sent.extend(parts.iter().flat_map(|part| part.iter().copied()).take(limit));
+                Ok(sent.len() - start)
+            })
+            .unwrap();
+            assert_eq!(sent, b"\0\0\0\x05hello");
+            if limit == 9 {
+                assert_eq!(calls, 1);
+            }
+        }
+        assert_eq!(
+            write_frame(b"hello", |_| Ok(0)).unwrap_err().kind(),
+            io::ErrorKind::WriteZero
+        );
+    }
 
     #[test]
     fn sender_stream_reuses_connection_and_drops_expired_cache() {
@@ -448,7 +487,7 @@ mod tests {
         assert_eq!(frame, [0, 0, 0, 5, b'f', b'r', b'e', b's', b'h']);
         // A connection obtained earlier also cannot renew an expired write budget.
         assert_eq!(
-            write_until(
+            write_frame_until(
                 &mut stream,
                 b"late",
                 Instant::now() - Duration::from_secs(1)
