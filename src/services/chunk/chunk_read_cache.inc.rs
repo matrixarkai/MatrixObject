@@ -49,8 +49,7 @@ impl MatrixReplicaService {
             let mut cached_result = None;
             let mut cache = self.read_cache.borrow_mut();
             if let Some(entry) = cache.get_mut(&cache_key) {
-                let cache_payload_valid =
-                    etag_matches(&entry.result.data, &entry.range_checksum);
+                let cache_payload_valid = entry.payload_is_valid();
                 if entry.result.write_sequence == chunk.write_sequence
                     && entry.result.checksum == chunk.checksum()
                     && cache_payload_valid
@@ -233,4 +232,24 @@ impl MatrixReplicaService {
         }
         Ok((result, false))
     }
+}
+
+#[test]
+fn cached_range_corruption_is_evicted_and_refilled() {
+    let mut service = MatrixReplicaService::new();
+    let page = crate::PageId {
+        chunk_id: crate::ChunkId::new(1, 1).unwrap(),
+        page_index: 0,
+    };
+    service.write_chunk(page.clone(), 0, b"abcdef").unwrap();
+    let read = || service.read_chunk_with_cache_status(&page, 1, 4, ReadCacheIntent::Fill).unwrap();
+    let (expected, hit) = read();
+    assert!(!hit);
+    assert_eq!(expected.data, b"bcde");
+    assert!(read().1);
+    service.read_cache.borrow_mut().get_mut(&(page.clone(), 1, 4)).unwrap().result.data[2] ^= 1;
+    assert_eq!(read(), (expected.clone(), false));
+    assert_eq!(service.read_cache_corrupt_pages.get(), 1);
+    assert_eq!(service.read_cache_corrupt_bytes.get(), 4);
+    assert_eq!(read(), (expected, true));
 }
