@@ -2,9 +2,8 @@
 // Copyright 2026 MatrixArkAI
 //! Bounded consensus request admission with activity-driven idle waits.
 use super::shutdown::ServerShutdown;
-use super::socket_readiness::{Notify, SocketReadiness};
+use std::sync::Arc;
 use std::collections::BTreeMap;
-use std::net::TcpStream;
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::time::Duration;
 
@@ -288,30 +287,32 @@ pub(super) struct ConsensusChannels<T> {
     pub(super) outgoing: BTreeMap<u64, SyncSender<super::peer_delivery::PeerDelivery>>,
 }
 
+/// A single pending signal covers all work queued before the next worker pass.
+/// Only the consensus worker waits here. It has no network descriptors to poll.
+#[derive(Clone)]
+pub(super) struct InboxWake(Arc<SyncSender<()>>);
+
+impl InboxWake {
+    pub(super) fn notify(&self) {
+        let _ = self.0.try_send(());
+    }
+}
+
 pub(super) struct ConsensusInbox<T> {
     receiver: Receiver<T>,
-    readiness: Option<SocketReadiness>,
+    wake: InboxWake,
+    activity: Receiver<()>,
 }
 impl<T> ConsensusInbox<T> {
     pub(super) fn new(stop: &ServerShutdown) -> (SyncSender<T>, Self) {
         let (sender, receiver) = mpsc::sync_channel(32);
-        #[cfg(unix)]
-        let readiness = SocketReadiness::new(stop).ok();
-        #[cfg(not(unix))]
-        let readiness = {
-            let _ = stop;
-            None
-        };
-        (
-            sender,
-            Self {
-                receiver,
-                readiness,
-            },
-        )
+        let (signal, activity) = mpsc::sync_channel(1);
+        let wake = InboxWake(Arc::new(signal));
+        stop.track_inbox(&wake.0);
+        (sender, Self { receiver, wake, activity })
     }
-    pub(super) fn notifier(&self) -> Option<Notify> {
-        self.readiness.as_ref().map(SocketReadiness::notifier)
+    pub(super) fn notifier(&self) -> Option<InboxWake> {
+        Some(self.wake.clone())
     }
     #[cfg(any(feature = "chunk-consensus", all(test, unix)))]
     pub(super) fn receiver(&self) -> &Receiver<T> {
@@ -321,15 +322,7 @@ impl<T> ConsensusInbox<T> {
         self.receiver.try_recv()
     }
     pub(super) fn wait(&self, stop: &ServerShutdown, until_tick: Duration) -> bool {
-        match &self.readiness {
-            Some(waiter) => waiter.wait(
-                None,
-                std::iter::empty::<(&TcpStream, bool)>(),
-                until_tick,
-                stop,
-            ),
-            None => stop.wait_for(until_tick.min(Duration::from_millis(2))),
-        }
+        stop.is_stopped() || self.activity.recv_timeout(until_tick).is_ok() || stop.is_stopped()
     }
 }
 

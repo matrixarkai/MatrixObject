@@ -3,7 +3,8 @@
 
 use super::peer_tls::{PeerSocket, PeerTransport};
 use super::shutdown::ServerShutdown;
-use super::socket_readiness::{Notify, SocketReadiness};
+use super::consensus_inbox::InboxWake;
+use super::socket_readiness::SocketReadiness;
 use std::io::{self, Read};
 use std::net::TcpListener;
 #[cfg(test)]
@@ -92,7 +93,7 @@ pub(super) fn receive(
     incoming: SyncSender<Vec<u8>>,
     stop: &ServerShutdown,
     timeout: Duration,
-    wake: Option<Notify>,
+    wake: Option<InboxWake>,
 ) {
     receive_with_transport(
         listener,
@@ -110,7 +111,7 @@ pub(super) fn receive_with_transport(
     incoming: SyncSender<Vec<u8>>,
     stop: &ServerShutdown,
     timeout: Duration,
-    wake: Option<Notify>,
+    wake: Option<InboxWake>,
     transport: &PeerTransport,
 ) {
     receive_observed(
@@ -133,7 +134,7 @@ pub(super) fn receive_observed(
     stop: &ServerShutdown,
     timeout: Duration,
     idle: Duration,
-    wake: Option<Notify>,
+    wake: Option<InboxWake>,
     transport: &PeerTransport,
     counters: &PeerReceiveCounters,
 ) {
@@ -565,8 +566,8 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let stop = Arc::new(ServerShutdown::default());
         let worker_stop = Arc::clone(&stop);
-        let activity = SocketReadiness::new(&stop).unwrap();
-        let wake = activity.notifier();
+        let (_, activity) = super::super::consensus_inbox::ConsensusInbox::<()>::new(&stop);
+        let wake = activity.notifier().unwrap();
         let (tx, rx) = mpsc::sync_channel(8);
         let worker = std::thread::spawn(move || {
             receive(
@@ -589,12 +590,7 @@ mod tests {
             #[cfg(unix)]
             {
                 let deadline = Instant::now() + Duration::from_secs(1);
-                while !activity.wait(
-                    None,
-                    std::iter::empty::<(&TcpStream, bool)>(),
-                    Duration::from_millis(50),
-                    &stop,
-                ) {
+                while !activity.wait(&stop, Duration::from_millis(50)) {
                     assert!(
                         Instant::now() < deadline,
                         "packet did not signal consensus activity"

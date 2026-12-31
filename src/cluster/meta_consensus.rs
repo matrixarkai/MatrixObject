@@ -10,7 +10,7 @@ use crate::cluster::consensus_checkpoint::{storage, Policy};
 use crate::cluster::consensus_inbox::{
     ConsensusChannels, ConsensusInbox, RequestPhase, RequestProgress, WorkerPhase, WorkerProgress,
 };
-use crate::cluster::socket_readiness::Notify;
+use crate::cluster::consensus_inbox::InboxWake;
 use crate::placement_outcome::PlacementOutcome;
 use crate::{MatrixMetaService, MetaSnapshot, ObjectError};
 use matrixraft::{
@@ -154,7 +154,7 @@ pub(super) struct MetaConsensus {
     identity: super::MetaGroupIdentity,
     reply_limit: usize,
     requests: SyncSender<Request>,
-    wake: Option<Notify>,
+    wake: Option<InboxWake>,
     timeout: Duration,
     stop: Arc<ServerShutdown>,
     failed: Arc<AtomicBool>,
