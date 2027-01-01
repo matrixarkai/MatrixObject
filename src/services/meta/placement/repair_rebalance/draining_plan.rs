@@ -42,8 +42,25 @@ impl MatrixMetaService {
         node_id: &str,
         max_objects: usize,
     ) -> Result<PlacementRepairReport, ObjectError> {
-        self.require_draining_node(node_id)?;
-        Ok(self.plan_drain_batch(Some(node_id), max_objects))
+        self.plan_node_drains(&[node_id], max_objects)
+    }
+
+    /// Share one destination capacity budget across selected draining nodes.
+    /// Plan at most one move per object in placement order. Replan after
+    /// committing moves to evacuate additional replicas of the same object.
+    pub fn plan_node_drains(
+        &self,
+        node_ids: &[&str],
+        max_objects: usize,
+    ) -> Result<PlacementRepairReport, ObjectError> {
+        let scope: BTreeSet<_> = node_ids.iter().copied().collect();
+        if scope.is_empty() {
+            return Err(ObjectError::InvalidArgument("empty drain scope".into()));
+        }
+        for id in &scope {
+            self.require_draining_node(id)?;
+        }
+        Ok(self.plan_drain_batch(Some(&scope), max_objects))
     }
 
     fn require_draining_node(&self, node_id: &str) -> Result<&PlacementNode, ObjectError> {
@@ -84,7 +101,11 @@ impl MatrixMetaService {
         self.remove_node(node_id, false)
     }
 
-    fn plan_drain_batch(&self, scope: Option<&str>, max_objects: usize) -> PlacementRepairReport {
+    fn plan_drain_batch(
+        &self,
+        scope: Option<&BTreeSet<&str>>,
+        max_objects: usize,
+    ) -> PlacementRepairReport {
         let limit = if max_objects == 0 {
             usize::MAX
         } else {
@@ -94,7 +115,10 @@ impl MatrixMetaService {
         let mut reserved_bytes = BTreeMap::<String, u64>::new();
         for placement in self.placements.values() {
             report.scanned_objects = report.scanned_objects.saturating_add(1);
-            if scope.is_some_and(|id| !placement.node_ids.iter().any(|node| node == id)) {
+            let selected = scope.and_then(|ids| {
+                placement.node_ids.iter().find(|id| ids.contains(id.as_str()))
+            });
+            if scope.is_some() && selected.is_none() {
                 continue;
             }
             if self.object_manifests.get(&placement.object_id).is_some() {
@@ -111,8 +135,8 @@ impl MatrixMetaService {
                 report.skipped_objects = report.skipped_objects.saturating_add(1);
                 continue;
             }
-            let Some(source_node_id) = scope
-                .map(str::to_owned)
+            let Some(source_node_id) = selected
+                .cloned()
                 .or_else(|| self.repair_source_for_placement(placement))
             else {
                 continue;
@@ -190,6 +214,45 @@ impl MatrixMetaService {
 #[cfg(test)]
 mod node_drain_tests {
     use super::*;
+
+    #[test]
+    fn scoped_drains_share_destination_capacity_and_exclude_other_sources() {
+        let mut meta = MatrixMetaService::new();
+        for id in ["a", "b", "c"] {
+            meta.register_node(crate::test_fixtures::placement_node(id, id, 100))
+                .unwrap();
+            let object_id = ObjectId::new("bucket", id);
+            let plan = meta.plan_object_placement(object_id.clone(), 60, 1).unwrap();
+            meta.commit_object_placement(
+                ObjectPlacement {
+                    object_id,
+                    length: 60,
+                    node_ids: plan.node_ids,
+                    version: 1,
+                    group_bytes: Vec::new(),
+                    update_time_ms: 1,
+                },
+                &plan.plan_checksum,
+            )
+            .unwrap();
+            meta.heartbeat_node(id, 60, 100, true, true, 2).unwrap();
+        }
+        meta.register_node(crate::test_fixtures::placement_node("d", "d", 100))
+            .unwrap();
+        assert!(meta.plan_node_drains(&[], 0).is_err());
+        assert!(meta.plan_node_drains(&["b", "d"], 0).is_err());
+        assert!(meta.plan_node_drains(&["b", "missing"], 0).is_err());
+        let report = meta.plan_node_drains(&["c", "b", "c"], 0).unwrap();
+        assert_eq!(report.items.len(), 1);
+        assert_eq!(report.items[0].plan.source_node_id, "b");
+        assert_eq!(report.items[0].plan.target_node_id, "d");
+        assert_eq!(report.failed_repairs, 1);
+        assert!(!report.repair_can_apply);
+        assert_eq!(meta.nodes["d"].committed_bytes, 0);
+        let limited = meta.plan_node_drains(&["b", "c"], 1).unwrap();
+        assert!(limited.has_more);
+        assert_eq!(limited.failed_repairs, 0);
+    }
 
     #[test]
     fn scoped_drain_reports_manifest_membership_work_without_moving_it() {
