@@ -32,6 +32,47 @@ impl MissingPageRepair {
 }
 
 impl MatrixChunkService {
+    /// Start or resume a missing-page copy without a caller-selected source.
+    /// Exactly one validated page state must meet the configured read quorum.
+    /// A checkpoint is opened only after agreement and target validation.
+    pub fn begin_missing_page_repair_from_quorum(
+        &self,
+        page: PageId,
+        target: usize,
+    ) -> Result<MissingPageRepair, ObjectError> {
+        if target >= self.replicas.len() {
+            return Err(ObjectError::InvalidArgument("invalid repair target".into()));
+        }
+        let mut groups: Vec<(PageState, usize, usize)> = Vec::new();
+        for (index, replica) in self.replicas.iter().enumerate() {
+            if index == target || !self.repair_source_eligible(index) {
+                continue;
+            }
+            let Ok(state) = replica.read_chunk_state_validated(&page) else {
+                continue;
+            };
+            if let Some(group) = groups.iter_mut().find(|group| group.0 == state) {
+                group.2 += 1;
+            } else {
+                groups.push((state, index, 1));
+            }
+        }
+        let mut sources = groups
+            .into_iter()
+            .filter(|(_, _, votes)| *votes >= self.read_quorum);
+        let Some((_, source, _)) = sources.next() else {
+            return Err(ObjectError::PreconditionFailed(
+                "no repair source has quorum agreement".into(),
+            ));
+        };
+        if sources.next().is_some() {
+            return Err(ObjectError::PreconditionFailed(
+                "conflicting repair quorums".into(),
+            ));
+        }
+        self.begin_missing_page_repair(page, source, target)
+    }
+
     /// Pin a validated source with current quorum support.
     pub fn begin_missing_page_repair(
         &self,
@@ -213,6 +254,46 @@ mod incremental_repair_tests {
             replica.write_chunk(page.clone(), 0, b"hello").unwrap();
         }
         (service, page)
+    }
+
+    #[test]
+    fn automatic_source_requires_unique_agreement_before_opening_checkpoint() {
+        let dir = Scratch::new();
+        let mut service = MatrixChunkService::new(64, 5, 3).unwrap();
+        let page = PageId {
+            chunk_id: ChunkId::new(1, 10).unwrap(),
+            page_index: 0,
+        };
+        service.set_repair_checkpoint_directory(&dir.0).unwrap();
+        for (index, replica) in service.replicas[..4].iter_mut().enumerate() {
+            let data = if index < 2 { b"old" } else { b"new" };
+            replica.write_chunk(page.clone(), 0, data).unwrap();
+        }
+        assert!(service
+            .begin_missing_page_repair_from_quorum(page.clone(), 4)
+            .is_err());
+        service.configure_quorums(4, 2).unwrap();
+        assert!(service
+            .begin_missing_page_repair_from_quorum(page.clone(), 4)
+            .is_err());
+        assert!(std::fs::read_dir(&dir.0).unwrap().next().is_none());
+        service.stale_replicas.insert(0);
+        let mut job = service
+            .begin_missing_page_repair_from_quorum(page.clone(), 4)
+            .unwrap();
+        assert_eq!(job.source_index(), 2);
+        assert!(!service.advance_missing_page_repair(&mut job, 1).unwrap());
+        drop(job);
+        let mut resumed = service
+            .begin_missing_page_repair_from_quorum(page.clone(), 4)
+            .unwrap();
+        assert_eq!(resumed.staged_prefix(), b"n");
+        assert!(service
+            .advance_missing_page_repair(&mut resumed, 2)
+            .unwrap());
+        assert!(service
+            .begin_missing_page_repair_from_quorum(page, 4)
+            .is_err());
     }
 
     #[test]
