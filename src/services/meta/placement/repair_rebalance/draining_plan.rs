@@ -17,7 +17,7 @@ impl MatrixMetaService {
     }
 
     fn finalize_placement_capacity_rebalance_report(report: &mut PlacementCapacityRebalanceReport) {
-        report.rebalance_needed = report.rebalance_objects > 0;
+        report.rebalance_needed = report.rebalance_objects > 0 || report.failed_rebalances > 0;
         report.rebalance_can_apply =
             report.rebalance_needed && !report.has_more && report.failed_rebalances == 0;
         report.rebalance_reason = if !report.rebalance_needed {

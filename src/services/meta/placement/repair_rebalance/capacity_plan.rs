@@ -122,6 +122,7 @@ impl MatrixMetaService {
                 }
             }
         }
+        Self::finalize_placement_capacity_rebalance_report(&mut report);
         report
     }
 
@@ -145,5 +146,53 @@ impl MatrixMetaService {
         };
         prepared.raft_entry_checksum = prepared_placement_capacity_rebalance_checksum(&prepared);
         prepared
+    }
+}
+
+#[cfg(test)]
+mod capacity_blocker_tests {
+    use super::*;
+
+    #[test]
+    fn blocked_capacity_work_stays_visible_until_a_target_is_available() {
+        let mut meta = MatrixMetaService::new();
+        meta.register_node(crate::test_fixtures::placement_node("a", "a", 100))
+            .unwrap();
+        let object_id = ObjectId::new("bucket", "large");
+        let plan = meta
+            .plan_object_placement(object_id.clone(), 80, 1)
+            .unwrap();
+        meta.commit_object_placement(
+            ObjectPlacement {
+                object_id,
+                length: 80,
+                node_ids: plan.node_ids,
+                version: 1,
+                group_bytes: Vec::new(),
+                update_time_ms: 1,
+            },
+            &plan.plan_checksum,
+        )
+        .unwrap();
+        let before = meta.placement_commit_index;
+        let prepared = meta.prepare_capacity_rebalance_raft_entry(1, 30);
+        for blocked in [prepared.report, meta.rebalance_capacity(1, 30)] {
+            assert_eq!(blocked.failed_rebalances, 1);
+            assert!(blocked.items.is_empty());
+            assert!(blocked.rebalance_needed);
+            assert!(!blocked.rebalance_can_apply);
+            assert_eq!(
+                blocked.rebalance_reason,
+                "root_capacity_rebalance_plan_errors"
+            );
+        }
+        assert_eq!(meta.placement_commit_index, before);
+        meta.register_node(crate::test_fixtures::placement_node("b", "b", 200))
+            .unwrap();
+        let ready = meta.plan_capacity_rebalance(1, 30);
+        assert!(ready.rebalance_can_apply);
+        assert_eq!(ready.items.len(), 1);
+        assert_eq!(meta.rebalance_capacity(1, 30).rebalanced_objects, 1);
+        assert!(!meta.plan_capacity_rebalance(1, 30).rebalance_needed);
     }
 }
