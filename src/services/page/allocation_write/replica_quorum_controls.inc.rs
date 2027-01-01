@@ -88,33 +88,41 @@ impl MatrixChunkService {
         replica_index: usize,
         frozen: bool,
     ) -> Result<(), ObjectError> {
-        if replica_index >= self.replicas.len() {
+        self.set_replicas_frozen(&[replica_index], frozen)
+    }
+
+    /// Freeze or thaw an entire maintenance set, or leave every member
+    /// unchanged. Duplicate indices are harmless. Thawing still requires
+    /// check-in before a replica can be trusted as a repair source.
+    pub fn set_replicas_frozen(
+        &mut self,
+        indices: &[usize],
+        frozen: bool,
+    ) -> Result<(), ObjectError> {
+        if indices.iter().any(|&index| index >= self.replicas.len()) {
             return Err(ObjectError::InvalidArgument(
                 "replica index is out of range".to_string(),
             ));
         }
-        if frozen && !self.replicas[replica_index].is_frozen() {
-            let writable_after = self
-                .replicas
-                .iter()
-                .enumerate()
-                .filter(|(index, replica)| {
-                    *index != replica_index && self.replica_active(*index) && !replica.is_frozen()
-                })
+        let changing: BTreeSet<_> = indices
+            .iter()
+            .copied()
+            .filter(|&index| self.replicas[index].is_frozen() != frozen)
+            .collect();
+        if frozen && !changing.is_empty() {
+            let writable_after = (0..self.replicas.len())
+                .filter(|index| !changing.contains(index) && self.replica_writable(*index))
                 .count();
             if writable_after < self.write_quorum {
                 return Err(ObjectError::PreconditionFailed(
                     "replica freeze would violate page write quorum".to_string(),
                 ));
             }
+            self.record_replica_membership_change(&changing);
         }
-        // A FROZEN REPLICA STOPS RECEIVING WRITES, so from here on it may be behind. The
-        // epoch moves and this replica is left at the old one; thawing does not bring it
-        // back, only a check-in does.
-        if frozen && !self.replicas[replica_index].is_frozen() {
-            self.record_replica_membership_change(&BTreeSet::from([replica_index]));
+        for index in changing {
+            self.replicas[index].set_frozen(frozen);
         }
-        self.replicas[replica_index].set_frozen(frozen);
         Ok(())
     }
 
@@ -275,5 +283,36 @@ impl MatrixChunkService {
             self.quarantined_replicas.remove(&replica_index);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod maintenance_freeze_tests {
+    use super::*;
+
+    #[test]
+    fn batch_freeze_validates_every_member_before_changing_state() {
+        let mut service = MatrixChunkService::new(64, 5, 3).unwrap();
+        assert!(service.set_replicas_frozen(&[0, 5], true).is_err());
+        assert!(service.set_replicas_frozen(&[0, 1, 2], true).is_err());
+        assert!(service.frozen_replica_indices().is_empty());
+        assert!(service.stale_replicas.is_empty());
+        service.set_replicas_frozen(&[1, 0, 1], true).unwrap();
+        service.set_replicas_frozen(&[0, 1], true).unwrap();
+        assert!(service.set_replica_frozen(2, true).is_err());
+        assert!(service.set_replicas_frozen(&[0, 5], false).is_err());
+        assert_eq!(service.frozen_replica_indices(), vec![0, 1]);
+        service.set_replicas_frozen(&[0, 1], false).unwrap();
+        assert!(service.frozen_replica_indices().is_empty());
+        assert_eq!(service.stale_replicas, BTreeSet::from([0, 1]));
+    }
+
+    #[test]
+    fn quarantined_replica_cannot_supply_the_remaining_write_quorum() {
+        let mut service = MatrixChunkService::new(64, 5, 3).unwrap();
+        service.set_replica_quarantine(4, true).unwrap();
+        assert!(service.set_replicas_frozen(&[0, 1], true).is_err());
+        assert!(service.frozen_replica_indices().is_empty());
+        assert_eq!(service.stale_replicas, BTreeSet::from([4]));
     }
 }
