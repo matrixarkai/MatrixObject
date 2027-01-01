@@ -203,6 +203,9 @@ mod node_drain_tests {
         assert_eq!(report.errors.len(), 1);
         assert!(report.items.is_empty());
         assert!(meta.finish_node_drain("group-a").is_err());
+        let preview = meta.preview_node_removal("group-a").unwrap();
+        assert_eq!(preview.referencing_object_count, 1);
+        assert_eq!(preview.referencing_bytes, 4);
         assert_eq!(meta.nodes["group-a"].committed_bytes, 4);
     }
 
@@ -234,6 +237,14 @@ mod node_drain_tests {
         meta.register_node(crate::test_fixtures::placement_node("c", "c", 100))
             .unwrap();
         assert!(meta.plan_node_drain("b", 1).is_err());
+        let before = meta.placement_commit_index;
+        let preview = meta.preview_node_removal("b").unwrap();
+        assert_eq!(preview.node_count, 3);
+        assert_eq!(preview.referencing_object_count, 2);
+        assert_eq!(preview.referencing_bytes, 10);
+        assert!(!preview.removed && !preview.force);
+        assert_eq!(meta.placement_commit_index, before);
+        assert!(meta.remove_node("b", false).is_err());
         for id in ["a", "b"] {
             meta.heartbeat_node(id, 10, 100, true, true, 2).unwrap();
         }
@@ -255,7 +266,11 @@ mod node_drain_tests {
             meta.commit_node_drain_migration(plan.clone(), &plan.plan_checksum)
                 .unwrap();
         }
+        let ready = meta.preview_node_removal("b").unwrap();
+        assert_eq!(ready.referencing_object_count, 0);
+        assert_eq!(ready.referencing_bytes, 0);
         assert!(meta.finish_node_drain("b").unwrap().removed);
+        assert!(meta.preview_node_removal("b").is_err());
         assert_eq!(meta.nodes["a"].committed_bytes, 10);
         assert_eq!(meta.nodes["c"].committed_bytes, 10);
     }
