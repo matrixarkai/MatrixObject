@@ -86,7 +86,7 @@ impl MatrixReplicaService {
                     .is_some_and(|entry| {
                         entry.result.write_sequence == chunk.write_sequence
                             && entry.result.checksum == chunk.checksum()
-                            && etag_matches(&entry.result.data, &entry.range_checksum)
+                            && entry.payload_is_valid()
                     });
                 if cache_hit {
                     admission.stats.cache_hits = 1;
@@ -128,7 +128,7 @@ impl MatrixReplicaService {
                 .is_some_and(|entry| {
                     entry.result.write_sequence == chunk.write_sequence
                         && entry.result.checksum == chunk.checksum()
-                        && etag_matches(&entry.result.data, &entry.range_checksum)
+                        && entry.payload_is_valid()
                 });
             if cache_hit {
                 admission.stats.cache_hits = admission.stats.cache_hits.saturating_add(1);

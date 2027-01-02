@@ -5,6 +5,33 @@
 // each page goes, what a read fetches and how it is verified is `crate::chunk_object`, which is
 // pure and tested without a cluster.
 
+// Bound route and fence lifetimes to one window of this read. Route replies are
+// checked in request order by the metadata client before we expand repeated groups.
+const READ_ROUTE_WINDOW: usize = 32;
+
+fn resolve_read_window<'a, T: Clone>(
+    groups: impl Iterator<Item = &'a String>,
+    mut resolve: impl FnMut(&[String]) -> Result<Vec<T>, ObjectError>,
+) -> Result<Vec<T>, ObjectError> {
+    let mut ids = Vec::new();
+    let mut slots = Vec::new();
+    for group in groups {
+        let slot = ids.iter().position(|id| id == group).unwrap_or_else(|| {
+            ids.push(group.clone());
+            ids.len() - 1
+        });
+        slots.push(slot);
+    }
+    let routes = resolve(&ids)?;
+    if routes.len() != ids.len() {
+        return Err(ObjectError::Corruption("group route missing".into()));
+    }
+    if ids.len() == slots.len() {
+        return Ok(routes);
+    }
+    Ok(slots.into_iter().map(|slot| routes[slot].clone()).collect())
+}
+
 /// Why a chunk object write did not complete.
 #[derive(Debug)]
 pub enum ChunkWriteFailure {
@@ -174,6 +201,24 @@ fn write_group(
 }
 
 impl RemoteMetaClient {
+    fn next_read_route(
+        &mut self,
+        manifest: &crate::chunk_manifest::ChunkManifest,
+        remaining: &[crate::chunk_object::ExtentRead],
+        routes: &mut std::vec::IntoIter<super::ChunkGroupRoute>,
+    ) -> Result<super::ChunkGroupRoute, ObjectError> {
+        if let Some(route) = routes.next() {
+            return Ok(route);
+        }
+        if let [read] = remaining {
+            return self.read_chunk_route(&manifest.extents[read.extent].group);
+        }
+        let groups = remaining.iter().take(READ_ROUTE_WINDOW)
+            .map(|part| &manifest.extents[part.extent].group);
+        *routes = resolve_read_window(groups, |ids| self.read_chunk_routes(ids))?.into_iter();
+        routes.next().ok_or_else(|| ObjectError::Corruption("group route missing".into()))
+    }
+
     /// Write `data` as stripes of fresh pages, digest pages included, and return the extents that name
     /// them, the first starting at `base_offset` of the object. Nothing is published.
     fn write_chunk_stripes(
@@ -689,11 +734,13 @@ impl RemoteMetaClient {
         let page_bytes = manifest.page_bytes;
         let reads = crate::chunk_object::plan_read(manifest, offset, length)?;
         let mut out = Vec::with_capacity(length as usize);
-        for read in reads {
+        let mut routes = Vec::new().into_iter();
+        for (index, read) in reads.iter().enumerate() {
+            self.check_operation_deadline()?;
             let extent = &manifest.extents[read.extent];
             let route = match confirmed.take() {
                 Some(route) => route,
-                None => self.read_chunk_route(&extent.group)?,
+                None => self.next_read_route(manifest, &reads[index..], &mut routes)?,
             };
             // An erasure-coded extent is read through the striped set, never as copies.
             let client = if extent.is_erasure_coded() {
@@ -705,7 +752,7 @@ impl RemoteMetaClient {
                 })
             };
             let data_pages = crate::chunk_integrity::data_pages(extent.length, page_bytes);
-            let wanted = crate::chunk_object::pages_to_fetch(extent, &read, page_bytes);
+            let wanted = crate::chunk_object::pages_to_fetch(extent, read, page_bytes);
             let chunk_id = crate::ChunkId::new(extent.volume_id, extent.chunk_id)?;
             let base = extent.chunk_offset / page_bytes;
             let requests: Vec<(crate::PageId, u64, u64)> = wanted
@@ -739,7 +786,7 @@ impl RemoteMetaClient {
             let digest_page = if read.digest_page { fetched.pop() } else { None };
             let slices: Vec<&[u8]> = fetched.iter().map(|page| page.as_slice()).collect();
             crate::chunk_object::verify_and_cut_into(
-                extent, page_bytes, &read, digest_page.as_deref(), &slices, &mut out,
+                extent, page_bytes, read, digest_page.as_deref(), &slices, &mut out,
             )?;
         }
         Ok(out)
@@ -809,11 +856,12 @@ impl RemoteMetaClient {
         self.check_operation_deadline()?;
         manifest.validate()?;
         let page_bytes = manifest.page_bytes;
-        for read in crate::chunk_object::plan_read(manifest, offset, length)? {
+        let reads = crate::chunk_object::plan_read(manifest, offset, length)?;
+        let mut routes = Vec::new().into_iter();
+        for (index, read) in reads.iter().enumerate() {
             self.check_operation_deadline()?;
             let extent = &manifest.extents[read.extent];
-            let route = self.read_chunk_routes(std::slice::from_ref(&extent.group))?
-                .pop().ok_or_else(|| ObjectError::Corruption("group route missing".into()))?;
+            let route = self.next_read_route(manifest, &reads[index..], &mut routes)?;
             let striped = extent.is_erasure_coded();
             let mut client = if striped {
                 None
@@ -915,4 +963,26 @@ fn unix_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis() as u64)
+}
+
+#[cfg(test)]
+mod read_window_tests {
+    use super::*;
+
+    #[test]
+    fn repeated_groups_share_one_lookup_and_keep_extent_order() {
+        let groups: Vec<_> = (0..READ_ROUTE_WINDOW).map(|i| format!("group-{}", i % 3)).collect();
+        let mut calls = 0;
+        let routes = resolve_read_window(groups.iter(), |ids| {
+            calls += 1;
+            assert_eq!(ids, ["group-0", "group-1", "group-2"]);
+            Ok(ids.to_vec())
+        }).unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(routes, groups);
+        assert!(matches!(
+            resolve_read_window(groups.iter(), |_| Ok(vec![1])),
+            Err(ObjectError::Corruption(_))
+        ));
+    }
 }

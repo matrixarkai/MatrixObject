@@ -32,6 +32,47 @@ impl MissingPageRepair {
 }
 
 impl MatrixChunkService {
+    /// Start or resume a missing-page copy without a caller-selected source.
+    /// Exactly one validated page state must meet the configured read quorum.
+    /// A checkpoint is opened only after agreement and target validation.
+    pub fn begin_missing_page_repair_from_quorum(
+        &self,
+        page: PageId,
+        target: usize,
+    ) -> Result<MissingPageRepair, ObjectError> {
+        if target >= self.replicas.len() {
+            return Err(ObjectError::InvalidArgument("invalid repair target".into()));
+        }
+        let mut groups: Vec<(PageState, usize, usize)> = Vec::new();
+        for (index, replica) in self.replicas.iter().enumerate() {
+            if index == target || !self.repair_source_eligible(index) {
+                continue;
+            }
+            let Ok(state) = replica.read_chunk_state_validated(&page) else {
+                continue;
+            };
+            if let Some(group) = groups.iter_mut().find(|group| group.0 == state) {
+                group.2 += 1;
+            } else {
+                groups.push((state, index, 1));
+            }
+        }
+        let mut sources = groups
+            .into_iter()
+            .filter(|(_, _, votes)| *votes >= self.read_quorum);
+        let Some((_, source, _)) = sources.next() else {
+            return Err(ObjectError::PreconditionFailed(
+                "no repair source has quorum agreement".into(),
+            ));
+        };
+        if sources.next().is_some() {
+            return Err(ObjectError::PreconditionFailed(
+                "conflicting repair quorums".into(),
+            ));
+        }
+        self.begin_missing_page_repair(page, source, target)
+    }
+
     /// Pin a validated source with current quorum support.
     pub fn begin_missing_page_repair(
         &self,
@@ -216,6 +257,46 @@ mod incremental_repair_tests {
     }
 
     #[test]
+    fn automatic_source_requires_unique_agreement_before_opening_checkpoint() {
+        let dir = Scratch::new();
+        let mut service = MatrixChunkService::new(64, 5, 3).unwrap();
+        let page = PageId {
+            chunk_id: ChunkId::new(1, 10).unwrap(),
+            page_index: 0,
+        };
+        service.set_repair_checkpoint_directory(&dir.0).unwrap();
+        for (index, replica) in service.replicas[..4].iter_mut().enumerate() {
+            let data = if index < 2 { b"old" } else { b"new" };
+            replica.write_chunk(page.clone(), 0, data).unwrap();
+        }
+        assert!(service
+            .begin_missing_page_repair_from_quorum(page.clone(), 4)
+            .is_err());
+        service.configure_quorums(4, 2).unwrap();
+        assert!(service
+            .begin_missing_page_repair_from_quorum(page.clone(), 4)
+            .is_err());
+        assert!(std::fs::read_dir(&dir.0).unwrap().next().is_none());
+        service.stale_replicas.insert(0);
+        let mut job = service
+            .begin_missing_page_repair_from_quorum(page.clone(), 4)
+            .unwrap();
+        assert_eq!(job.source_index(), 2);
+        assert!(!service.advance_missing_page_repair(&mut job, 1).unwrap());
+        drop(job);
+        let mut resumed = service
+            .begin_missing_page_repair_from_quorum(page.clone(), 4)
+            .unwrap();
+        assert_eq!(resumed.staged_prefix(), b"n");
+        assert!(service
+            .advance_missing_page_repair(&mut resumed, 2)
+            .unwrap());
+        assert!(service
+            .begin_missing_page_repair_from_quorum(page, 4)
+            .is_err());
+    }
+
+    #[test]
     fn partial_copy_is_invisible_and_completion_is_idempotent() {
         let (mut service, page) = fixture();
         let mut job = service
@@ -374,6 +455,41 @@ mod incremental_repair_tests {
     }
 
     #[test]
+    fn discovery_only_lists_canonical_regular_files_for_current_targets() {
+        let dir = Scratch::new();
+        let (mut service, page) = fixture();
+        assert!(service.repair_checkpoint_candidates().is_err());
+        service.set_repair_checkpoint_directory(&dir.0).unwrap();
+        for name in [
+            "repair-1-1-0-2.part",
+            "repair-1-1-0-0.part",
+            "repair-1-1-0-3.part",
+            "repair-1-1-0-01.part",
+            "repair-1-1-0-1-1.part",
+            "repair-1-1-0-1.part.tmp",
+            "repair-1-1-18446744073709551616-1.part",
+        ] {
+            std::fs::write(dir.0.join(name), b"unchanged").unwrap();
+        }
+        std::fs::create_dir(dir.0.join("repair-1-1-0-1.part")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("repair-1-1-0-2.part", dir.0.join("repair-1-1-1-1.part"))
+            .unwrap();
+        assert_eq!(
+            service.repair_checkpoint_candidates().unwrap(),
+            vec![(page.clone(), 0), (page, 2)]
+        );
+        for entry in std::fs::read_dir(&dir.0).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                std::fs::remove_dir(entry.path()).unwrap();
+            } else {
+                std::fs::remove_file(entry.path()).unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn automatic_checkpoint_survives_restart_and_source_change() {
         let dir = Scratch::new();
         let (mut service, page) = fixture();
@@ -392,8 +508,16 @@ mod incremental_repair_tests {
         let mut restored = MatrixChunkService::new(64, 3, 2).unwrap();
         restored.install_snapshot(snapshot).unwrap();
         restored.set_repair_checkpoint_directory(&dir.0).unwrap();
+        let candidates = restored.repair_checkpoint_candidates().unwrap();
+        assert_eq!(candidates, vec![(page.clone(), 2)]);
+        let (pending, target) = candidates.into_iter().next().unwrap();
+        restored.stale_replicas.insert(0);
+        assert!(restored
+            .begin_missing_page_repair(pending.clone(), 1, target)
+            .is_err());
+        restored.stale_replicas.remove(&0);
         let mut resumed = restored
-            .begin_missing_page_repair(page.clone(), 1, 2)
+            .begin_missing_page_repair(pending, 1, target)
             .unwrap();
         assert_eq!(resumed.copied_len(), 3);
         assert!(restored

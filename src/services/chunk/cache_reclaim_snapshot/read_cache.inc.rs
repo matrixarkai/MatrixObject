@@ -85,7 +85,7 @@ impl MatrixReplicaService {
         if let Some(previous) = cache.insert(
             key,
             ReplicaReadCacheEntry {
-                range_checksum: etag(&result.data),
+                range_digest: crate::chunk_integrity::sha256(&result.data),
                 result,
                 last_access_sequence,
             },

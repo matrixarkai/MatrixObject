@@ -17,7 +17,7 @@ impl MatrixMetaService {
     }
 
     fn finalize_placement_capacity_rebalance_report(report: &mut PlacementCapacityRebalanceReport) {
-        report.rebalance_needed = report.rebalance_objects > 0;
+        report.rebalance_needed = report.rebalance_objects > 0 || report.failed_rebalances > 0;
         report.rebalance_can_apply =
             report.rebalance_needed && !report.has_more && report.failed_rebalances == 0;
         report.rebalance_reason = if !report.rebalance_needed {
@@ -42,8 +42,25 @@ impl MatrixMetaService {
         node_id: &str,
         max_objects: usize,
     ) -> Result<PlacementRepairReport, ObjectError> {
-        self.require_draining_node(node_id)?;
-        Ok(self.plan_drain_batch(Some(node_id), max_objects))
+        self.plan_node_drains(&[node_id], max_objects)
+    }
+
+    /// Share one destination capacity budget across selected draining nodes.
+    /// Plan at most one move per object in placement order. Replan after
+    /// committing moves to evacuate additional replicas of the same object.
+    pub fn plan_node_drains(
+        &self,
+        node_ids: &[&str],
+        max_objects: usize,
+    ) -> Result<PlacementRepairReport, ObjectError> {
+        let scope: BTreeSet<_> = node_ids.iter().copied().collect();
+        if scope.is_empty() {
+            return Err(ObjectError::InvalidArgument("empty drain scope".into()));
+        }
+        for id in &scope {
+            self.require_draining_node(id)?;
+        }
+        Ok(self.plan_drain_batch(Some(&scope), max_objects))
     }
 
     fn require_draining_node(&self, node_id: &str) -> Result<&PlacementNode, ObjectError> {
@@ -60,6 +77,25 @@ impl MatrixMetaService {
         Ok(node)
     }
 
+    /// Publish a set of completed copies together. Each checksum must be
+    /// the one recorded when the caller started that copy. A stale plan,
+    /// cancelled drain or capacity conflict leaves all placements unchanged.
+    pub fn commit_node_drain_batch(
+        &mut self,
+        completed: &[(PlacementMigrationPlan, String)],
+    ) -> Result<Vec<ObjectPlacement>, ObjectError> {
+        if completed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut draft = self.clone();
+        let mut placements = Vec::with_capacity(completed.len());
+        for (plan, checksum) in completed {
+            placements.push(draft.commit_node_drain_migration(plan.clone(), checksum)?);
+        }
+        *self = draft;
+        Ok(placements)
+    }
+
     /// Commit only after the caller has copied the data. A cancelled drain
     /// or changed placement invalidates this operation.
     pub fn commit_node_drain_migration(
@@ -69,6 +105,34 @@ impl MatrixMetaService {
     ) -> Result<ObjectPlacement, ObjectError> {
         self.require_draining_node(&plan.source_node_id)?;
         self.commit_placement_migration(plan, expected_plan_checksum)
+    }
+
+    /// Retire a maintenance set in one placement commit. Validate every
+    /// charge and reference, including zero-length placements, before removal.
+    pub fn finish_node_drains(&mut self, node_ids: &[&str]) -> Result<usize, ObjectError> {
+        let ids: BTreeSet<_> = node_ids.iter().copied().collect();
+        if ids.is_empty() {
+            return Err(ObjectError::InvalidArgument("empty drain scope".into()));
+        }
+        for id in &ids {
+            if self.require_draining_node(id)?.committed_bytes != 0 {
+                return Err(ObjectError::PreconditionFailed(format!(
+                    "drain has outstanding charges for {id}"
+                )));
+            }
+        }
+        for placement in self.placements.values() {
+            if let Some(id) = placement.node_ids.iter().find(|id| ids.contains(id.as_str())) {
+                return Err(ObjectError::PreconditionFailed(format!(
+                    "drain has outstanding placements for {id}"
+                )));
+            }
+        }
+        for &id in &ids {
+            self.nodes.remove(id);
+        }
+        self.advance_commit_index();
+        Ok(ids.len())
     }
 
     /// Recheck both accounting and the full placement roster at removal.
@@ -84,7 +148,11 @@ impl MatrixMetaService {
         self.remove_node(node_id, false)
     }
 
-    fn plan_drain_batch(&self, scope: Option<&str>, max_objects: usize) -> PlacementRepairReport {
+    fn plan_drain_batch(
+        &self,
+        scope: Option<&BTreeSet<&str>>,
+        max_objects: usize,
+    ) -> PlacementRepairReport {
         let limit = if max_objects == 0 {
             usize::MAX
         } else {
@@ -94,7 +162,10 @@ impl MatrixMetaService {
         let mut reserved_bytes = BTreeMap::<String, u64>::new();
         for placement in self.placements.values() {
             report.scanned_objects = report.scanned_objects.saturating_add(1);
-            if scope.is_some_and(|id| !placement.node_ids.iter().any(|node| node == id)) {
+            let selected = scope.and_then(|ids| {
+                placement.node_ids.iter().find(|id| ids.contains(id.as_str()))
+            });
+            if scope.is_some() && selected.is_none() {
                 continue;
             }
             if self.object_manifests.get(&placement.object_id).is_some() {
@@ -111,8 +182,8 @@ impl MatrixMetaService {
                 report.skipped_objects = report.skipped_objects.saturating_add(1);
                 continue;
             }
-            let Some(source_node_id) = scope
-                .map(str::to_owned)
+            let Some(source_node_id) = selected
+                .cloned()
                 .or_else(|| self.repair_source_for_placement(placement))
             else {
                 continue;
@@ -192,6 +263,45 @@ mod node_drain_tests {
     use super::*;
 
     #[test]
+    fn scoped_drains_share_destination_capacity_and_exclude_other_sources() {
+        let mut meta = MatrixMetaService::new();
+        for id in ["a", "b", "c"] {
+            meta.register_node(crate::test_fixtures::placement_node(id, id, 100))
+                .unwrap();
+            let object_id = ObjectId::new("bucket", id);
+            let plan = meta.plan_object_placement(object_id.clone(), 60, 1).unwrap();
+            meta.commit_object_placement(
+                ObjectPlacement {
+                    object_id,
+                    length: 60,
+                    node_ids: plan.node_ids,
+                    version: 1,
+                    group_bytes: Vec::new(),
+                    update_time_ms: 1,
+                },
+                &plan.plan_checksum,
+            )
+            .unwrap();
+            meta.heartbeat_node(id, 60, 100, true, true, 2).unwrap();
+        }
+        meta.register_node(crate::test_fixtures::placement_node("d", "d", 100))
+            .unwrap();
+        assert!(meta.plan_node_drains(&[], 0).is_err());
+        assert!(meta.plan_node_drains(&["b", "d"], 0).is_err());
+        assert!(meta.plan_node_drains(&["b", "missing"], 0).is_err());
+        let report = meta.plan_node_drains(&["c", "b", "c"], 0).unwrap();
+        assert_eq!(report.items.len(), 1);
+        assert_eq!(report.items[0].plan.source_node_id, "b");
+        assert_eq!(report.items[0].plan.target_node_id, "d");
+        assert_eq!(report.failed_repairs, 1);
+        assert!(!report.repair_can_apply);
+        assert_eq!(meta.nodes["d"].committed_bytes, 0);
+        let limited = meta.plan_node_drains(&["b", "c"], 1).unwrap();
+        assert!(limited.has_more);
+        assert_eq!(limited.failed_repairs, 0);
+    }
+
+    #[test]
     fn scoped_drain_reports_manifest_membership_work_without_moving_it() {
         let (mut meta, create, _) = crate::test_fixtures::manifest_publication_fixture();
         create.apply(&mut meta).unwrap();
@@ -203,6 +313,9 @@ mod node_drain_tests {
         assert_eq!(report.errors.len(), 1);
         assert!(report.items.is_empty());
         assert!(meta.finish_node_drain("group-a").is_err());
+        let preview = meta.preview_node_removal("group-a").unwrap();
+        assert_eq!(preview.referencing_object_count, 1);
+        assert_eq!(preview.referencing_bytes, 4);
         assert_eq!(meta.nodes["group-a"].committed_bytes, 4);
     }
 
@@ -234,6 +347,14 @@ mod node_drain_tests {
         meta.register_node(crate::test_fixtures::placement_node("c", "c", 100))
             .unwrap();
         assert!(meta.plan_node_drain("b", 1).is_err());
+        let before = meta.placement_commit_index;
+        let preview = meta.preview_node_removal("b").unwrap();
+        assert_eq!(preview.node_count, 3);
+        assert_eq!(preview.referencing_object_count, 2);
+        assert_eq!(preview.referencing_bytes, 10);
+        assert!(!preview.removed && !preview.force);
+        assert_eq!(meta.placement_commit_index, before);
+        assert!(meta.remove_node("b", false).is_err());
         for id in ["a", "b"] {
             meta.heartbeat_node(id, 10, 100, true, true, 2).unwrap();
         }
@@ -248,15 +369,54 @@ mod node_drain_tests {
             .commit_node_drain_migration(plan.clone(), &plan.plan_checksum)
             .is_err());
         meta.heartbeat_node("b", 10, 100, true, true, 4).unwrap();
+        let complete = meta.plan_node_drain("b", 0).unwrap();
+        let mut copies: Vec<_> = complete.items.into_iter().map(|item| {
+            let checksum = item.plan.plan_checksum.clone();
+            (item.plan, checksum)
+        }).collect();
+        assert_eq!(copies.len(), 2);
+        let before = meta.placement_state_fingerprint();
+        let checksum = std::mem::take(&mut copies[1].1);
+        assert!(meta.commit_node_drain_batch(&copies).is_err());
+        assert_eq!(meta.placement_state_fingerprint(), before);
+        copies[1].1 = checksum;
+        let mut grouped = meta.clone();
+        assert_eq!(grouped.commit_node_drain_batch(&copies).unwrap().len(), 2);
+        assert!(grouped.finish_node_drain("b").unwrap().removed);
         for _ in 0..2 {
             let batch = meta.plan_node_drain("b", 1).unwrap();
             let plan = &batch.items[0].plan;
             assert!(meta.finish_node_drain("b").is_err());
+            assert!(meta.finish_node_drains(&["b"]).is_err());
             meta.commit_node_drain_migration(plan.clone(), &plan.plan_checksum)
                 .unwrap();
         }
+        let ready = meta.preview_node_removal("b").unwrap();
+        assert_eq!(ready.referencing_object_count, 0);
+        assert_eq!(ready.referencing_bytes, 0);
         assert!(meta.finish_node_drain("b").unwrap().removed);
+        assert!(meta.preview_node_removal("b").is_err());
         assert_eq!(meta.nodes["a"].committed_bytes, 10);
         assert_eq!(meta.nodes["c"].committed_bytes, 10);
+    }
+
+    #[test]
+    fn grouped_retirement_rechecks_references_and_commits_once() {
+        let mut meta = MatrixMetaService::new();
+        for id in ["a", "b", "c"] {
+            meta.register_node(crate::test_fixtures::placement_node(id, id, 100))
+                .unwrap();
+            meta.heartbeat_node(id, 0, 100, id != "c", true, 2).unwrap();
+        }
+        let before = meta.placement_commit_index;
+        assert!(meta.finish_node_drains(&[]).is_err());
+        assert!(meta.finish_node_drains(&["a", "missing"]).is_err());
+        assert!(meta.finish_node_drains(&["a", "c"]).is_err());
+        assert_eq!(meta.nodes.len(), 3);
+        assert_eq!(meta.placement_commit_index, before);
+        assert_eq!(meta.finish_node_drains(&["b", "a", "b"]).unwrap(), 2);
+        assert_eq!(meta.placement_commit_index, before + 1);
+        assert_eq!(meta.nodes.len(), 1);
+        assert!(meta.nodes.contains_key("c"));
     }
 }
