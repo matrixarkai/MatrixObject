@@ -82,14 +82,13 @@ impl RepairCheckpoint {
         (Self::name(&page, target) == name).then_some((page, target))
     }
 
-    fn open(
-        directory: &std::path::Path,
-        job: &MissingPageRepair,
-    ) -> Result<(Self, Vec<u8>), ObjectError> {
-        use std::io::Read;
-        let path = directory.join(Self::name(&job.page, job.target));
+    fn lock_file(path: &std::path::Path, create: bool) -> Result<std::fs::File, ObjectError> {
         let mut options = std::fs::OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
+        options
+            .read(true)
+            .write(true)
+            .create(create)
+            .truncate(false);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -100,7 +99,7 @@ impl RepairCheckpoint {
                 "unexpected repair checkpoint link".into(),
             ));
         }
-        let mut file = options.open(&path).map_err(repair_io)?;
+        let file = options.open(path).map_err(repair_io)?;
         file.try_lock().map_err(repair_io)?;
         #[cfg(unix)]
         {
@@ -117,6 +116,39 @@ impl RepairCheckpoint {
                 "expected a regular repair file".into(),
             ));
         }
+        Ok(file)
+    }
+
+    fn finish_installed(
+        directory: &std::path::Path,
+        page: &PageId,
+        target: usize,
+        expected: &[u8],
+    ) -> Result<(), ObjectError> {
+        use std::io::Read;
+        let path = directory.join(Self::name(page, target));
+        let mut file = Self::lock_file(&path, false)?;
+        let mut contents = Vec::new();
+        (&mut file)
+            .take((expected.len() as u64).saturating_add(1))
+            .read_to_end(&mut contents)
+            .map_err(repair_io)?;
+        if contents != expected {
+            return Err(ObjectError::PreconditionFailed(
+                "checkpoint does not match installed page".into(),
+            ));
+        }
+        std::fs::remove_file(&path).map_err(repair_io)?;
+        Self::sync_parent(&path)
+    }
+
+    fn open(
+        directory: &std::path::Path,
+        job: &MissingPageRepair,
+    ) -> Result<(Self, Vec<u8>), ObjectError> {
+        use std::io::Read;
+        let path = directory.join(Self::name(&job.page, job.target));
+        let mut file = Self::lock_file(&path, true)?;
         let mut prefix = Vec::new();
         (&mut file)
             .take((job.original.data.len() as u64).saturating_add(1))

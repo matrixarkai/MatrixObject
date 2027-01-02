@@ -77,6 +77,16 @@ impl MatrixMetaService {
         Ok(node)
     }
 
+    /// Validate final migrations and removal against a disposable snapshot.
+    /// This reserves no capacity. Completion rechecks the live roster.
+    pub fn preview_node_drain_completion(
+        &self,
+        node_ids: &[&str],
+        completed: &[(PlacementMigrationPlan, String)],
+    ) -> Result<Vec<ObjectPlacement>, ObjectError> {
+        self.clone().apply_drain_completion(node_ids, completed)
+    }
+
     /// Publish the last completed copies and retire their source nodes
     /// together. Pending charges, references or cancelled drains abort the
     /// entire update. Copy the payloads before calling this method.
@@ -86,6 +96,16 @@ impl MatrixMetaService {
         completed: &[(PlacementMigrationPlan, String)],
     ) -> Result<Vec<ObjectPlacement>, ObjectError> {
         let mut draft = self.clone();
+        let placements = draft.apply_drain_completion(node_ids, completed)?;
+        *self = draft;
+        Ok(placements)
+    }
+
+    fn apply_drain_completion(
+        &mut self,
+        node_ids: &[&str],
+        completed: &[(PlacementMigrationPlan, String)],
+    ) -> Result<Vec<ObjectPlacement>, ObjectError> {
         let mut placements = Vec::with_capacity(completed.len());
         for (plan, checksum) in completed {
             if !node_ids.contains(&plan.source_node_id.as_str()) {
@@ -93,10 +113,9 @@ impl MatrixMetaService {
                     "migration source outside drain scope".into(),
                 ));
             }
-            placements.push(draft.commit_node_drain_migration(plan.clone(), checksum)?);
+            placements.push(self.commit_node_drain_migration(plan.clone(), checksum)?);
         }
-        draft.finish_node_drains(node_ids)?;
-        *self = draft;
+        self.finish_node_drains(node_ids)?;
         Ok(placements)
     }
 
@@ -403,6 +422,13 @@ mod node_drain_tests {
         assert!(meta.commit_node_drain_batch(&copies).is_err());
         assert_eq!(meta.placement_state_fingerprint(), before);
         copies[1].1 = checksum;
+        assert!(meta.preview_node_drain_completion(&["b"], &copies[..1]).is_err());
+        let preview = meta.preview_node_drain_completion(&["b"], &copies).unwrap();
+        assert_eq!(preview.len(), 2);
+        assert_eq!(meta.placement_state_fingerprint(), before);
+        let mut cancelled = meta.clone();
+        cancelled.heartbeat_node("b", 10, 100, false, true, 5).unwrap();
+        assert!(cancelled.complete_node_drains(&["b"], &copies).is_err());
         assert!(meta.complete_node_drains(&["a"], &copies).is_err());
         assert!(meta.complete_node_drains(&["b"], &copies[..1]).is_err());
         assert_eq!(meta.placement_state_fingerprint(), before);

@@ -82,6 +82,21 @@ impl MatrixChunkService {
                 "repair directory is not configured".into(),
             ));
         }
+        if let Some(replica) = self.replicas.get(target) {
+            if replica.page_write_sequence(&page).is_some() {
+                let (_, agreed) = self.repair_quorum_state(&page, target)?;
+                if !self.replica_writable(target)
+                    || replica.read_chunk_state_validated(&page)? != agreed
+                {
+                    return Err(ObjectError::PreconditionFailed(
+                        "installed page does not match repair quorum".into(),
+                    ));
+                }
+                let directory = self.repair_directory.as_ref().expect("checked above");
+                RepairCheckpoint::finish_installed(directory, &page, target, &agreed.data)?;
+                return Ok(true);
+            }
+        }
         let mut job = self.begin_missing_page_repair_from_quorum(page, target)?;
         self.advance_missing_page_repair(&mut job, limit)
     }
@@ -94,6 +109,15 @@ impl MatrixChunkService {
         page: PageId,
         target: usize,
     ) -> Result<MissingPageRepair, ObjectError> {
+        let (source, _) = self.repair_quorum_state(&page, target)?;
+        self.begin_missing_page_repair(page, source, target)
+    }
+
+    fn repair_quorum_state(
+        &self,
+        page: &PageId,
+        target: usize,
+    ) -> Result<(usize, PageState), ObjectError> {
         if target >= self.replicas.len() {
             return Err(ObjectError::InvalidArgument("invalid repair target".into()));
         }
@@ -102,7 +126,7 @@ impl MatrixChunkService {
             if index == target || !self.repair_source_eligible(index) {
                 continue;
             }
-            let Ok(state) = replica.read_chunk_state_validated(&page) else {
+            let Ok(state) = replica.read_chunk_state_validated(page) else {
                 continue;
             };
             if let Some(group) = groups.iter_mut().find(|group| group.0 == state) {
@@ -114,7 +138,7 @@ impl MatrixChunkService {
         let mut sources = groups
             .into_iter()
             .filter(|(_, _, votes)| *votes >= self.read_quorum);
-        let Some((_, source, _)) = sources.next() else {
+        let Some((state, source, _)) = sources.next() else {
             return Err(ObjectError::PreconditionFailed(
                 "no repair source has quorum agreement".into(),
             ));
@@ -124,7 +148,7 @@ impl MatrixChunkService {
                 "conflicting repair quorums".into(),
             ));
         }
-        self.begin_missing_page_repair(page, source, target)
+        Ok((source, state))
     }
 
     /// Pin a validated source with current quorum support.
@@ -541,6 +565,36 @@ mod incremental_repair_tests {
                 std::fs::remove_file(entry.path()).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn installed_checkpoint_requires_lock_quorum_and_exact_payload() {
+        let (mut service, page) = fixture();
+        let dir = Scratch::new();
+        service.set_repair_checkpoint_directory(&dir.0).unwrap();
+        let mut job = service
+            .begin_missing_page_repair_from_quorum(page.clone(), 2)
+            .unwrap();
+        job.checkpoint.as_mut().unwrap().persist(b"hello").unwrap();
+        service.replicas[2]
+            .install_chunk_state(page.clone(), job.original.clone())
+            .unwrap();
+        let attempt =
+            |s: &mut MatrixChunkService| s.step_checkpointed_page_repair(page.clone(), 2, 1);
+        assert!(attempt(&mut service).is_err());
+        drop(job);
+        service.stale_replicas.insert(0);
+        assert!(attempt(&mut service).is_err());
+        service.stale_replicas.remove(&0);
+        let path = dir.checkpoint();
+        std::fs::write(&path, b"hell").unwrap();
+        assert!(attempt(&mut service).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"hell");
+        std::fs::write(&path, b"hello").unwrap();
+        assert!(attempt(&mut service).unwrap());
+        assert!(!path.exists());
+        assert!(attempt(&mut service).is_err());
+        assert!(!path.exists());
     }
 
     #[test]
