@@ -1471,25 +1471,36 @@ fn read_batch_payload_len(reads: &[ReplicaReadResult]) -> usize {
 
 fn encode_read_batch(reads: &[ReplicaReadResult]) -> Vec<u8> {
     let mut out = Vec::with_capacity(read_batch_payload_len(reads));
+    put_read_batch(reads, &mut out);
+    out
+}
+
+fn put_read_batch(reads: &[ReplicaReadResult], out: &mut Vec<u8>) {
     out.extend([0x08, 0x01]);
     for read in reads {
         let entry_len = read_result_payload_len(read);
         out.push(0x12);
-        prost::encoding::encode_varint(entry_len as u64, &mut out);
+        prost::encoding::encode_varint(entry_len as u64, out);
         out.extend([0x08, 0x01]);
         if read.write_sequence != 0 {
             out.push(0x10);
-            prost::encoding::encode_varint(read.write_sequence, &mut out);
+            prost::encoding::encode_varint(read.write_sequence, out);
         }
         for (tag, bytes) in [(0x1a, read.checksum.as_bytes()), (0x22, read.data.as_slice())] {
             if !bytes.is_empty() {
                 out.push(tag);
-                prost::encoding::encode_varint(bytes.len() as u64, &mut out);
+                prost::encoding::encode_varint(bytes.len() as u64, out);
                 out.extend_from_slice(bytes);
             }
         }
     }
-    out
+}
+
+fn encode_read_frame(reads: &[ReplicaReadResult], length: usize) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(crate::cluster::wire::HEADER_BYTES + length);
+    crate::cluster::wire::put_header(&mut frame, StatusCode::Ok as u8, length);
+    put_read_batch(reads, &mut frame);
+    frame
 }
 
 /// Lay out a complete request frame: header then payload.
@@ -1511,6 +1522,9 @@ pub fn encode_request(request: &ReplicaRequest) -> Vec<u8> {
 
 /// Lay out a complete reply frame.
 pub fn encode_reply(reply: &ReplicaReply) -> Vec<u8> {
+    if let ReplicaReply::Reads(reads) = reply {
+        return encode_read_frame(reads, read_batch_payload_len(reads));
+    }
     if let ReplicaReply::LogOp(reply) = reply {
         return encode_log_reply(reply, reply.encoded_len());
     }
@@ -1531,6 +1545,7 @@ pub(crate) fn encode_checked_reply(reply: &ReplicaReply, limit: usize) -> Result
     let payload_len = reply.payload_len();
     check_reply_size(payload_len, limit)?;
     Ok(match reply {
+        ReplicaReply::Reads(reads) => encode_read_frame(reads, payload_len),
         ReplicaReply::LogOp(reply) => encode_log_reply(reply, payload_len),
         _ => encode_reply(reply),
     })
@@ -1639,4 +1654,32 @@ fn checked_log_reply_preserves_the_frame_at_the_payload_limit() {
         encode_checked_reply(&reply, limit - 1),
         Err(ObjectError::PreconditionFailed(_)),
     ));
+}
+
+#[cfg(all(test, feature = "replica-server"))]
+#[test]
+fn batch_read_frames_match_protobuf_at_the_payload_limit() {
+    use super::conditional_requests::{ChunkReadBatchResult, ChunkReadResult};
+    for sizes in [vec![], vec![0, 127, 128, 16_384, 1 << 20], vec![256; 32]] {
+        let reads: Vec<_> = sizes.into_iter().enumerate().map(|(i, size)| ReplicaReadResult {
+            data: vec![i as u8; size],
+            write_sequence: if i == 0 { 0 } else { u64::MAX },
+            checksum: "a".repeat(i * 4),
+        }).collect();
+        let payload = ChunkReadBatchResult {
+            version: 1,
+            reads: reads.iter().map(|r| ChunkReadResult {
+                version: 1, data: r.data.clone(), write_sequence: r.write_sequence,
+                checksum: r.checksum.clone(),
+            }).collect(),
+        }.encode_to_vec();
+        let reply = ReplicaReply::Reads(reads);
+        let mut expected = Vec::new();
+        crate::cluster::wire::put_header(&mut expected, StatusCode::Ok as u8, payload.len());
+        expected.extend_from_slice(&payload);
+        assert_eq!(reply.encode_payload(), payload);
+        assert_eq!(encode_reply(&reply), expected);
+        assert_eq!(encode_checked_reply(&reply, payload.len()).unwrap(), expected);
+        assert!(encode_checked_reply(&reply, payload.len() - 1).is_err());
+    }
 }
