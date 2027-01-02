@@ -86,11 +86,26 @@ mod network {
         }]).unwrap();
         client.verify_chunk_object_range(&manifest, 19, 490, &object_options).unwrap();
         assert_eq!(client.read_chunk_object_range(&manifest, 19, 490, &object_options).unwrap(), bytes[19..509]);
+        let tail = b"second extent";
+        let tail_page = PageId { chunk_id: ChunkId::new(1, 2).unwrap(), page_index: 0 };
+        writer.write_chunk_if_sequence(tail_page, 0, tail, 0).unwrap();
+        let mut extents = manifest.extents.clone();
+        extents.push(ChunkExtent {
+            object_offset: manifest.length, chunk_id: 2, length: tail.len() as u64, digest: digest_extent(tail, 256).unwrap().digest.to_vec(),
+            ..manifest.extents[0].clone()
+        });
+        let joined = matrixobjectstore_rs::chunk_object::build_manifest("bucket", "joined", 1, 256, extents).unwrap();
+        let expected = [&bytes[500..], &tail[..]].concat();
+        let count = expected.len() as u64;
+        assert_eq!(client.read_chunk_object_range(&joined, 500, count, &object_options).unwrap(), expected);
+        client.verify_chunk_object_range(&joined, 500, count, &object_options).unwrap();
         // The manifest stays unchanged while an actual stored page changes.
         let (sequence, _, _) = writer.digest_chunk(&page(1), 0, 256).unwrap();
         let mut wrong = bytes[256..512].to_vec();
         wrong[7] ^= 1;
         writer.write_chunk_if_sequence(page(1), 0, &wrong, sequence).unwrap();
+        assert!(client.verify_chunk_object_range(&joined, 256, joined.length - 256, &object_options).is_err());
+        assert!(client.read_chunk_object_range(&joined, 256, joined.length - 256, &object_options).is_err());
         assert!(client.verify_chunk_object_range(&manifest, 19, 490, &object_options).is_err());
         assert!(client.read_chunk_object_range(&manifest, 19, 490, &object_options).is_err());
         let (sequence, _, _) = writer.digest_chunk(&page(1), 0, 256).unwrap();
