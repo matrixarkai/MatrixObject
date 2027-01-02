@@ -11,6 +11,8 @@ pub(super) struct ServerShutdown {
     stopped: AtomicBool,
     wake: Condvar,
     wait_lock: Mutex<()>,
+    #[cfg(any(feature = "metadata-consensus", feature = "chunk-consensus"))]
+    inboxes: Mutex<Vec<std::sync::Weak<std::sync::mpsc::SyncSender<()>>>>,
     connections: Mutex<Vec<Option<TcpStream>>>,
     #[cfg(unix)]
     wake_sockets: Mutex<Vec<std::sync::Weak<std::os::unix::net::UnixStream>>>,
@@ -36,6 +38,10 @@ impl ServerShutdown {
         let _wait = self.wait_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.stopped.store(true, Ordering::SeqCst);
         self.wake.notify_all();
+        #[cfg(any(feature = "metadata-consensus", feature = "chunk-consensus"))]
+        for inbox in self.inboxes.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|s| s.upgrade()) {
+            let _ = inbox.try_send(());
+        }
         #[cfg(unix)]
         for socket in self
             .wake_sockets
@@ -50,6 +56,13 @@ impl ServerShutdown {
         for stream in connections.iter().flatten() {
             let _ = stream.shutdown(Shutdown::Both);
         }
+    }
+
+    #[cfg(any(feature = "metadata-consensus", feature = "chunk-consensus"))]
+    pub(super) fn track_inbox(&self, signal: &Arc<std::sync::mpsc::SyncSender<()>>) {
+        let mut inboxes = self.inboxes.lock().unwrap_or_else(|e| e.into_inner());
+        inboxes.retain(|s| s.strong_count() != 0);
+        inboxes.push(Arc::downgrade(signal));
     }
 
     #[cfg(unix)]
