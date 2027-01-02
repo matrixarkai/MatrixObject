@@ -32,6 +32,36 @@ impl MissingPageRepair {
 }
 
 impl MatrixChunkService {
+    /// Advance a page of discovered repairs in key order, once per target.
+    /// Pass the last returned key as the exclusive cursor. Restart with None
+    /// after an empty page to retry blocked and unfinished jobs. The limits
+    /// bound job attempts and newly copied payload, not directory scanning.
+    /// Each result is true on installation, false on partial progress, or
+    /// the job's error. An individual failure does not stop later jobs.
+    pub fn sweep_checkpointed_repairs(
+        &mut self,
+        after: Option<&(PageId, usize)>,
+        max_jobs: usize,
+        limit_per_job: usize,
+    ) -> Result<BTreeMap<(PageId, usize), Result<bool, ObjectError>>, ObjectError> {
+        if max_jobs == 0 || limit_per_job == 0 {
+            return Err(ObjectError::InvalidArgument(
+                "repair sweep limits must be positive".into(),
+            ));
+        }
+        let mut results = BTreeMap::new();
+        for key in self
+            .repair_checkpoint_candidates()?
+            .into_iter()
+            .filter(|key| after.is_none_or(|cursor| key > cursor))
+            .take(max_jobs)
+        {
+            let result = self.step_checkpointed_page_repair(key.0.clone(), key.1, limit_per_job);
+            results.insert(key, result);
+        }
+        Ok(results)
+    }
+
     /// Run one durable repair step without retaining a job between calls.
     /// The limit bounds newly staged payload, not quorum validation reads.
     /// Returns true once the target is installed and cleanup succeeds.
@@ -511,6 +541,44 @@ mod incremental_repair_tests {
                 std::fs::remove_file(entry.path()).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn sweep_skips_locked_work_and_resumes_past_removed_cursor() {
+        let (mut service, first) = fixture();
+        let dir = Scratch::new();
+        service.set_repair_checkpoint_directory(&dir.0).unwrap();
+        let mut second = first.clone();
+        second.page_index = 1;
+        for replica in &mut service.replicas[..2] {
+            replica.write_chunk(second.clone(), 0, b"world").unwrap();
+        }
+        for page in [&first, &second] {
+            assert!(!service
+                .step_checkpointed_page_repair(page.clone(), 2, 1)
+                .unwrap());
+        }
+        let locked = service
+            .begin_missing_page_repair_from_quorum(first.clone(), 2)
+            .unwrap();
+        assert!(service.sweep_checkpointed_repairs(None, 0, 1).is_err());
+        assert!(service.sweep_checkpointed_repairs(None, 1, 0).is_err());
+        let pass = service.sweep_checkpointed_repairs(None, 2, 1).unwrap();
+        assert!(pass[&(first.clone(), 2)].is_err());
+        assert!(matches!(pass[&(second.clone(), 2)], Ok(false)));
+        drop(locked);
+        let pass = service.sweep_checkpointed_repairs(None, 1, 4).unwrap();
+        assert_eq!(pass.len(), 1);
+        let (cursor, result) = pass.last_key_value().unwrap();
+        assert!(matches!(result, Ok(true)));
+        let rest = service
+            .sweep_checkpointed_repairs(Some(cursor), 1, 3)
+            .unwrap();
+        assert!(matches!(rest[&(second, 2)], Ok(true)));
+        assert!(service
+            .sweep_checkpointed_repairs(None, 2, 1)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
