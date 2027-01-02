@@ -229,6 +229,44 @@ impl ReplicaDisk {
     }
 }
 
+const METADATA: u64 = 2;
+
+/// A standalone metadata service image, including its placement roster.
+/// Network group configuration and consensus logs remain separate.
+pub struct MetadataDisk(Disk);
+
+impl MetadataDisk {
+    /// Use a dedicated blank disk with the same geometry as [ReplicaDisk].
+    pub fn initialize(
+        path: impl AsRef<Path>,
+        limit: u64,
+        service: &crate::MatrixMetaService,
+    ) -> io::Result<Self> {
+        let image = service.export_snapshot().to_bytes().map_err(invalid)?;
+        Disk::initialize(open_disk(path)?, METADATA, limit, &image).map(Self)
+    }
+
+    pub fn open(path: impl AsRef<Path>, limit: u64) -> io::Result<Self> {
+        Disk::open(open_disk(path)?, METADATA, limit).map(Self)
+    }
+
+    pub fn checkpoint(&mut self, service: &crate::MatrixMetaService) -> io::Result<u64> {
+        self.0
+            .publish(&service.export_snapshot().to_bytes().map_err(invalid)?)
+    }
+
+    /// Validate both views in a fresh service before making either visible.
+    pub fn recover(&mut self) -> io::Result<crate::MatrixMetaService> {
+        let snapshot = crate::MetaSnapshot::from_bytes(&self.0.read()?).map_err(invalid)?;
+        let mut service = crate::MatrixMetaService::new();
+        service
+            .install_placement_roster(&snapshot)
+            .map_err(invalid)?;
+        service.install_snapshot(snapshot).map_err(invalid)?;
+        Ok(service)
+    }
+}
+
 #[cfg(test)]
 mod disk_tests {
     use super::*;
@@ -341,5 +379,30 @@ mod disk_tests {
         assert!(ReplicaDisk::open(&image.0, 1).is_err());
         file.set_len(4 << 20).unwrap();
         assert!(ReplicaDisk::open(&image.0, 1 << 20).is_err());
+    }
+
+    #[test]
+    fn metadata_reopens_with_manifest_ownership_and_replays_the_next_move() {
+        let image = Image::new();
+        let (mut service, create, replace) = crate::test_fixtures::manifest_publication_fixture();
+        create.apply(&mut service).unwrap();
+        let id = crate::ObjectId::new("bucket", "object");
+        drop(MetadataDisk::initialize(&image.0, 1 << 20, &service).unwrap());
+        assert!(ReplicaDisk::open(&image.0, 1 << 20).is_err());
+        let mut disk = MetadataDisk::open(&image.0, 1 << 20).unwrap();
+        let mut restored = disk.recover().unwrap();
+        assert_eq!(
+            restored.object_placement(&id).unwrap(),
+            service.object_placement(&id).unwrap()
+        );
+        replace.apply(&mut restored).unwrap();
+        assert_eq!(disk.checkpoint(&restored).unwrap(), 2);
+        drop(disk);
+        let mut disk = MetadataDisk::open(&image.0, 1 << 20).unwrap();
+        let latest = disk.recover().unwrap();
+        assert_eq!(latest.object_placement(&id).unwrap().node_ids, ["group-b"]);
+        assert_eq!(latest.nodes["group-a"].committed_bytes, 0);
+        assert_eq!(latest.nodes["group-b"].committed_bytes, 8);
+        assert_eq!(latest.export_snapshot(), restored.export_snapshot());
     }
 }
