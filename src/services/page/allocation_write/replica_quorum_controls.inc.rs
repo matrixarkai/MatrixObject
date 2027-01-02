@@ -1,5 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
+#[cfg(test)]
+mod group_check_in_tests {
+    use super::*;
+
+    #[test]
+    fn returning_members_require_validation_before_any_admission() {
+        let mut service = MatrixChunkService::new(64, 5, 3).unwrap();
+        for index in [0, 1] {
+            service.set_replica_frozen(index, true).unwrap();
+            service.set_replica_frozen(index, false).unwrap();
+        }
+        let members = BTreeSet::from([0, 1]);
+        assert!(service.check_in_replicas(&[0, 5]).is_err());
+        assert_eq!(service.stale_replicas, members);
+        service.set_replica_frozen(1, true).unwrap();
+        assert!(service.check_in_replicas(&[0, 1]).is_err());
+        assert_eq!(service.stale_replicas, members);
+        service.set_replica_frozen(1, false).unwrap();
+        service.check_in_replicas(&[1, 0, 1]).unwrap();
+        assert!(service.stale_replicas.is_empty());
+        service.check_in_replicas(&[0, 1]).unwrap();
+    }
+}
+
 impl MatrixChunkService {
     pub fn write_quorum(&self) -> usize {
         self.write_quorum
@@ -166,6 +190,23 @@ impl MatrixChunkService {
     /// follows is explicit about: a stale copy is kept, never dropped, because it may be
     /// the last copy of something.
     pub fn check_in_replica(&mut self, replica_index: usize) -> Result<(), ObjectError> {
+        self.check_in_replicas(&[replica_index])
+    }
+
+    /// Validate the entire set before admission so returning members
+    /// cannot vouch for one another.
+    pub fn check_in_replicas(&mut self, indices: &[usize]) -> Result<(), ObjectError> {
+        let members: BTreeSet<_> = indices.iter().copied().collect();
+        for &index in &members {
+            self.validate_replica_check_in(index)?;
+        }
+        for index in members {
+            self.stale_replicas.remove(&index);
+        }
+        Ok(())
+    }
+
+    fn validate_replica_check_in(&self, replica_index: usize) -> Result<(), ObjectError> {
         if replica_index >= self.replicas.len() {
             return Err(ObjectError::InvalidArgument(
                 "replica index is out of range".to_string(),
@@ -227,7 +268,6 @@ impl MatrixChunkService {
                 "replica check-in found unverified extra pages".to_string(),
             ));
         }
-        self.stale_replicas.remove(&replica_index);
         Ok(())
     }
 
