@@ -77,14 +77,7 @@ impl PeerTransport {
         #[cfg(not(feature = "peer-tls"))]
         let _ = address;
         match self {
-            Self::Plain => {
-                super::peer_delivery::write_until(
-                    stream,
-                    &(bytes.len() as u32).to_be_bytes(),
-                    deadline,
-                )?;
-                super::peer_delivery::write_until(stream, bytes, deadline)
-            }
+            Self::Plain => super::peer_delivery::write_frame_until(stream, bytes, deadline),
             #[cfg(feature = "peer-tls")]
             Self::Tls(config) => send_tls(config, stream, address, bytes, deadline),
         }
@@ -210,8 +203,7 @@ impl PeerSendStream {
         if let Some(connection) = &mut self.tls {
             return send_tls_connection(connection, &mut self.socket, bytes, deadline, false);
         }
-        super::peer_delivery::write_until(&mut self.socket, &(bytes.len() as u32).to_be_bytes(), deadline)?;
-        super::peer_delivery::write_until(&mut self.socket, bytes, deadline)
+        super::peer_delivery::write_frame_until(&mut self.socket, bytes, deadline)
     }
 }
 
