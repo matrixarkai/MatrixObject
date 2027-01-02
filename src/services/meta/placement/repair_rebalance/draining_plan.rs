@@ -77,6 +77,29 @@ impl MatrixMetaService {
         Ok(node)
     }
 
+    /// Publish the last completed copies and retire their source nodes
+    /// together. Pending charges, references or cancelled drains abort the
+    /// entire update. Copy the payloads before calling this method.
+    pub fn complete_node_drains(
+        &mut self,
+        node_ids: &[&str],
+        completed: &[(PlacementMigrationPlan, String)],
+    ) -> Result<Vec<ObjectPlacement>, ObjectError> {
+        let mut draft = self.clone();
+        let mut placements = Vec::with_capacity(completed.len());
+        for (plan, checksum) in completed {
+            if !node_ids.contains(&plan.source_node_id.as_str()) {
+                return Err(ObjectError::InvalidArgument(
+                    "migration source outside drain scope".into(),
+                ));
+            }
+            placements.push(draft.commit_node_drain_migration(plan.clone(), checksum)?);
+        }
+        draft.finish_node_drains(node_ids)?;
+        *self = draft;
+        Ok(placements)
+    }
+
     /// Publish a set of completed copies together. Each checksum must be
     /// the one recorded when the caller started that copy. A stale plan,
     /// cancelled drain or capacity conflict leaves all placements unchanged.
@@ -380,6 +403,16 @@ mod node_drain_tests {
         assert!(meta.commit_node_drain_batch(&copies).is_err());
         assert_eq!(meta.placement_state_fingerprint(), before);
         copies[1].1 = checksum;
+        assert!(meta.complete_node_drains(&["a"], &copies).is_err());
+        assert!(meta.complete_node_drains(&["b"], &copies[..1]).is_err());
+        assert_eq!(meta.placement_state_fingerprint(), before);
+        let mut retired = meta.clone();
+        assert_eq!(
+            retired.complete_node_drains(&["b"], &copies).unwrap().len(),
+            2
+        );
+        assert!(!retired.nodes.contains_key("b"));
+        assert_eq!(retired.nodes["c"].committed_bytes, 10);
         let mut grouped = meta.clone();
         assert_eq!(grouped.commit_node_drain_batch(&copies).unwrap().len(), 2);
         assert!(grouped.finish_node_drain("b").unwrap().removed);
