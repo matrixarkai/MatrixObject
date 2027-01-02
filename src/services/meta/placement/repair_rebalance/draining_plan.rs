@@ -107,6 +107,34 @@ impl MatrixMetaService {
         self.commit_placement_migration(plan, expected_plan_checksum)
     }
 
+    /// Retire a maintenance set in one placement commit. Validate every
+    /// charge and reference, including zero-length placements, before removal.
+    pub fn finish_node_drains(&mut self, node_ids: &[&str]) -> Result<usize, ObjectError> {
+        let ids: BTreeSet<_> = node_ids.iter().copied().collect();
+        if ids.is_empty() {
+            return Err(ObjectError::InvalidArgument("empty drain scope".into()));
+        }
+        for id in &ids {
+            if self.require_draining_node(id)?.committed_bytes != 0 {
+                return Err(ObjectError::PreconditionFailed(format!(
+                    "drain has outstanding charges for {id}"
+                )));
+            }
+        }
+        for placement in self.placements.values() {
+            if let Some(id) = placement.node_ids.iter().find(|id| ids.contains(id.as_str())) {
+                return Err(ObjectError::PreconditionFailed(format!(
+                    "drain has outstanding placements for {id}"
+                )));
+            }
+        }
+        for &id in &ids {
+            self.nodes.remove(id);
+        }
+        self.advance_commit_index();
+        Ok(ids.len())
+    }
+
     /// Recheck both accounting and the full placement roster at removal.
     pub fn finish_node_drain(
         &mut self,
@@ -359,6 +387,7 @@ mod node_drain_tests {
             let batch = meta.plan_node_drain("b", 1).unwrap();
             let plan = &batch.items[0].plan;
             assert!(meta.finish_node_drain("b").is_err());
+            assert!(meta.finish_node_drains(&["b"]).is_err());
             meta.commit_node_drain_migration(plan.clone(), &plan.plan_checksum)
                 .unwrap();
         }
@@ -369,5 +398,25 @@ mod node_drain_tests {
         assert!(meta.preview_node_removal("b").is_err());
         assert_eq!(meta.nodes["a"].committed_bytes, 10);
         assert_eq!(meta.nodes["c"].committed_bytes, 10);
+    }
+
+    #[test]
+    fn grouped_retirement_rechecks_references_and_commits_once() {
+        let mut meta = MatrixMetaService::new();
+        for id in ["a", "b", "c"] {
+            meta.register_node(crate::test_fixtures::placement_node(id, id, 100))
+                .unwrap();
+            meta.heartbeat_node(id, 0, 100, id != "c", true, 2).unwrap();
+        }
+        let before = meta.placement_commit_index;
+        assert!(meta.finish_node_drains(&[]).is_err());
+        assert!(meta.finish_node_drains(&["a", "missing"]).is_err());
+        assert!(meta.finish_node_drains(&["a", "c"]).is_err());
+        assert_eq!(meta.nodes.len(), 3);
+        assert_eq!(meta.placement_commit_index, before);
+        assert_eq!(meta.finish_node_drains(&["b", "a", "b"]).unwrap(), 2);
+        assert_eq!(meta.placement_commit_index, before + 1);
+        assert_eq!(meta.nodes.len(), 1);
+        assert!(meta.nodes.contains_key("c"));
     }
 }
