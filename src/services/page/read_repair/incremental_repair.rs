@@ -32,6 +32,30 @@ impl MissingPageRepair {
 }
 
 impl MatrixChunkService {
+    /// Run one durable repair step without retaining a job between calls.
+    /// The limit bounds newly staged payload, not quorum validation reads.
+    /// Returns true once the target is installed and cleanup succeeds.
+    /// Callers must preserve replica ordering across restarts.
+    pub fn step_checkpointed_page_repair(
+        &mut self,
+        page: PageId,
+        target: usize,
+        limit: usize,
+    ) -> Result<bool, ObjectError> {
+        if limit == 0 {
+            return Err(ObjectError::InvalidArgument(
+                "repair limit must be positive".into(),
+            ));
+        }
+        if self.repair_directory.is_none() {
+            return Err(ObjectError::PreconditionFailed(
+                "repair directory is not configured".into(),
+            ));
+        }
+        let mut job = self.begin_missing_page_repair_from_quorum(page, target)?;
+        self.advance_missing_page_repair(&mut job, limit)
+    }
+
     /// Start or resume a missing-page copy without a caller-selected source.
     /// Exactly one validated page state must meet the configured read quorum.
     /// A checkpoint is opened only after agreement and target validation.
@@ -487,6 +511,56 @@ mod incremental_repair_tests {
                 std::fs::remove_file(entry.path()).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn durable_steps_resume_without_a_live_job_and_stop_on_quorum_loss() {
+        let (mut service, page) = fixture();
+        let dir = Scratch::new();
+        assert!(service
+            .step_checkpointed_page_repair(page.clone(), 2, 2)
+            .is_err());
+        service.set_repair_checkpoint_directory(&dir.0).unwrap();
+        assert!(service
+            .step_checkpointed_page_repair(page.clone(), 2, 0)
+            .is_err());
+        assert!(service.repair_checkpoint_candidates().unwrap().is_empty());
+        assert!(!service
+            .step_checkpointed_page_repair(page.clone(), 2, 2)
+            .unwrap());
+        assert_eq!(std::fs::read(dir.checkpoint()).unwrap(), b"he");
+        let snapshot = service.export_snapshot();
+        drop(service);
+        let mut restored = MatrixChunkService::new(64, 3, 2).unwrap();
+        restored.install_snapshot(snapshot).unwrap();
+        restored.set_repair_checkpoint_directory(&dir.0).unwrap();
+        let (pending, target) = restored
+            .repair_checkpoint_candidates()
+            .unwrap()
+            .pop()
+            .unwrap();
+        restored.stale_replicas.insert(0);
+        assert!(restored
+            .step_checkpointed_page_repair(pending.clone(), target, 2)
+            .is_err());
+        assert_eq!(std::fs::read(dir.checkpoint()).unwrap(), b"he");
+        restored.stale_replicas.remove(&0);
+        assert!(!restored
+            .step_checkpointed_page_repair(pending.clone(), target, 2)
+            .unwrap());
+        assert_eq!(std::fs::read(dir.checkpoint()).unwrap(), b"hell");
+        assert!(restored
+            .step_checkpointed_page_repair(pending, target, 2)
+            .unwrap());
+        assert!(restored.repair_checkpoint_candidates().unwrap().is_empty());
+        assert_eq!(
+            restored.replicas[2]
+                .read_chunk_state_validated(&page)
+                .unwrap(),
+            restored.replicas[0]
+                .read_chunk_state_validated(&page)
+                .unwrap()
+        );
     }
 
     #[test]
