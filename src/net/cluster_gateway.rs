@@ -160,7 +160,8 @@ pub struct AppendContext {
     pub offset: u64,
 }
 
-/// A whole object and the metadata from the manifest used to read it.
+/// Object data and metadata from the same manifest. For a range read, data contains
+/// only the selected portion while the manifest describes the entire object.
 pub struct WholeObjectRead {
     pub manifest: ObjectManifest,
     pub attributes: ChunkAttributes,
@@ -259,6 +260,15 @@ pub trait ObjectPlane: Send {
     fn read(&mut self, bucket: &str, key: &str) -> Result<(ObjectManifest, Vec<u8>), ObjectError>;
     /// Return a whole object and its attributes from the same manifest when supported.
     fn read_whole(&mut self, _bucket: &str, _key: &str) -> Result<Option<WholeObjectRead>, ObjectError> {
+        Ok(None)
+    }
+    /// Resolve a Range header and return data and attributes from one manifest when supported.
+    fn read_http_range(
+        &mut self,
+        _bucket: &str,
+        _key: &str,
+        _header: &str,
+    ) -> Result<Option<(ResolvedRange, WholeObjectRead)>, ObjectError> {
         Ok(None)
     }
     /// The manifest and what the object carries besides its bytes. A plane that keeps no attributes answers none.
@@ -1309,8 +1319,6 @@ impl ClusterGateway {
             };
         }
         let range = request.header("range").map(str::trim);
-        // A closed range inside the object is the hot read of a shared log, and it can be asked
-        // of the data groups without a separate manifest read.
         let conditional = request.header("if-match").is_some() || request.header("if-none-match").is_some();
         if range.is_none() && !conditional {
             match self.with_plane(|plane| plane.read_whole(bucket, key)) {
@@ -1319,24 +1327,10 @@ impl ClusterGateway {
                 Err(error) => return error_response(error, &resource, false),
             }
         }
-        if let Some((start, length)) = range.and_then(closed_range).filter(|_| !conditional) {
-            match self.with_plane(|plane| plane.read_range(bucket, key, start, length)) {
-                Ok((manifest, data)) => {
-                    let last = start + length - 1;
-                    let mut response = Response {
-                        status: 206,
-                        headers: Vec::new(),
-                        body: data,
-                    };
-                    object_headers(&mut response, &manifest);
-                    response.headers.push((
-                        "content-range".into(),
-                        format!("bytes {start}-{last}/{}", manifest.length),
-                    ));
-                    return response;
-                }
-                // Beyond the end, or the object is gone: the general path below says which.
-                Err(ObjectError::InvalidArgument(_)) | Err(ObjectError::NotFound(_)) => {}
+        if let Some(header) = range.filter(|_| !conditional) {
+            match self.with_plane(|plane| plane.read_http_range(bucket, key, header)) {
+                Ok(Some((selection, read))) => return range_response(selection, read, &resource),
+                Ok(None) => {}
                 Err(error) => return error_response(error, &resource, false),
             }
         }
@@ -1348,39 +1342,17 @@ impl ClusterGateway {
         if let Some(refused) = s3_verbs::read_condition(request, &manifest, &resource) {
             return refused;
         }
-        match http::resolve_range(request.header("range"), manifest.length) {
-            ResolvedRange::Whole => match self.with_plane(|plane| plane.read(bucket, key)) {
-                Ok((manifest, data)) => whole_object_response(&manifest, &carried, data),
-                Err(error) => error_response(error, &resource, false),
-            },
+        let selection = http::resolve_range(range, manifest.length);
+        let result = match selection {
+            ResolvedRange::Whole => self.with_plane(|plane| plane.read(bucket, key)),
             ResolvedRange::Partial { offset, length } => {
-                match self.with_plane(|plane| plane.read_range(bucket, key, offset, length)) {
-                    Ok((manifest, data)) => {
-                        let mut response = Response {
-                            status: 206,
-                            headers: Vec::new(),
-                            body: data,
-                        };
-                        object_headers(&mut response, &manifest);
-                        attributes::apply_attribute_headers(&mut response, &carried);
-                        response.headers.push((
-                            "content-range".into(),
-                            format!("bytes {offset}-{}/{}", offset + length - 1, manifest.length),
-                        ));
-                        response
-                    }
-                    Err(error) => error_response(error, &resource, false),
-                }
+                self.with_plane(|plane| plane.read_range(bucket, key, offset, length))
             }
-            ResolvedRange::Unsatisfiable => s3::error_response(
-                s3::S3ErrorCode::InvalidRange,
-                &format!(
-                    "the requested range lies outside the object, which is {} bytes",
-                    manifest.length
-                ),
-                &resource,
-            )
-            .with_header("content-range", format!("bytes */{}", manifest.length)),
+            ResolvedRange::Unsatisfiable => Ok((manifest, Vec::new())),
+        };
+        match result {
+            Ok((manifest, data)) => range_response(selection, WholeObjectRead { manifest, attributes: carried, data }, &resource),
+            Err(error) => error_response(error, &resource, false),
         }
     }
 
@@ -1637,16 +1609,22 @@ impl ClusterGateway {
     }
 }
 
-/// `Range: bytes=a-b` with both ends given and `a <= b`, as an offset and a length.
-fn closed_range(header: &str) -> Option<(u64, u64)> {
-    let spec = header.strip_prefix("bytes=")?;
-    let (first, last) = spec.split_once('-')?;
-    let first: u64 = first.trim().parse().ok()?;
-    let last: u64 = last.trim().parse().ok()?;
-    if last < first {
-        return None;
+fn range_response(selection: ResolvedRange, read: WholeObjectRead, resource: &str) -> Response {
+    let WholeObjectRead { manifest, attributes, data } = read;
+    match selection {
+        ResolvedRange::Whole => whole_object_response(&manifest, &attributes, data),
+        ResolvedRange::Partial { offset, length } => {
+            let mut response = whole_object_response(&manifest, &attributes, data);
+            response.status = 206;
+            response.with_header("content-range", format!("bytes {offset}-{}/{}", offset + length - 1, manifest.length))
+        }
+        ResolvedRange::Unsatisfiable => s3::error_response(
+            s3::S3ErrorCode::InvalidRange,
+            &format!("the requested range lies outside the object, which is {} bytes", manifest.length),
+            resource,
+        )
+        .with_header("content-range", format!("bytes */{}", manifest.length)),
     }
-    Some((first, last - first + 1))
 }
 
 /// Whether a refusal says another writer published first, as opposed to a refusal of the
@@ -2034,6 +2012,25 @@ mod tests {
     }
 
     impl ObjectPlane for MemoryPlane {
+        fn read_http_range(&mut self, bucket: &str, key: &str, header: &str) -> Result<Option<(ResolvedRange, WholeObjectRead)>, ObjectError> {
+            let mut shared = self.0.lock().unwrap();
+            shared.calls.push("read_http_range");
+            let slot = (bucket.to_string(), key.to_string());
+            let (manifest, payload) = shared.objects.get(&slot).filter(|(m, _)| !m.deleted)
+                .ok_or_else(|| ObjectError::NotFound("object".into()))?;
+            let range = http::resolve_range(Some(header), manifest.length);
+            let data = match range {
+                ResolvedRange::Partial { offset, length } => payload[offset as usize..(offset + length) as usize].to_vec(),
+                ResolvedRange::Whole => payload.clone(),
+                ResolvedRange::Unsatisfiable => Vec::new(),
+            };
+            Ok(Some((range, WholeObjectRead {
+                manifest: manifest.clone(),
+                attributes: shared.attributes.get(&slot).cloned().unwrap_or_default(),
+                data,
+            })))
+        }
+
         fn read_manifest_with_attributes(&mut self, bucket: &str, key: &str) -> Result<(ObjectManifest, ChunkAttributes), ObjectError> {
             let manifest = self.read_manifest(bucket, key)?;
             let carried = self.0.lock().unwrap().attributes.get(&(bucket.to_string(), key.to_string())).cloned().unwrap_or_default();
@@ -2919,13 +2916,26 @@ mod tests {
     #[test]
     fn ranged_reads_clamp_and_report_the_total() {
         let (gateway, shared) = gateway();
-        gateway.handle(&request("PUT", "/b/k", &[], b"0123456789"));
+        gateway.handle(&request("PUT", "/b/k", &[("x-amz-meta-owner", "ana")], b"0123456789"));
         shared.lock().unwrap().calls.clear();
         let closed = gateway.handle(&request("GET", "/b/k", &[("Range", "bytes=2-4")], b""));
         assert_eq!((closed.status, closed.body.as_slice()), (206, b"234".as_slice()));
         assert_eq!(header(&closed, "content-range"), Some("bytes 2-4/10"));
+        assert_eq!(header(&closed, "x-amz-meta-owner"), Some("ana"));
+        assert_eq!(shared.lock().unwrap().calls, ["read_http_range"]);
+        for range in ["bytes=-3", "bytes=7-", "bytes=7-18446744073709551615"] {
+            shared.lock().unwrap().calls.clear();
+            let response = gateway.handle(&request("GET", "/b/k", &[("Range", range)], b""));
+            assert_eq!(response.status, 206);
+            assert_eq!(response.body, b"789");
+            assert_eq!(header(&response, "x-amz-meta-owner"), Some("ana"));
+            assert_eq!(shared.lock().unwrap().calls, ["read_http_range"]);
+        }
         // The hot path asked the data groups directly: no manifest read for it.
         assert!(!shared.lock().unwrap().calls.iter().any(|c| *c == "read_manifest"));
+        let max_end = gateway.handle(&request("GET", "/b/k", &[("Range", "bytes=0-18446744073709551615")], b""));
+        assert_eq!(max_end.status, 206);
+        assert_eq!(max_end.body, b"0123456789");
         let open = gateway.handle(&request("GET", "/b/k", &[("Range", "bytes=7-")], b""));
         assert_eq!((open.status, open.body.as_slice()), (206, b"789".as_slice()));
         let clamped = gateway.handle(&request("GET", "/b/k", &[("Range", "bytes=8-99")], b""));

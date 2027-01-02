@@ -92,6 +92,14 @@ impl ChunkPlane {
         }
     }
 
+    fn range_payload(&mut self, manifest: &ChunkManifest, offset: u64, length: u64) -> Result<Vec<u8>, ObjectError> {
+        if length > self.options.max_object_bytes as u64 {
+            return Err(ObjectError::InvalidArgument("range exceeds the gateway's size limit".into()));
+        }
+        let options = self.write_options();
+        self.client.read_chunk_object_range(manifest, offset, length, &options)
+    }
+
     fn read_payload(&mut self, manifest: &ChunkManifest) -> Result<Vec<u8>, ObjectError> {
         if manifest.length > self.options.max_object_bytes as u64 {
             return Err(ObjectError::InvalidArgument("object exceeds the gateway's size limit".into()));
@@ -299,6 +307,28 @@ impl ObjectPlane for ChunkPlane {
         }))
     }
 
+    fn read_http_range(
+        &mut self,
+        bucket: &str,
+        key: &str,
+        header: &str,
+    ) -> Result<Option<(super::http::ResolvedRange, WholeObjectRead)>, ObjectError> {
+        use super::http::{resolve_range, ResolvedRange};
+
+        let manifest = self.live(bucket, key)?;
+        let range = resolve_range(Some(header), manifest.length);
+        let data = match range {
+            ResolvedRange::Whole => self.read_payload(&manifest)?,
+            ResolvedRange::Partial { offset, length } => self.range_payload(&manifest, offset, length)?,
+            ResolvedRange::Unsatisfiable => Vec::new(),
+        };
+        Ok(Some((range, WholeObjectRead {
+            manifest: head(&manifest),
+            attributes: ChunkAttributes::of(&manifest),
+            data,
+        })))
+    }
+
     fn read_range(
         &mut self,
         bucket: &str,
@@ -307,12 +337,8 @@ impl ObjectPlane for ChunkPlane {
         length: u64,
     ) -> Result<(ObjectManifest, Vec<u8>), ObjectError> {
         let manifest = self.live(bucket, key)?;
-        if length > self.options.max_object_bytes as u64 {
-            return Err(ObjectError::InvalidArgument("range exceeds the gateway's size limit".into()));
-        }
-        let options = self.write_options();
-        let bytes = self.client.read_chunk_object_range(&manifest, offset, length, &options)?;
-        Ok((head(&manifest), bytes))
+        let data = self.range_payload(&manifest, offset, length)?;
+        Ok((head(&manifest), data))
     }
 
     fn alias(&mut self, bucket: &str, from_key: &str, to_key: &str, expected: Option<&ObjectManifest>) -> Result<ObjectManifest, PlaneFailure> {
