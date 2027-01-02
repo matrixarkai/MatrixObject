@@ -750,6 +750,12 @@ fn chunk_route_listing_resumes_after_metadata_leader_loss() {
     metadata.kill(leader);
     let mut client = metadata.client(metadata.leader());
     let second = client.list_chunk_routes(Some("group-2"), 3).unwrap();
+    let gap = client.list_chunk_routes(Some("group-2a"), 3).unwrap();
+    assert_eq!(gap.routes, second.routes);
+    assert_eq!(gap.has_more, second.has_more);
+    let exact = client.list_chunk_routes(Some("group-3"), 3).unwrap();
+    assert_eq!(exact.routes.len(), 3);
+    assert!(!exact.has_more);
     assert!(second.has_more);
     assert_eq!(second.routes.len(), 3);
     assert_eq!(second.routes[0].group.as_ref().unwrap().placement_id, "group-3");

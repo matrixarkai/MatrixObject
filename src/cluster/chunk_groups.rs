@@ -392,6 +392,11 @@ impl ChunkGroupCatalog {
     pub fn groups(&self) -> impl Iterator<Item = &ChunkGroupConfig> {
         self.groups.values()
     }
+    pub(super) fn placement_ids_after(&self, after: &str) -> impl Iterator<Item = &str> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        self.groups.range::<str, _>((Excluded(after), Unbounded))
+            .map(|(id, _)| id.as_str())
+    }
     pub fn get(&self, id: &str) -> Option<&ChunkGroupConfig> {
         self.groups.get(id)
     }
