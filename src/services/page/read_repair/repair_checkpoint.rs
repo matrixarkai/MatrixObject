@@ -29,22 +29,65 @@ impl MatrixChunkService {
         self.repair_directory = Some(path);
         Ok(())
     }
+
+    /// Discover checkpoint candidates in page and target order after restart.
+    /// The replica ordering must match the store that wrote the directory.
+    /// Entries may still be locked or obsolete. Pass each candidate and a
+    /// current source to `begin_missing_page_repair` for quorum validation.
+    /// This scan neither reads payloads nor modifies the directory.
+    pub fn repair_checkpoint_candidates(&self) -> Result<Vec<(PageId, usize)>, ObjectError> {
+        let directory = self.repair_directory.as_ref().ok_or_else(|| {
+            ObjectError::PreconditionFailed("repair directory is not configured".into())
+        })?;
+        let mut candidates = Vec::new();
+        for entry in std::fs::read_dir(directory).map_err(repair_io)? {
+            let entry = entry.map_err(repair_io)?;
+            let name = entry.file_name();
+            let Some((page, target)) = name.to_str().and_then(RepairCheckpoint::parse_name) else {
+                continue;
+            };
+            if target < self.replicas.len() && entry.file_type().map_err(repair_io)?.is_file() {
+                candidates.push((page, target));
+            }
+        }
+        candidates.sort_unstable();
+        Ok(candidates)
+    }
 }
 
 impl RepairCheckpoint {
+    fn name(page: &PageId, target: usize) -> String {
+        let chunk = &page.chunk_id;
+        format!(
+            "repair-{}-{}-{}-{}.part",
+            chunk.volume_id(),
+            chunk.id(),
+            page.page_index,
+            target
+        )
+    }
+
+    fn parse_name(name: &str) -> Option<(PageId, usize)> {
+        let mut fields = name
+            .strip_prefix("repair-")?
+            .strip_suffix(".part")?
+            .split('-');
+        let volume = fields.next()?.parse().ok()?;
+        let id = fields.next()?.parse().ok()?;
+        let page = PageId {
+            chunk_id: ChunkId::new(volume, id).ok()?,
+            page_index: fields.next()?.parse().ok()?,
+        };
+        let target = fields.next()?.parse().ok()?;
+        (Self::name(&page, target) == name).then_some((page, target))
+    }
+
     fn open(
         directory: &std::path::Path,
         job: &MissingPageRepair,
     ) -> Result<(Self, Vec<u8>), ObjectError> {
         use std::io::Read;
-        let chunk = &job.page.chunk_id;
-        let path = directory.join(format!(
-            "repair-{}-{}-{}-{}.part",
-            chunk.volume_id(),
-            chunk.id(),
-            job.page.page_index,
-            job.target
-        ));
+        let path = directory.join(Self::name(&job.page, job.target));
         let mut options = std::fs::OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
         #[cfg(unix)]

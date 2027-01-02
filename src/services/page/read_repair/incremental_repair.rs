@@ -374,6 +374,41 @@ mod incremental_repair_tests {
     }
 
     #[test]
+    fn discovery_only_lists_canonical_regular_files_for_current_targets() {
+        let dir = Scratch::new();
+        let (mut service, page) = fixture();
+        assert!(service.repair_checkpoint_candidates().is_err());
+        service.set_repair_checkpoint_directory(&dir.0).unwrap();
+        for name in [
+            "repair-1-1-0-2.part",
+            "repair-1-1-0-0.part",
+            "repair-1-1-0-3.part",
+            "repair-1-1-0-01.part",
+            "repair-1-1-0-1-1.part",
+            "repair-1-1-0-1.part.tmp",
+            "repair-1-1-18446744073709551616-1.part",
+        ] {
+            std::fs::write(dir.0.join(name), b"unchanged").unwrap();
+        }
+        std::fs::create_dir(dir.0.join("repair-1-1-0-1.part")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("repair-1-1-0-2.part", dir.0.join("repair-1-1-1-1.part"))
+            .unwrap();
+        assert_eq!(
+            service.repair_checkpoint_candidates().unwrap(),
+            vec![(page.clone(), 0), (page, 2)]
+        );
+        for entry in std::fs::read_dir(&dir.0).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                std::fs::remove_dir(entry.path()).unwrap();
+            } else {
+                std::fs::remove_file(entry.path()).unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn automatic_checkpoint_survives_restart_and_source_change() {
         let dir = Scratch::new();
         let (mut service, page) = fixture();
@@ -392,8 +427,16 @@ mod incremental_repair_tests {
         let mut restored = MatrixChunkService::new(64, 3, 2).unwrap();
         restored.install_snapshot(snapshot).unwrap();
         restored.set_repair_checkpoint_directory(&dir.0).unwrap();
+        let candidates = restored.repair_checkpoint_candidates().unwrap();
+        assert_eq!(candidates, vec![(page.clone(), 2)]);
+        let (pending, target) = candidates.into_iter().next().unwrap();
+        restored.stale_replicas.insert(0);
+        assert!(restored
+            .begin_missing_page_repair(pending.clone(), 1, target)
+            .is_err());
+        restored.stale_replicas.remove(&0);
         let mut resumed = restored
-            .begin_missing_page_repair(page.clone(), 1, 2)
+            .begin_missing_page_repair(pending, 1, target)
             .unwrap();
         assert_eq!(resumed.copied_len(), 3);
         assert!(restored
