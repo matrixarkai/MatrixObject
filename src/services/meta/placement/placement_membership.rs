@@ -198,10 +198,12 @@ impl MatrixMetaService {
         count
     }
 
-    pub fn remove_node(
-        &mut self,
+    /// Count placements and their charges before removing a node. Empty
+    /// objects still count as references. The report describes the current
+    /// roster and never authorizes removal against a later roster.
+    pub fn preview_node_removal(
+        &self,
         node_id: &str,
-        force: bool,
     ) -> Result<PlacementNodeRemoveReport, ObjectError> {
         validate_node_id(node_id)?;
         if !self.nodes.contains_key(node_id) {
@@ -209,7 +211,6 @@ impl MatrixMetaService {
         }
         let mut report = PlacementNodeRemoveReport {
             node_id: node_id.to_string(),
-            force,
             node_count: self.nodes.len() as u64,
             ..PlacementNodeRemoveReport::default()
         };
@@ -220,6 +221,16 @@ impl MatrixMetaService {
                     report.referencing_bytes.saturating_add(placement.charged_bytes(node_id));
             }
         }
+        Ok(report)
+    }
+
+    pub fn remove_node(
+        &mut self,
+        node_id: &str,
+        force: bool,
+    ) -> Result<PlacementNodeRemoveReport, ObjectError> {
+        let mut report = self.preview_node_removal(node_id)?;
+        report.force = force;
         if report.referencing_object_count != 0 && !force {
             return Err(ObjectError::PreconditionFailed(format!(
                 "root node remove has committed object placements: {node_id}"
