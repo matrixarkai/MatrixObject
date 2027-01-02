@@ -1327,6 +1327,28 @@ pub(super) fn apply_with_groups(
         }
     }
 
+    if let MetaRequest::ReadRoutedManifest { bucket, key } = request {
+        use prost::Message;
+        let read = MetaRequest::ReadChunkManifest { bucket, key };
+        let MetaReply::ChunkManifest(manifest) = apply_to_meta(service, read, limit)? else {
+            return Err(ObjectError::Corruption("unexpected catalog reply".into()));
+        };
+        let mut reply = super::meta_message::RoutedManifest {
+            version: 1,
+            manifest: manifest.to_bytes()?,
+            route: Vec::new(),
+        };
+        if let [extent] = manifest.extents.as_slice() {
+            reply.route = groups.routing_view(&extent.group)?.encode_to_vec();
+        }
+        if reply.encoded_len() > limit {
+            reply.route.clear();
+        }
+        if reply.encoded_len() > limit {
+            return Err(ObjectError::PreconditionFailed("routed manifest exceeds reply budget".into()));
+        }
+        return Ok(MetaReply::RoutedManifest(reply));
+    }
     if let MetaRequest::ReadChunkRoute { placement_id } = &request {
         let reply = MetaReply::ChunkRoute(groups.routing_view(placement_id)?);
         crate::cluster::message::check_reply_size(reply.payload_len(), limit)?;
@@ -1424,7 +1446,8 @@ pub(super) fn apply_to_meta(
             crate::cluster::message::check_reply_size(reply.payload_len(), max_payload_bytes)?;
             Ok(reply)
         }
-        MetaRequest::ReadChunkGroup { .. } | MetaRequest::ReadChunkRoute { .. }
+        MetaRequest::ReadRoutedManifest { .. }
+        | MetaRequest::ReadChunkGroup { .. } | MetaRequest::ReadChunkRoute { .. }
         | MetaRequest::ListChunkRoutes { .. }
         | MetaRequest::ReadChunkRoutes { .. } | MetaRequest::ReadChunkRoutesWide { .. } => {
             Err(ObjectError::NotFound("chunk group missing".into()))

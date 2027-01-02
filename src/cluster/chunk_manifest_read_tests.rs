@@ -141,3 +141,37 @@ fn a_chunk_listing_refuses_to_continue_across_a_change_and_the_global_cursor_wal
         [("bucket".to_string(), "a".to_string()), ("bucket".to_string(), "c".to_string()), ("other".to_string(), "b".to_string())]
     );
 }
+
+#[test]
+fn routed_manifest_binds_a_single_group_and_preserves_catalog_visibility() {
+    use super::super::meta_server::apply_with_groups;
+    let (mut service, groups) = fixture(1, 0);
+    let request = MetaRequest::ReadRoutedManifest { bucket: "bucket".into(), key: "a".into() };
+    let code = request.code();
+    assert_eq!(MetaRequestCode::from_u8(104), Some(code));
+    assert_eq!(MetaRequest::decode(code, &request.encode_payload()).unwrap(), request);
+    assert!(matches!(
+        apply_with_groups(&mut service, request.clone(), 65536, &groups),
+        Err(ObjectError::NotFound(_))
+    ));
+    let first = chunk_manifest("a", 1, 1);
+    publish_to(&mut service, None, first.clone());
+    let reply = apply_with_groups(&mut service, request.clone(), 65536, &groups).unwrap();
+    let payload = reply.encode_payload();
+    let MetaReply::RoutedManifest(frame) = MetaReply::decode(code, &payload).unwrap() else { panic!() };
+    let (manifest, route) = frame.clone().into_parts().unwrap();
+    assert_eq!(manifest, first);
+    assert_eq!(route.unwrap().group.unwrap().placement_id, first.extents[0].group);
+    let mut wrong = frame;
+    let mut changed = first.clone();
+    changed.extents[0].group = "group-other".into();
+    wrong.manifest = changed.to_bytes().unwrap();
+    assert!(wrong.into_parts().is_err());
+    let limited = apply_with_groups(&mut service, request.clone(), payload.len() - 1, &groups).unwrap();
+    let MetaReply::RoutedManifest(frame) = limited else { panic!() };
+    assert!(frame.into_parts().unwrap().1.is_none());
+    publish_to(&mut service, Some(&first), chunk_tombstone("bucket", "a", 2));
+    let MetaReply::RoutedManifest(frame) = apply_with_groups(&mut service, request, 65536, &groups).unwrap() else { panic!() };
+    let (deleted, route) = frame.into_parts().unwrap();
+    assert!(deleted.deleted && route.is_none());
+}

@@ -997,6 +997,7 @@ fn read_only(request: &MetaRequest) -> bool {
         | MetaRequest::ReadChunkRoutes { .. }
         | MetaRequest::ReadChunkRoutesWide { .. }
         | MetaRequest::ListChunkRoutes { .. }
+        | MetaRequest::ReadRoutedManifest { .. }
         | MetaRequest::ReadChunkManifest { .. }
         | MetaRequest::ListChunkManifests(_)
         | MetaRequest::PlanObjectPlacement { .. }
