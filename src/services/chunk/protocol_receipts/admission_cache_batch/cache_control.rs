@@ -18,11 +18,14 @@ pub(crate) fn read_cache_span(offset: u64, length: u64) -> ReplicaReadCacheSpan 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ReplicaReadCacheEntry {
     pub(crate) result: ReplicaReadResult,
-    range_checksum: String,
+    range_digest: [u8; crate::chunk_integrity::DIGEST_BYTES],
     last_access_sequence: u64,
 }
 
 impl ReplicaReadCacheEntry {
+    fn payload_is_valid(&self) -> bool {
+        crate::chunk_integrity::sha256(&self.result.data) == self.range_digest
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
