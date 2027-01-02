@@ -488,6 +488,12 @@ impl ChunkManifest {
         Ok(())
     }
 
+    #[cfg(feature = "meta-server")]
+    pub(crate) fn framed_len(&self) -> Result<usize, ObjectError> {
+        self.validate()?;
+        Ok(MAGIC.len() + self.encoded_len() + std::mem::size_of::<u64>())
+    }
+
     pub fn to_bytes(&self) -> Result<Vec<u8>, ObjectError> {
         let mut bytes = Vec::new();
         self.encode_framed(&mut bytes)?;
