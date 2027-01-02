@@ -60,6 +60,25 @@ impl MatrixMetaService {
         Ok(node)
     }
 
+    /// Publish a set of completed copies together. Each checksum must be
+    /// the one recorded when the caller started that copy. A stale plan,
+    /// cancelled drain or capacity conflict leaves all placements unchanged.
+    pub fn commit_node_drain_batch(
+        &mut self,
+        completed: &[(PlacementMigrationPlan, String)],
+    ) -> Result<Vec<ObjectPlacement>, ObjectError> {
+        if completed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut draft = self.clone();
+        let mut placements = Vec::with_capacity(completed.len());
+        for (plan, checksum) in completed {
+            placements.push(draft.commit_node_drain_migration(plan.clone(), checksum)?);
+        }
+        *self = draft;
+        Ok(placements)
+    }
+
     /// Commit only after the caller has copied the data. A cancelled drain
     /// or changed placement invalidates this operation.
     pub fn commit_node_drain_migration(
@@ -248,6 +267,20 @@ mod node_drain_tests {
             .commit_node_drain_migration(plan.clone(), &plan.plan_checksum)
             .is_err());
         meta.heartbeat_node("b", 10, 100, true, true, 4).unwrap();
+        let complete = meta.plan_node_drain("b", 0).unwrap();
+        let mut copies: Vec<_> = complete.items.into_iter().map(|item| {
+            let checksum = item.plan.plan_checksum.clone();
+            (item.plan, checksum)
+        }).collect();
+        assert_eq!(copies.len(), 2);
+        let before = meta.placement_state_fingerprint();
+        let checksum = std::mem::take(&mut copies[1].1);
+        assert!(meta.commit_node_drain_batch(&copies).is_err());
+        assert_eq!(meta.placement_state_fingerprint(), before);
+        copies[1].1 = checksum;
+        let mut grouped = meta.clone();
+        assert_eq!(grouped.commit_node_drain_batch(&copies).unwrap().len(), 2);
+        assert!(grouped.finish_node_drain("b").unwrap().removed);
         for _ in 0..2 {
             let batch = meta.plan_node_drain("b", 1).unwrap();
             let plan = &batch.items[0].plan;

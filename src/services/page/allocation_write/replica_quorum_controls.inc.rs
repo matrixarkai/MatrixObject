@@ -223,6 +223,54 @@ impl MatrixChunkService {
         Ok(())
     }
 
+}
+
+#[cfg(test)]
+mod group_isolation_tests {
+    use super::*;
+
+    #[test]
+    fn refused_isolation_keeps_membership_and_freshness() {
+        let mut service = MatrixChunkService::new(64, 5, 3).unwrap();
+        service.set_replica_frozen(4, true).unwrap();
+        assert!(service.quarantine_replicas(&[0, 5]).is_err());
+        assert!(service.quarantine_replicas(&[0, 1]).is_err());
+        assert!(service.quarantined_replica_indices().is_empty());
+        assert_eq!(service.stale_replicas, BTreeSet::from([4]));
+        service.quarantine_replicas(&[0, 4, 0]).unwrap();
+        service.quarantine_replicas(&[0, 4]).unwrap();
+        assert_eq!(service.quarantined_replica_indices(), vec![0, 4]);
+        assert_eq!(service.stale_replicas, BTreeSet::from([0, 4]));
+    }
+}
+
+impl MatrixChunkService {
+    /// Isolate a maintenance set only if both quorums survive. Count each
+    /// unavailable endpoint once, even when multiple exclusions overlap.
+    pub fn quarantine_replicas(&mut self, indices: &[usize]) -> Result<(), ObjectError> {
+        let members: BTreeSet<_> = indices.iter().copied().collect();
+        if members.iter().any(|&i| i >= self.replicas.len()) {
+            return Err(ObjectError::InvalidArgument("invalid replica index".into()));
+        }
+        if members.is_subset(&self.quarantined_replicas) {
+            return Ok(());
+        }
+        let remaining = (0..self.replicas.len())
+            .filter(|i| !members.contains(i) && self.replica_active(*i));
+        let writable = remaining
+            .clone()
+            .filter(|&i| self.replica_writable(i) && self.replicas[i].accepting_writes())
+            .count();
+        if remaining.count() < self.read_quorum || writable < self.write_quorum {
+            return Err(ObjectError::PreconditionFailed(
+                "group quarantine would violate page quorum".into(),
+            ));
+        }
+        self.record_replica_membership_change(&members);
+        self.quarantined_replicas.extend(members);
+        Ok(())
+    }
+
     pub fn set_replica_quarantine(
         &mut self,
         replica_index: usize,
