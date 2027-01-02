@@ -64,6 +64,16 @@ shared ownership. Consequently versioning on key-routed buckets is not fully sup
 Ordinary copies read and write bytes through the existing chunk plane rather than creating an
 unsafe cross-group alias. Whole-bucket routing preserves the single-group versioning path.
 
+## Writing through the loss of a chunk server
+
+A standalone (Star) group acknowledges a write only when all three members do, so it takes new
+placement only while all three are healthy. With one group, losing a chunk server leaves reads
+working and refuses new writes. With two or more groups, new writes and appends are placed in a
+group that is still complete once the metadata server has expired the lost member
+(`MATRIXOBJECT_METASERVER_HEARTBEAT_TTL_MS`, 15 seconds by default); until then a write that picks
+the group with the lost member fails and can be retried. `examples/star_catalog` writes any number
+of groups.
+
 ## Verbs served
 
 | S3 request | SDK call |
